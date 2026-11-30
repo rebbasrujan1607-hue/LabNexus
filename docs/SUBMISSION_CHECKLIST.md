@@ -1,31 +1,34 @@
 # LabNexus Hackathon Submission Checklist
 
-## Software release
+## Software and repository
 
-- [x] Source project and local Git repository exist in one workspace.
-- [x] Backend regression tests pass (111).
-- [x] Frontend tests pass (11) and production build succeeds.
-- [x] Monitoring agent test suite passes (6) in an environment with its declared dependencies.
-- [x] Root `.env.example` is present; startup does not require an `.env` or external AI key.
-- [x] Demo records are fictional and labelled; demo access is documented as not production authentication.
-- [x] Local secret-pattern inspection found no high-confidence key patterns.
-- [ ] Run Docker Compose config/build/start and verify application routes and API. Rechecked for Phase 3/4 on November 30, 2026: `docker` is not installed/available, so none of those runtime checks could be run.
-- [ ] Verify SQLite named-volume persistence across a normal container recreation.
-- [ ] Verify real Wispr Flow dictation into the editable field on the recording device.
-- [ ] Save a generated QR PNG and independently decode it against the visible destination URL.
-- [ ] Review the final demonstration on the exact computer/network that will be used for judging.
+- [x] LabNexus source remains in one local Git repository; public remote: [rebbasrujan1607-hue/LabNexus](https://github.com/rebbasrujan1607-hue/LabNexus).
+- [x] Latest Codex regression: 118 backend, 15 frontend, and 6 monitoring-agent tests passed; frontend production build passed.
+- [x] Tracked-file secret-pattern and sensitive-path checks completed with no matches or tracked local credentials/database/environment files.
+- [x] Root `.env.example` documents supported settings. Default startup does not require a `.env`, OpenAI key, or monitoring credentials.
+- [x] Fictional demo data, demo access limits, voice safety, and module limitations are documented.
+- [x] Project team reports Docker image build/start, backend connectivity, database connectivity, and data persistence after container recreation passed. Codex could not repeat these checks because Docker is unavailable in its current environment.
+- [x] Project team reports actual Wispr Flow dictation/interpretation passed; Codex did not independently observe it.
+- [x] Project team reports QR PNG download and independent scan passed; Codex did not independently decode the downloaded file in this pass.
+- [ ] Prepare pitch deck PDF (maximum 30 pages and 10 MB); verify addressable market, third-party dependencies/costs, availability risks and go-to-market content. Check current vendor pricing before quoting it.
+- [ ] Record and review a public or unlisted YouTube demo, maximum three minutes, following [Demo Guide](DEMO_GUIDE.md).
+- [ ] Push the final approved local commit to the existing public GitHub remote using the project team's GitHub Desktop workflow. Codex will not push.
+- [ ] Confirm the video and deck contain no credentials, private institutional data, unverified performance claims or fictional data represented as real incidents.
+- [ ] Optional public deployment is not done. Do not expose demo APIs as production authentication is not implemented.
 
-## Submission deliverables
+## Judge quick start
 
-- [ ] Create and publish the public GitHub repository after reviewing and committing the local source. No remote repository exists and no files have been staged, committed or pushed by this work.
-- [ ] Record and review a public or unlisted YouTube demonstration of no more than three minutes. Follow [the Demo Guide](DEMO_GUIDE.md); do not claim typed sample text was speech.
-- [ ] Prepare the pitch deck PDF (30 pages maximum, 10 MB maximum) covering problem, solution, addressable market, third-party dependencies and cost, availability risks, and go-to-market strategy. Verify current third-party pricing from providers at deck preparation time; this project does not assert prices.
-- [ ] Confirm the deck, video and public repository contain no real credentials, private institutional records or unsupported performance claims.
-- [ ] Optional: decide whether to deploy publicly. This workspace has not been deployed; demo APIs are not production authentication and must not be exposed as-is.
+```bash
+git clone https://github.com/rebbasrujan1607-hue/LabNexus.git
+cd LabNexus
+docker compose up --build -d
+```
 
-## Docker manual verification
+Open <http://localhost:8080>. Fictional demonstration data loads by default. Stop containers while preserving the database with `docker compose down`; do not add `-v`. The project team reports this flow works. Codex could not execute Docker in its current environment.
 
-Use an installed Docker Engine/Desktop with Compose. The default frontend port binds to `127.0.0.1:8080` for local evaluation. Do not run `down -v` against any project data. For an isolated test, use a unique Compose project name to create a separate named volume:
+## Optional isolated Docker recheck
+
+If the project team wants an isolated extra recheck, use a unique Compose project name and do not remove its volume or any existing project volume:
 
 ```bash
 docker compose -p labnexus-release-check config
@@ -36,11 +39,9 @@ curl -fsS http://localhost:8080/api/health
 curl -fsS http://localhost:8080/api/dashboard
 ```
 
-Open `http://localhost:8080`, exercise a read-only voice interpretation and QR generation, then use `docker compose -p labnexus-release-check stop` followed by `docker compose -p labnexus-release-check up -d`. Confirm previously created isolated test data is still present. When finished, `docker compose -p labnexus-release-check down` removes test containers/network but keeps the named volume; only remove a test volume after positively identifying it as the disposable release-check volume. Never delete the existing development volume. The backend is internal to Compose; request API endpoints through `http://localhost:8080/api/...`. FastAPI `/docs` is not exposed in Docker.
+Open `http://localhost:8080`, exercise voice interpretation and QR generation, then run `docker compose -p labnexus-release-check stop` and `docker compose -p labnexus-release-check up -d`. Confirm a uniquely identified test record persists. When finished, `docker compose -p labnexus-release-check down` removes test containers and network but keeps the named volume. Never use `down -v` against project data.
 
-For a meaningful persistence assertion, create one uniquely named demo fault through the UI while this isolated Compose project is running, record its returned ID, and confirm that same ID remains after the stop/start cycle. Do not use the primary development database or volume for this check.
-
-The loopback bind should prevent access through the machine's LAN address. The backend's local-host mutation guard should reject a forwarded non-local Host value. Once the isolated Compose app is running, confirm the proxy behavior without creating a record:
+The backend is internal to Compose. The frontend proxy routes `/api` requests. If verifying demo mutation host restrictions, use a request expected to be rejected and do not use a valid mutation payload:
 
 ```bash
 curl -i -X POST http://localhost:8080/api/faults \
@@ -50,10 +51,15 @@ curl -i -X POST http://localhost:8080/api/faults \
   -d '{}'
 ```
 
-Expect HTTP 403 with the `demo_mutations_local_only` error. Also confirm another device cannot connect to the host's Docker port while it remains bound to loopback. These checks have not been run in Codex because Docker is unavailable. Do not treat either mechanism as production authentication.
+Expect HTTP 403 with `demo_mutations_local_only`. This is a demo safeguard, not production authentication. The Compose frontend binds to loopback, so other devices cannot access it by using the host's LAN address unless deployment networking is deliberately changed.
 
-## Wispr Flow and QR manual verification
+## Voice and QR checks
 
-1. On the evaluation machine, focus the voice assistant's editable input, invoke the configured Wispr Flow shortcut, dictate the PC-23 MySQL example, and confirm the text is inserted and editable before interpretation.
-2. Record this as the actual speech test only if Wispr Flow performed the transcription. If it fails, show manual input as a separate fallback and report the failure honestly.
-3. Open a registered computer detail popup, generate a QR, use the UI download action to save its PNG, and scan it with an independent phone/camera or QR decoder. Compare decoded URL with the destination displayed in LabNexus. A `localhost` URL will not open the evaluator's computer from a phone; configure a reachable address for cross-device scanning.
+The project team reports actual Wispr Flow dictation/interpretation and QR PNG download/independent scanning are complete. When repeating on the recording machine:
+
+1. Focus the editable assistant field, invoke the configured Wispr Flow shortcut, dictate the PC-23 MySQL example, review/correct the inserted text, then interpret it.
+2. Keep the Wispr Flow input-source label truthful; text typed manually is not a speech test.
+3. Generate and download a QR for a registered computer. Scan it with an independent camera/decoder and compare the decoded URL with the destination shown in LabNexus.
+4. A localhost QR is only reachable on the computer running the app. Cross-device scanning requires an accessible deployment address configured as the public base URL.
+
+The repair scenario is simulated and uses fictional records. Repairs remain unverified until separate evidence-backed confirmation; LabNexus does not execute repair commands.

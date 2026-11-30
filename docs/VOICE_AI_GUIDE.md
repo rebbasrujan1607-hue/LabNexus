@@ -1,19 +1,27 @@
 # LabNexus Voice and AI Guide
 
-## Current Phase 2.5 behavior
+## Current voice interpretation behavior
 
 LabNexus accepts text in an editable field. Wispr Flow remains an external dictation tool: focus the field, activate the shortcut configured in Wispr Flow, speak, review/correct the inserted text, choose the declared input source, then request interpretation. LabNexus does not control Wispr Flow, record audio, or verify how text was entered. The voice orb is decorative and does not indicate listening.
 
-The supported intents are `REPORT_FAULT`, `FIND_SOLUTION`, `LOG_REPAIR`, `CHECK_PC_STATUS`, and `CHECK_EXAM_READINESS`. Interpretation combines extracted intent with actual demo database records. Local PC codes are resolved against registered computers; when a code matches more than one lab, the user must specify lab context. Missing identifiers produce a clarification rather than an arbitrary selection. Diagnostic values remain attributed to their stored source.
+The supported intents are `REPORT_FAULT`, `FIND_SOLUTION`, `LOG_REPAIR`, `VERIFY_REPAIR`, `CHECK_PC_STATUS`, and `CHECK_EXAM_READINESS`. Each response also declares a `response_kind`: `action`, `clarification`, `greeting`, `help`, `unsupported`, or `unsafe_action`. Unknown text never defaults to `REPORT_FAULT`. Deterministic safety classification runs before an optional provider; provider intents must be compatible with the locally detected action. Local PC codes are resolved against registered computers; duplicate codes require lab context and unknown codes are reported without choosing another computer. Diagnostic values remain attributed to their stored source.
+
+Greetings and help requests receive capability information. Unrelated text receives a supported-actions response. Requests to execute automatic computer-control or destructive commands are explicitly refused. These informational responses have no action intent and cannot show a fault/repair form. A vague technical symptom is classified as a clarification request. Empty or whitespace-only input is rejected by request validation. A greeting prefix is removed from reported symptom text when the rest of the utterance is a genuine fault report.
+
+`VERIFY_REPAIR` is informational only: interpretation directs the user to the evidence-backed Repair History workflow. It does not verify a repair. A reported past repair remains `LOG_REPAIR` and unverified until the separate confirmation workflow is completed.
 
 `POST /api/voice/interpret` is read-only. It never creates a fault, repair, verification, or knowledge record. A possible duplicate report is shown before fault creation. Fault creation and repair-attempt creation require a selected local demo role and an explicit user action through the existing APIs. A repair starts unverified. A separate authorized human must provide verification evidence and confirm the outcome through `/api/repairs/{id}/verify`; only a verified result resolves the fault and creates a source-attributed knowledge record.
 
-The response identifies its source:
+The response identifies its source and result type:
 
 - `live_ai`: a configured provider returned a valid structured result.
 - `local_rules`: the small deterministic fallback handled the utterance. This is not live AI.
 
+The API response includes `response_kind`, `response_message`, `requested_computer_code`, `intents`, and `confirmation_required`. Only an `action` result with an applicable `REPORT_FAULT` or `LOG_REPAIR` intent renders the corresponding mutation controls. Clarifications preserve the recognized details and request missing context. The voice interpretation endpoint itself remains read-only.
+
 The fallback currently covers a limited set of English terms and Telugu-English transliterations used in examples, such as `PC-23 lo MySQL open avvatledu` and `status enti`. This is not a language coverage or accuracy claim. Evaluate real English, Telugu and mixed speech with Wispr Flow before claiming recognition performance.
+
+**Manual verification note (November 30, 2026):** the project team reports successful Wispr Flow dictation insertion and interpretation, including the simulated PC-23 workflow. Codex did not independently observe this device test. A live OpenAI provider request has not been independently verified.
 
 ## Optional AI configuration
 

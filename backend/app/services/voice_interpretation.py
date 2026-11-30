@@ -16,51 +16,140 @@ from app.services.solution_retrieval import search_solutions, symptom_concepts, 
 from app.services.exam_readiness import assess_laboratory
 
 _CODE = re.compile(r"\b(?:pc|computer|system)\s*[-#]?\s*(\d{1,3})\b", re.IGNORECASE)
+_GREETING_PREFIX = re.compile(r"^(?:(?:hello|hi|hey)(?:\s+labnexus)?|good\s+(?:morning|afternoon|evening))(?:[\s,!.:;-]+|$)", re.IGNORECASE)
+_HELP_ONLY = re.compile(r"^(?:what\s+can\s+you\s+do|help|help\s+me|show\s+capabilities|what\s+can\s+labnexus\s+do)[?.!\s]*$", re.IGNORECASE)
+_UNSAFE_COMMAND = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|would\s+you|i\s+want\s+you\s+to|automatically|now)\s+)*(?:restart|reboot|shutdown|shut\s+down|power\s+off|delete|remove|wipe|erase|format|reset)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_greeting(text: str) -> str:
+    cleaned = text.strip()
+    while True:
+        without_greeting = _GREETING_PREFIX.sub("", cleaned, count=1).strip()
+        if without_greeting == cleaned:
+            return cleaned
+        cleaned = without_greeting
+
+
+def _application_from_text(text: str) -> str | None:
+    normalized = text.casefold()
+    if re.search(r"\bmy\s*sql\b", normalized):
+        return "MySQL"
+    if re.search(r"\b(?:jdk|java)\b", normalized):
+        return "Java"
+    if re.search(r"\bjupyter(?:\s+notebook)?\b", normalized):
+        return "Jupyter"
+    if re.search(r"\bpython\b", normalized):
+        return "Python"
+    if re.search(r"\bnumpy\b", normalized):
+        return "NumPy"
+    if re.search(r"\bpandas\b", normalized):
+        return "Pandas"
+    if re.search(r"\b(?:scikit[- ]?learn|sklearn)\b", normalized):
+        return "Scikit-learn"
+    if re.search(r"\bnode(?:\.js|js)\b", normalized):
+        return "Node.js"
+    if re.search(r"\b(?:network|wi-?fi|internet)\b", normalized):
+        return "Network"
+    return None
+
+
+def _has_fault_symptom(text: str) -> bool:
+    symptom_patterns = (
+        r"\bnot\s+opening\b", r"\bnot\s+open(?:ing)?\b", r"\b(?:does not|doesn't|won't|cannot|can't|will not)\s+(?:open|start|launch|work|connect|respond)\b",
+        r"\bfail(?:s|ed|ing)?\s+to\s+(?:open|start|launch|connect|respond)\b", r"\bnot\s+working\b", r"\bnot\s+responding\b",
+        r"\b(?:crash(?:es|ed|ing)?|closes? unexpectedly|keeps? closing|service stopped|connection refused|authentication failure|module not found|package missing|not installed|missing|command not (?:found|recognized|recognised))\b",
+        r"\b(?:restarts?|shuts? down|powers? off|deletes? files?)\s+automatically\b", r"\b(?:avvatledu|avvatle|dorakatledu|panicheyatledu)\b",
+        r"\b(?:issue|problem|fault|error)\s+(?:with|on|in)\b", r"\b(?:report|log)\s+(?:a\s+)?(?:fault|issue|problem)\b",
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in symptom_patterns)
+
+
+def _friendly_capabilities() -> str:
+    return "Hello! I can help report a lab fault, find verified repair solutions, check a computer's recorded status, document a repair, or assess examination readiness. What would you like to do?"
+
+
+def _supported_actions_message() -> str:
+    return "I can help with lab fault reports, verified solution search, recorded computer status, repair documentation, and examination readiness. Describe one of those tasks to continue."
 
 
 def local_extract(text: str) -> VoiceExtraction:
-    normalized = text.lower()
-    intents = []
-    report_words = ("not opening", "does not open", "fails to open", "won't open", "cannot open", "can't open", "avvatledu", "problem", "issue", "fault", "error")
-    solution_words = ("previous solution", "previous fix", "solution", "fix for", "emaina undha", "emaina unda", "how was", "how to resolve")
-    repair_words = ("restarted", "installed", "corrected", "fixed", "resolved", "chesanu", "chesthanu", "repair performed", "repair done")
-    status_words = ("status enti", "status of", "check status", "computer status", "pc status")
-    exam_words = ("exam", "examination", "practical", "ready ga undha", "ready ga unda", "readiness")
-    if any(word in normalized for word in report_words):
+    cleaned = _strip_greeting(text)
+    normalized = cleaned.casefold()
+    intents: list[str] = []
+    match = _CODE.search(text)
+    computer_code = f"PC-{int(match.group(1)):02d}" if match else None
+    application = _application_from_text(cleaned)
+    subject = next((name for name in ("DBMS", "Java", "Python", "Machine Learning", "Web Development") if re.search(rf"\b{re.escape(name)}\b", cleaned, re.IGNORECASE)), None)
+
+    # First-person past-tense repair statements describe history; they do not ask
+    # LabNexus to execute those actions.
+    repair_action = re.search(
+        r"\b(?:i|we)\s+(?:have\s+)?(?:restarted|installed|corrected|fixed|configured|updated|removed|deleted|formatted|shut\s+down|tested|verified)\b|"
+        r"\b(?:service\s+)?(?:restart|install|correct|fix|configure|update|test|verify)\s+(?:chesanu|chesthanu)\b",
+        normalized,
+    )
+    verification_request = re.search(r"\b(?:verify|verify\s+that|confirm|validate)\s+(?:the\s+)?repair\b|\brepair\s+(?:verification|verify)\b", normalized)
+
+    if _UNSAFE_COMMAND.search(cleaned) and not repair_action:
+        return VoiceExtraction(
+            intents=[], response_kind="unsafe_action",
+            response_message="LabNexus does not execute computer-control or destructive commands. No computer or record was changed. You can report a fault, check recorded status, find verified solutions, document a repair, or assess exam readiness.",
+            computer_code=computer_code, application=application,
+        )
+    if not cleaned and text.strip():
+        return VoiceExtraction(intents=[], response_kind="greeting", response_message=_friendly_capabilities())
+    if _HELP_ONLY.fullmatch(cleaned):
+        return VoiceExtraction(intents=[], response_kind="help", response_message=_supported_actions_message())
+    if verification_request and not repair_action:
+        return VoiceExtraction(
+            intents=["VERIFY_REPAIR"], response_kind="clarification",
+            response_message="Repair verification is a separate, evidence-backed step. Open Repair History, select the saved attempt, enter the test evidence, and explicitly confirm the outcome. This interpretation does not verify or change a repair.",
+            computer_code=computer_code, application=application,
+            clarification_question="Which saved repair attempt do you want to review in Repair History?",
+        )
+
+    report_words = ("not opening", "not open", "does not open", "doesn't open", "fails to open", "won't open", "cannot open", "can't open", "avvatledu", "avvatle", "dorakatledu", "not working", "not responding")
+    solution_words = ("previous solution", "previous fix", "solution", "solutions", "fix for", "emaina undha", "emaina unda", "how was", "how to resolve", "find solution", "find previous")
+    status_request = bool(re.search(r"\b(?:status|health|online|offline)\b", normalized) and (computer_code or re.search(r"\b(?:check|what is|what's|tell me|status of)\b", normalized)))
+    exam_request = bool(re.search(r"\b(?:exam|examination|practical|readiness)\b", normalized) and re.search(r"\b(?:ready|readiness|check|assess|prepared|ga undha|ga unda)\b", normalized))
+
+    if repair_action:
+        intents.append("LOG_REPAIR")
+    explicit_fault_report = re.search(r"\b(?:report|log|having|have|has|experiencing|seeing|get(?:ting)?)\s+(?:a\s+)?(?:fault|issue|problem|error)\b", normalized)
+    technical_error = bool(re.search(r"\b(?:error|fault|issue|problem)\b", normalized) and (application or computer_code or re.search(r"\b(?:computer|pc|system|lab|laboratory)\b", normalized)))
+    if _has_fault_symptom(cleaned) or any(word in normalized for word in report_words) or explicit_fault_report or technical_error:
         intents.append("REPORT_FAULT")
     if any(word in normalized for word in solution_words):
         intents.append("FIND_SOLUTION")
-    if any(word in normalized for word in repair_words):
-        intents.append("LOG_REPAIR")
-    if any(word in normalized for word in status_words):
+    if status_request:
         intents.append("CHECK_PC_STATUS")
-    if any(word in normalized for word in exam_words):
+    if exam_request:
         intents.append("CHECK_EXAM_READINESS")
 
     if not intents:
-        intents = ["FIND_SOLUTION"] if any(word in normalized for word in ("mysql", "java", "python", "jupyter", "network")) else ["REPORT_FAULT"]
-    match = _CODE.search(text)
-    computer_code = f"PC-{int(match.group(1)):02d}" if match else None
-    application = next((name for name in ("MySQL", "Java", "Jupyter", "Python", "NumPy", "Pandas", "Network", "Node.js") if name.lower() in normalized), None)
-    subject = next((name for name in ("DBMS", "Java", "Python", "Machine Learning", "Web Development") if name.lower() in normalized), None)
-    repair_description = None
-    if "restarted" in normalized or "service restart chesanu" in normalized or "service restart chesina" in normalized:
-        repair_description = "Restarted the service (reported by the user; not yet verified)."
-    elif "installed" in normalized:
-        repair_description = "Installed the software or package (reported by the user; not yet verified)."
-    elif "corrected" in normalized:
-        repair_description = "Corrected the reported configuration (not yet verified)."
-    elif "fixed" in normalized:
-        repair_description = None
-    title = f"{application} issue reported" if application else ("Technical issue reported" if "REPORT_FAULT" in intents else None)
-    symptoms = text.strip() if "REPORT_FAULT" in intents else None
+        if _CODE.search(cleaned) or application or re.search(r"\b(?:computer|pc|laboratory|lab|software)\b", normalized):
+            return VoiceExtraction(
+                intents=[], response_kind="clarification",
+                response_message="I couldn't determine which LabNexus task you want. You can report a fault, find a verified solution, check a PC's recorded status, document a repair, or check examination readiness.",
+                computer_code=computer_code, application=application,
+                clarification_question="What would you like LabNexus to do? Please describe the fault, solution search, status check, repair, or exam readiness request.",
+            )
+        return VoiceExtraction(intents=[], response_kind="unsupported", response_message=_supported_actions_message())
+
+    title = f"{application} issue reported" if application and "REPORT_FAULT" in intents else ("Computer issue reported" if computer_code and "REPORT_FAULT" in intents else None)
+    symptoms = cleaned if "REPORT_FAULT" in intents and _has_fault_symptom(cleaned) else None
+    repair_description = cleaned if "LOG_REPAIR" in intents else None
     clarification = None
     if "CHECK_EXAM_READINESS" in intents and not subject:
         clarification = "Which examination profile should I check (DBMS, Java, Python, Machine Learning, or Web Development)?"
-    elif any(intent in intents for intent in ("REPORT_FAULT", "LOG_REPAIR", "CHECK_PC_STATUS")) and not computer_code:
-        clarification = "Which computer is this about? Please include its PC code, such as PC-23."
+    response_kind = "action"
     return VoiceExtraction(
         intents=intents,
+        response_kind=response_kind,
+        response_message=None,
         computer_code=computer_code,
         application=application,
         problem_title=title,
@@ -88,25 +177,61 @@ async def interpret_utterance(
 ) -> VoiceInterpretation:
     """Interpret and retrieve context only. This function never writes to the DB."""
     source = "local_rules"
+    deterministic = local_extract(request.text)
+    extraction = deterministic
     message = "Local rule-based interpretation is in use; this is not a live AI response."
-    extraction = None
-    if provider is None and provider_is_configured(settings):
-        provider = OpenAIResponsesProvider(settings)
-    if provider is not None:
-        try:
-            extraction = await provider.extract(request.text, request.context.previous_text if request.context else None)
-            source = "live_ai"
-            message = "Interpreted by the configured AI provider. Review extracted details before continuing."
-        except ProviderFailure as exc:
-            if not settings.ai_fallback_enabled:
-                raise HTTPException(status_code=503, detail={"code": "ai_provider_unavailable", "message": str(exc)}) from exc
-            message = f"{exc} Local rule-based interpretation is shown instead; it is not a live AI response."
-    elif settings.ai_provider.lower() == "openai" and settings.ai_fallback_enabled:
-        message = "AI configuration is incomplete. Local rule-based interpretation is in use; this is not a live AI response."
-    elif not settings.ai_fallback_enabled:
-        raise HTTPException(status_code=503, detail={"code": "ai_provider_not_configured", "message": "AI is not configured and local interpretation is disabled."})
-    if extraction is None:
-        extraction = local_extract(request.text)
+
+    # Deterministic safety classes are resolved before an external provider is
+    # called. A model cannot turn a greeting, unrelated request, or execution
+    # command into a fault/repair mutation form.
+    no_action_kinds = {"greeting", "help", "unsupported", "unsafe_action"}
+    if deterministic.response_kind not in no_action_kinds | {"clarification"}:
+        if provider is None and provider_is_configured(settings):
+            provider = OpenAIResponsesProvider(settings)
+        if provider is not None:
+            try:
+                proposed = await provider.extract(request.text, request.context.previous_text if request.context else None)
+                allowed = set(deterministic.intents)
+                proposed_intents = set(proposed.intents)
+                # Provider output may refine a rule-supported request, but may
+                # not introduce a new action unsupported by the utterance.
+                if proposed_intents and proposed_intents.issubset(allowed):
+                    proposed.intents = deterministic.intents
+                    proposed.response_kind = deterministic.response_kind
+                    proposed.computer_code = deterministic.computer_code
+                    proposed.application = deterministic.application
+                    proposed.problem_title = deterministic.problem_title
+                    proposed.reported_symptoms = deterministic.reported_symptoms
+                    proposed.repair_description = deterministic.repair_description
+                    proposed.exam_subject = deterministic.exam_subject
+                    proposed.response_message = deterministic.response_message
+                    proposed.clarification_question = deterministic.clarification_question
+                    extraction = proposed
+                    source = "live_ai"
+                    message = "The configured AI provider returned schema-validated fields checked against LabNexus intent rules. Review them before continuing."
+                else:
+                    message = "The provider result did not match the locally detected request, so LabNexus kept the safe local interpretation."
+            except ProviderFailure as exc:
+                if not settings.ai_fallback_enabled:
+                    raise HTTPException(status_code=503, detail={"code": "ai_provider_unavailable", "message": str(exc)}) from exc
+                message = f"{exc} Local rule-based interpretation is shown instead; it is not a live AI response."
+        elif settings.ai_provider.lower() == "openai" and settings.ai_fallback_enabled:
+            message = "AI configuration is incomplete. Local rule-based interpretation is in use; this is not a live AI response."
+        elif not settings.ai_fallback_enabled:
+            raise HTTPException(status_code=503, detail={"code": "ai_provider_not_configured", "message": "AI is not configured and local interpretation is disabled."})
+
+    if extraction.response_kind in no_action_kinds or extraction.response_kind == "clarification" and extraction.intents == ["VERIFY_REPAIR"]:
+        return VoiceInterpretation(
+            source=source,
+            input_method=request.input_method,
+            intents=extraction.intents,
+            response_kind=extraction.response_kind,
+            response_message=extraction.response_message,
+            requested_computer_code=extraction.computer_code,
+            clarification_question=extraction.clarification_question,
+            confirmation_required=False,
+            provider_message=message,
+        )
 
     computer_code = extraction.computer_code
     computers_query = select(Computer).options(joinedload(Computer.lab)).where(Computer.is_demo.is_(True))
@@ -156,10 +281,15 @@ async def interpret_utterance(
 
     missing = []
     clarification = extraction.clarification_question
+    response_kind = extraction.response_kind
+    response_message = extraction.response_message
     intents = set(extraction.intents)
     if selected_computer is None and not candidates and intents.intersection({"REPORT_FAULT", "LOG_REPAIR", "CHECK_PC_STATUS"}):
         missing.append("computer")
-        clarification = clarification or "Which computer is this about? Please include its PC code, such as PC-23."
+        if computer_code:
+            clarification = f"I couldn't find a registered computer matching {computer_code}. Check the PC code or correct the transcription; LabNexus did not select another computer."
+        else:
+            clarification = clarification or "Which computer is this about? Please include its PC code, such as PC-23."
     if candidates:
         missing.append("laboratory")
         clarification = "That PC code exists in more than one laboratory. Choose the correct laboratory."
@@ -170,6 +300,8 @@ async def interpret_utterance(
             missing.append("problem_title")
         if not extraction.reported_symptoms:
             missing.append("reported_symptoms")
+        if not extraction.application and not computer_code:
+            missing.append("application")
         if missing and not clarification:
             clarification = "Please add the missing fault details before submitting the report."
     if "LOG_REPAIR" in intents:
@@ -263,10 +395,19 @@ async def interpret_utterance(
             missing.append("exam_profile")
             clarification = "I could not find that examination profile. Please choose a listed profile."
 
+    if missing or candidates:
+        response_kind = "clarification"
+        response_message = clarification or "Please review the missing laboratory context before continuing."
+    elif response_kind == "action" and not response_message:
+        response_message = "I understood your LabNexus request. Review the information below before continuing."
+
     return VoiceInterpretation(
         source=source,
         input_method=request.input_method,
         intents=list(extraction.intents),
+        response_kind=response_kind,
+        response_message=response_message,
+        requested_computer_code=computer_code,
         computer=_computer_summary(selected_computer) if selected_computer else None,
         computer_candidates=candidates,
         fault=_fault_summary(selected_fault) if selected_fault else None,
@@ -284,6 +425,6 @@ async def interpret_utterance(
         examination_profile=profile_payload,
         readiness_assessment=readiness_assessment,
         readiness_available=readiness_assessment is not None,
-        confirmation_required=True,
+        confirmation_required=response_kind == "action" and bool(intents.intersection({"REPORT_FAULT", "LOG_REPAIR"})),
         provider_message=message,
     )

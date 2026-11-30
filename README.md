@@ -4,11 +4,11 @@
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.
 
-> **Current status:** Phases 2.1–2.9 are implemented locally; Phase 2.10 release checks are documented. The final local regression recorded 111 backend tests, 11 frontend tests, 6 monitoring-agent tests, a successful frontend production build, Python compilation, backend dependency consistency and QR image generation/rendering. Docker is unavailable in this environment, so Compose build/runtime and volume persistence remain unverified. Actual Wispr Flow dictation, live OpenAI requests, downloaded PNG file inspection, independent QR decoding and Windows/Linux physical-agent testing remain outstanding. See [the final test report](docs/FINAL_TEST_REPORT.md).
+> **Current status (November 30, 2026):** The six core modules are implemented. The latest Codex regression run passed 118 backend tests, 15 frontend tests, and 6 monitoring-agent tests; the frontend production build passed. The project team separately reports successful Docker startup/connectivity/persistence, actual Wispr Flow dictation and interpretation, the simulated repair-and-verification workflow, and QR PNG download and independent scanning after the Phase 3.5.1 voice safety fix. Codex could not independently repeat Docker/browser/device checks in this environment (`docker` is unavailable). Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
 
 ## Product vision
 
-Six planned product modules:
+Six product modules:
 
 1. Voice-first assistant for fault reporting, solution search, repair logging, PC status and exam readiness queries.
 2. Read-only health monitoring agents on authorized physical lab computers.
@@ -52,6 +52,16 @@ Wispr Flow is the preferred speech input. The approach is external dictation int
 
 The monitoring agent runs on explicitly authorized computers and is not a Docker Compose service.
 
+## Quick start for judges
+
+```bash
+git clone https://github.com/rebbasrujan1607-hue/LabNexus.git
+cd LabNexus
+docker compose up --build -d
+```
+
+Open <http://localhost:8080>. The default launch does not require a `.env` file, an OpenAI key, or monitoring credentials. Fictional demo records load by default and are labelled in the application. To stop containers while retaining SQLite data, run `docker compose down` (do not add `-v`). Docker startup and persistence have been manually confirmed by the project team; Codex could not repeat those checks in its current environment. Detailed test attribution is in the [final report](docs/FINAL_TEST_REPORT.md).
+
 ## Prerequisites
 
 - Python 3.10 or newer (Docker backend uses Python 3.12).
@@ -63,10 +73,10 @@ The monitoring agent runs on explicitly authorized computers and is not a Docker
 The simplest launch requires no `.env` file and no external API keys:
 
 ```bash
-docker compose up
+docker compose up --build -d
 ```
 
-Open the frontend at <http://localhost:8080>. The Compose frontend is bound to loopback for local evaluation; the backend is only available inside the Compose network and is reached through the same-origin `/api` proxy. FastAPI interactive documentation at `/docs` is available when running the backend locally at <http://localhost:8000/docs>; the Docker Nginx proxy does not expose it. SQLite is stored in the Compose project's named `labnexus_data` volume at `/app/data/labnexus.db`. `docker compose up` and the expected localhost URL have not been runtime-tested in this environment because Docker is unavailable.
+Open the frontend at <http://localhost:8080>. The Compose frontend is bound to loopback for local evaluation; the backend is only available inside the Compose network and is reached through the same-origin `/api` proxy. FastAPI interactive documentation at `/docs` is available when running the backend locally at <http://localhost:8000/docs>; the Docker Nginx proxy does not expose it. SQLite is stored in the Compose project's named `labnexus_data` volume at `/app/data/labnexus.db`. The project team reports successful Compose build/start, API connectivity, and persistence after container recreation; Codex could not independently rerun Docker because its current environment has no `docker` executable.
 
 Stop containers while preserving the database volume with Ctrl+C or:
 
@@ -156,7 +166,7 @@ The agent package is not installed into the backend `.venv` by design.
 
 Product APIs currently expose fictional demo records only. Reads require `DEMO_MODE=true`. Mutations require an active demo user selected through `X-Demo-Actor-Id`, an allowed role, a local request host, and a non-production environment. This is a local demonstration mechanism, not authentication. Do not expose the demo API publicly. `DEMO_MODE=false` disables product data APIs until production authentication and authorization are implemented. Phase 2.7 adds separately authenticated ingestion for explicitly registered non-demo devices and a separately protected local monitoring pilot; it does not widen demo APIs. The API records the declared input method but does not verify whether Wispr Flow actually inserted the text.
 
-Configuration is centralized in backend settings. Copy `.env.example` to `.env` only if local overrides are needed; the app has safe defaults without it. `DEMO_MODE` defaults to `true` for evaluation and loads fictional sample data once on startup. Use `DEMO_MODE=false` for a fresh real-institution database. Local SQLite defaults to `backend/data/labnexus.db`; Compose explicitly uses `/app/data/labnexus.db` backed by the named volume. `CORS_ORIGINS` is a comma-separated list of allowed development origins. Optional voice settings are `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL`, `AI_TIMEOUT_SECONDS`, and `AI_FALLBACK_ENABLED`; see [docs/VOICE_AI_GUIDE.md](docs/VOICE_AI_GUIDE.md). The app starts without a key. Do not put provider keys in frontend variables. Provider accounts may incur charges; availability, cost, data handling and retention depend on the configured account.
+Configuration is centralized in backend settings. Copy `.env.example` to `.env` only if local overrides are needed; the app has safe defaults without it. `DEMO_MODE` defaults to `true` for evaluation and loads fictional sample data once on startup. Use `DEMO_MODE=false` for a fresh real-institution database. Local SQLite defaults to `backend/data/labnexus.db`; Compose explicitly uses `/app/data/labnexus.db` backed by the named volume. `CORS_ORIGINS` is a comma-separated list of allowed development origins. Optional voice settings are `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL`, `AI_TIMEOUT_SECONDS`, and `AI_FALLBACK_ENABLED`; see [docs/VOICE_AI_GUIDE.md](docs/VOICE_AI_GUIDE.md). The app starts without a key. Do not put provider keys in frontend variables. Provider accounts may incur charges; availability, cost, data handling and retention depend on the configured account. `.env.example` also documents the optional local frontend variables `VITE_BACKEND_TARGET` and `VITE_API_BASE_URL`, plus monitoring-agent overrides `LABNEXUS_SERVER_URL`, `LABNEXUS_COMPUTER_CODE`, `LABNEXUS_AGENT_TOKEN`, and `LABNEXUS_ACADEMIC_PYTHON`. Configure agent values only on an authorized agent host; never commit a real agent token. Agent thresholds, interval, network probe and hostname options are set in the local JSON configuration described in `lab-agent/README.md` and `lab-agent/config.example.json`.
 
 The optional monitoring pilot uses `MONITORING_OPERATOR_TOKEN` (blank disables its status view), `MONITORING_HEARTBEAT_TIMEOUT_SECONDS` (180 by default), and `MONITORING_DIAGNOSTIC_STALE_SECONDS` (900 by default). Do not set the operator token in a frontend build variable. Agent tokens are created only by the backend's explicit local registration command and are hashed at rest. See [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).
 
@@ -180,18 +190,19 @@ In Docker, inspect the persistent volume through the backend container, for exam
 
 ## Development phases
 
-- 2.1 Project foundation and environment setup — implemented; local frontend-backend communication is verified in the running browser. Docker/runtime and container persistence remain outstanding.
+- 2.1 Project foundation and environment setup — implemented; local frontend-backend communication was browser-verified, and the project team reports Docker/runtime and container persistence passed.
 - 2.2 Database models and clearly labeled seed data — implemented and tested locally.
 - 2.3 Backend APIs and business logic — implemented and tested locally with isolated SQLite databases.
 - 2.4 Frontend navigation, API-backed product views and glassmorphism design — implemented; API client tests/build pass. See [frontend/README.md](frontend/README.md).
-- 2.5 Wispr Flow-compatible input and AI text processing — implemented and tested locally; real Wispr Flow dictation and live provider calls remain unverified.
+- 2.5 Wispr Flow-compatible input and AI text processing — implemented; project team reports actual Wispr Flow dictation and interpretation passed. Live provider calls remain unverified.
 - 2.6 Verified institutional knowledge and deterministic solution retrieval — implemented with explainable ranking, source attribution, diagnostic compatibility, natural-language search UI, and voice assistant integration; see [docs/KNOWLEDGE_RETRIEVAL_GUIDE.md](docs/KNOWLEDGE_RETRIEVAL_GUIDE.md).
 - 2.7 Read-only PC monitoring agent, hashed per-device credentials, authenticated heartbeat and diagnostic ingestion, and a separately protected local pilot view. See [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).
-- 2.8 Examination readiness, QR codes and analytics — implemented; the `qrcode[pil]` dependency is installed in the project root virtual environment and actual PNG generation and browser rendering have been verified.
-- 2.9 Complete integration — local browser integration of computer inventory, voice interpretation and cross-computer verified solution retrieval is confirmed; Compose remains unverified because Docker is unavailable.
-- 2.10 Testing, debugging and optimization.
+- 2.8 Examination readiness, QR codes and analytics — implemented; automated PNG generation/rendering passed, and the project team reports QR download and independent scan passed.
+- 2.9 Complete integration — local browser integration and project-team Docker connectivity/persistence checks are documented in the final and integration reports.
+- 2.10 Final regression, debugging and release preparation — latest Codex regression: 118 backend, 15 frontend and 6 agent tests passed; production build passed.
+- 3.5.1 Voice classification safety correction — greetings, unrelated requests and unsafe computer-control requests no longer default to a fault; automated backend/frontend coverage passes.
 
-Phase 2.10 regression evidence and remaining verification tasks are maintained in [the final test report](docs/FINAL_TEST_REPORT.md), [integration report](docs/INTEGRATION_TEST_REPORT.md), and [submission checklist](docs/SUBMISSION_CHECKLIST.md). Third-party dependencies, credentials and unverified cost information are summarized in [the dependency inventory](docs/THIRD_PARTY_DEPENDENCIES.md).
+Phase 2.10 and Phase 3.5.1 regression evidence and remaining verification tasks are maintained in [the final test report](docs/FINAL_TEST_REPORT.md), [integration report](docs/INTEGRATION_TEST_REPORT.md), and [submission checklist](docs/SUBMISSION_CHECKLIST.md). Third-party dependencies, credentials and pricing items requiring current verification are summarized in [the dependency inventory](docs/THIRD_PARTY_DEPENDENCIES.md).
 
 See `PROJECT_CONTEXT.md` for full requirements, security rules and phase scope.
 
@@ -199,24 +210,24 @@ See `PROJECT_CONTEXT.md` for full requirements, security rules and phase scope.
 
 - Phase 2.4 provides the glassmorphism workspace; Phase 2.8 adds stored-sample readiness assessment, analytics filters and QR controls to computer details. Product read APIs remain demo-scoped.
 - No production authentication, direct Wispr Flow API integration, audio transcription, live physical exam execution checks, or real monitoring-device readiness endpoint are implemented. The voice workspace uses external Wispr Flow-compatible text insertion and editable text; no audio is captured. The monitoring operator token is only a local pilot gate, not production authentication.
-- The default local interpretation handles a limited set of English terms and example Telugu-English transliterations. It is not live AI and does not establish broad language accuracy. Actual Wispr Flow dictation and English/Telugu/mixed-language quality require evaluation on a configured device.
+- The default local interpretation handles a limited set of English terms and example Telugu-English transliterations. It is not live AI and does not establish broad language accuracy. The project team reports Wispr Flow dictation and interpretation were manually tested; comprehensive English/Telugu/mixed-language coverage is not established.
 - Optional AI uses a configurable Responses-compatible endpoint and schema-validated extraction. It is off by default, needs a backend key and model ID to activate, may incur account-specific usage charges, and was not tested against a live paid provider. Provider availability, data handling, retention and price depend on the configured account.
 - Voice interpretation is read-only. The interface calls existing demo APIs for confirmed fault and repair actions. Repair attempts remain unverified until separate confirmation with evidence; only verified repairs become knowledge. Demo role selection is not production authentication.
 - Solution search uses a deterministic, bounded rules-based ranking over eligible verified demo repair entries. It does not require an LLM key and never treats its score as repair-success probability. Diagnostic compatibility labels unknown, unsupported, missing and stale data as insufficient; current diagnostic output and all repair history remain demo-labelled.
 - Demo records are fictional and illustrative; no records were collected from KMIT or another institution and no sample diagnostic represents a real computer.
 - The SQLite `create_all` bootstrap does not perform schema migrations. SQLite triggers protect cross-table verification/provenance rules and diagnostic append-only history; equivalent enforcement must be added when migrating to another database.
-- Wispr Flow's external dictation workflow is supported by the editable field but was not tested against the actual Wispr Flow application in this environment. The declared input source is user-selected and cannot prove the transcription provider.
+- Wispr Flow's external dictation workflow was manually confirmed by the project team. Codex did not independently observe the speech input, and the declared input source remains user-selected rather than cryptographically verified.
 - Examination readiness uses the persisted demo profiles and stored sample checks. It does not invoke a physical PC or perform database login/query, Java execution, or Python execution tests. Existing sample diagnostic timestamps are preserved; demo freshness defaults to one day.
 - Analytics report demo records only, use UTC calendar date filters, and label recurrence as possible related reports rather than shared causes. Verification rate divides attempts created in the period by their current verification state; it is not a historical state snapshot.
 - `APP_PUBLIC_BASE_URL` defaults to localhost for local development. The Compose frontend is loopback-bound for local evaluation; cross-device QR access is not enabled by the supplied Compose configuration. Do not expose demo APIs on a network without production authentication. QR is identification only and does not grant authorization.
 - Demo mutation actor selection uses a public request header and is not identity security. Demo mutations are restricted by mode, role, local request host and environment checks; proper authentication must be added before remote/public use.
-- Docker/Compose runtime must be verified in an environment where Docker is installed and running.
+- Docker/Compose build, startup, API access and volume persistence were manually confirmed by the project team. Codex's current environment cannot independently run Docker; details are separated in the final report.
 - Demo records are fictional. Real monitoring observations are stored only after local explicit provisioning. Physical/macOS ingestion, Windows/Linux runtime, browser, and Docker verification status is reported explicitly in the monitoring guide and phase report.
 
 ## Round 2 submission readiness
 
-- **Application:** local integration checks and the test/build results above are recorded. Docker and Compose were rechecked for Phase 3/4; the `docker` command is unavailable, so `docker compose config`, image builds, startup, frontend/API connectivity and volume persistence remain untested.
-- **Public GitHub repository:** not created or published from this workspace. Publishing requires a separate explicit instruction.
+- **Application:** automated checks pass as listed in the final report. Project-team manual Docker and voice/QR checks are recorded separately.
+- **Public GitHub repository:** the configured public repository is [rebbasrujan1607-hue/LabNexus](https://github.com/rebbasrujan1607-hue/LabNexus). This work does not push changes.
 - **YouTube demonstration:** not recorded or uploaded. The required video must be no longer than three minutes and may be public or unlisted.
 - **Pitch deck:** not prepared. The PDF must be at most 30 pages and 10 MB and cover the problem, solution, addressable market, third-party dependencies and costs, availability risks, and go-to-market strategy.
 - **Optional public deployment:** not deployed.
@@ -225,4 +236,4 @@ Do not claim these submission deliverables are complete until the project team h
 
 ## Hackathon constraints
 
-The central application is being prepared to start with `docker compose up` without `.env` or API keys. Never commit real credentials. Clearly identify sample data and simulated/demo behavior if introduced later. Round 2 deliverables include a public GitHub repository, a public or unlisted YouTube demo up to three minutes, and a pitch deck PDF up to 30 pages and 10 MB. The deck should cover addressable market, third-party dependencies and costs, availability risks and go-to-market strategy. Repository publication and deployment are not performed by this setup.
+The central application starts with `docker compose up --build -d` without a `.env` file or API keys. Never commit real credentials. Clearly label fictional sample data and simulated workflows. The public repository is [rebbasrujan1607-hue/LabNexus](https://github.com/rebbasrujan1607-hue/LabNexus). Remaining deliverables are a public or unlisted YouTube demo up to three minutes and a pitch deck PDF up to 30 pages and 10 MB. The deck should cover addressable market, third-party dependencies and costs, availability risks and go-to-market strategy. This workspace does not push the current local changes or deploy the app.

@@ -11,9 +11,11 @@ VoiceIntent = Literal[
     "REPORT_FAULT",
     "FIND_SOLUTION",
     "LOG_REPAIR",
+    "VERIFY_REPAIR",
     "CHECK_PC_STATUS",
     "CHECK_EXAM_READINESS",
 ]
+VoiceResponseKind = Literal["action", "clarification", "greeting", "help", "unsupported", "unsafe_action"]
 VoiceInputMethod = Literal["wispr_flow_dictation", "manual", "other_voice", "example"]
 OptionalText = Annotated[str | None, StringConstraints(max_length=1000)]
 
@@ -42,7 +44,9 @@ class VoiceInterpretRequest(APIModel):
 
 
 class VoiceExtraction(APIModel):
-    intents: list[VoiceIntent] = Field(min_length=1, max_length=5)
+    intents: list[VoiceIntent] = Field(default_factory=list, max_length=6)
+    response_kind: VoiceResponseKind = "action"
+    response_message: OptionalText = None
     computer_code: OptionalText = None
     laboratory_name: OptionalText = None
     application: OptionalText = None
@@ -65,7 +69,10 @@ class VoiceStatus(APIModel):
 class VoiceInterpretation(APIModel):
     source: Literal["local_rules", "live_ai"]
     input_method: VoiceInputMethod
-    intents: list[VoiceIntent]
+    intents: list[VoiceIntent] = Field(default_factory=list, max_length=6)
+    response_kind: VoiceResponseKind = "action"
+    response_message: str | None = None
+    requested_computer_code: str | None = None
     computer: dict | None = None
     computer_candidates: list[dict] = Field(default_factory=list)
     fault: dict | None = None

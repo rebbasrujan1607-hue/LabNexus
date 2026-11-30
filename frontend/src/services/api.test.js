@@ -1,0 +1,127 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { checkExamReadiness, createVoiceFault, createVoiceRepair, getAnalytics, getComputerQrCode, getHealth, getMonitoringStatus, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './api.js'
+
+function mockFetch(t, implementation) {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = implementation
+  t.after(() => { globalThis.fetch = originalFetch })
+}
+
+test('requestJson sends JSON and the selected demo actor header', async (t) => {
+  mockFetch(t, async (_url, options) => {
+    assert.equal(options.method, 'POST')
+    assert.equal(options.headers['Content-Type'], 'application/json')
+    assert.equal(options.headers['X-Demo-Actor-Id'], '7')
+    assert.deepEqual(JSON.parse(options.body), { title: 'Reported symptom' })
+    return new Response(JSON.stringify({ id: 3 }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+  })
+  assert.deepEqual(await requestJson('/api/faults', { method: 'POST', actorId: 7, body: { title: 'Reported symptom' } }), { id: 3 })
+})
+
+test('requestJson exposes the API error message without leaking response internals', async (t) => {
+  mockFetch(t, async () => new Response(JSON.stringify({ error: { code: 'forbidden', message: 'Choose an authorized demo actor.' } }), { status: 403 }))
+  await assert.rejects(requestJson('/api/faults'), /Choose an authorized demo actor/)
+})
+
+test('requestJson reports malformed backend responses', async (t) => {
+  mockFetch(t, async () => new Response('not json', { status: 502 }))
+  await assert.rejects(requestJson('/api/dashboard'), /did not return valid JSON/)
+})
+
+test('getHealth distinguishes healthy API and database failure states', async (t) => {
+  mockFetch(t, async () => new Response(JSON.stringify({ status: 'healthy', application: 'LabNexus', version: '0.1.0', database: 'connected' }), { status: 200 }))
+  assert.equal((await getHealth()).state, 'connected')
+
+  mockFetch(t, async () => new Response(JSON.stringify({ status: 'degraded', database: 'unavailable' }), { status: 503 }))
+  assert.equal((await getHealth()).state, 'database-unavailable')
+})
+
+test('voice status and interpretation use the backend and preserve input source', async (t) => {
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/voice/status')
+    assert.equal(options.method, 'GET')
+    return new Response(JSON.stringify({ provider: 'local_rules', configured: false, wispr_flow: 'external_dictation_only' }), { status: 200 })
+  })
+  assert.equal((await getVoiceStatus()).wispr_flow, 'external_dictation_only')
+
+  const payload = { text: 'PC-23 status enti?', input_method: 'wispr_flow_dictation' }
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/voice/interpret')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.headers['X-Demo-Actor-Id'], undefined)
+    assert.deepEqual(JSON.parse(options.body), payload)
+    return new Response(JSON.stringify({ source: 'local_rules', intents: ['CHECK_PC_STATUS'] }), { status: 200 })
+  })
+  assert.equal((await interpretVoiceText(payload)).source, 'local_rules')
+})
+
+test('voice mutation wrappers preserve demo actor and distinct verification confirmation', async (t) => {
+  const expected = [
+    ['/api/faults', { title: 'MySQL reported issue' }],
+    ['/api/repairs', { fault_id: 4, repair_description: 'Restarted service' }],
+    ['/api/repairs/11/verify', { outcome: 'verified', verification_details: 'Connection worked', confirmed: true }],
+  ]
+  mockFetch(t, async (url, options) => {
+    const [expectedUrl, body] = expected.shift()
+    assert.equal(url, expectedUrl)
+    assert.equal(options.method, 'POST')
+    assert.equal(options.headers['X-Demo-Actor-Id'], '7')
+    assert.deepEqual(JSON.parse(options.body), body)
+    return new Response(JSON.stringify({ id: 11, verification_status: 'verified' }), { status: 201 })
+  })
+  await createVoiceFault(7, { title: 'MySQL reported issue' })
+  await createVoiceRepair(7, { fault_id: 4, repair_description: 'Restarted service' })
+  await verifyVoiceRepair(7, 11, { outcome: 'verified', verification_details: 'Connection worked', confirmed: true })
+  assert.equal(expected.length, 0)
+})
+
+test('solution search uses the read-only retrieval endpoint without a demo actor header', async (t) => {
+  const payload = { query: 'MySQL service not starting', application: 'MySQL', computer_id: 23, limit: 5 }
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/solutions/search')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.headers['X-Demo-Actor-Id'], undefined)
+    assert.deepEqual(JSON.parse(options.body), payload)
+    return new Response(JSON.stringify({ items: [], total: 0, limit: 5, demo_data: true }), { status: 200 })
+  })
+  assert.equal((await searchSolutions(payload)).demo_data, true)
+})
+
+test('monitoring status uses only the in-memory operator bearer credential', async (t) => {
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/status')
+    assert.equal(options.method, 'GET')
+    assert.equal(options.headers.Authorization, 'Bearer operator-test-token')
+    assert.equal(options.headers['X-Demo-Actor-Id'], undefined)
+    return new Response(JSON.stringify({ items: [], total: 0, generated_at: '2026-11-30T00:00:00Z' }), { status: 200 })
+  })
+  assert.equal((await getMonitoringStatus('operator-test-token')).total, 0)
+})
+
+test('readiness wrapper posts only the selected profile and lab', async (t) => {
+  const payload = { profile_id: 1, lab_id: 2 }
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/exam-readiness/check')
+    assert.equal(options.method, 'POST')
+    assert.deepEqual(JSON.parse(options.body), payload)
+    return new Response(JSON.stringify({ summary: { readiness_percentage: 25 }, is_demo: true }), { status: 200 })
+  })
+  assert.equal((await checkExamReadiness(payload)).summary.readiness_percentage, 25)
+})
+
+test('analytics wrapper serializes the selected period and laboratory filters', async (t) => {
+  mockFetch(t, async (url) => {
+    assert.equal(url, '/api/analytics?lab_id=3&period=7d')
+    return new Response(JSON.stringify({ data_scope: 'demo', faults: { total_reported_in_period: 4 } }), { status: 200 })
+  })
+  assert.equal((await getAnalytics({ lab_id: 3, period: '7d', unused: '' })).faults.total_reported_in_period, 4)
+})
+
+test('computer QR wrapper requests the QR for the selected registered id', async (t) => {
+  mockFetch(t, async (url) => {
+    assert.equal(url, '/api/computers/23/qr-code')
+    return new Response(JSON.stringify({ computer_id: 23, destination_url: 'http://localhost:5173/computers/23' }), { status: 200 })
+  })
+  assert.equal((await getComputerQrCode(23)).computer_id, 23)
+})

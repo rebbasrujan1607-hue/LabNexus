@@ -1,0 +1,559 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { checkExamReadiness, createVoiceFault, createVoiceRepair, getAnalytics, getComputerQrCode, getHealth, getMonitoringStatus, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './services/api.js'
+import frontendPackage from '../package.json'
+import { GlassPanel } from './components/GlassPanel.jsx'
+import { Icon } from './components/Icon.jsx'
+
+const navGroups = [
+  { label: 'Workspace', items: [
+    { label: 'Overview', path: '/', icon: 'grid' },
+    { label: 'Voice assistant', path: '/assistant', icon: 'spark' },
+    { label: 'Laboratories', path: '/labs', icon: 'building' },
+    { label: 'Computers', path: '/computers', icon: 'computer' },
+    { label: 'Monitoring pilot', path: '/monitoring', icon: 'activity' },
+  ] },
+  { label: 'Maintenance', items: [
+    { label: 'Fault reports', path: '/faults', icon: 'alert' },
+    { label: 'Repair history', path: '/repairs', icon: 'wrench' },
+    { label: 'Knowledge base', path: '/knowledge', icon: 'book' },
+  ] },
+  { label: 'Planning', items: [
+    { label: 'Exam readiness', path: '/exams', icon: 'check' },
+    { label: 'Analytics', path: '/analytics', icon: 'chart' },
+    { label: 'Settings', path: '/settings', icon: 'settings' },
+  ] },
+]
+
+const pageNames = Object.fromEntries(navGroups.flatMap((group) => group.items.map((item) => [item.path, item.label])))
+
+function StatusPill({ value }) {
+  const state = String(value || 'unknown').toLowerCase().replaceAll('_', '-')
+  return <span className={`status-pill status-pill--${state}`}><span className="status-pill__dot" />{String(value || 'unknown').replaceAll('_', ' ')}</span>
+}
+
+function PageHeading({ eyebrow, title, description, action }) {
+  return <div className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p className="page-description">{description}</p></div>{action && <div className="heading-action">{action}</div>}</div>
+}
+
+function ErrorState({ error, retry }) {
+  if (!error) return null
+  return <div className="inline-error" role="alert"><Icon name="alert" size={17} /><span>{error}</span>{retry && <button className="text-button" onClick={retry}>Try again</button>}</div>
+}
+
+function LoadingState({ label = 'Loading live LabNexus data…' }) {
+  return <div className="loading-state" role="status"><span className="loading-spinner" />{label}</div>
+}
+
+function EmptyState({ title, detail }) {
+  return <div className="empty-state"><span className="empty-state__icon"><Icon name="inbox" size={21} /></span><strong>{title}</strong><span>{detail}</span></div>
+}
+
+function SolutionMatchCard({ match, compact = false }) {
+  const category = match.match_category?.replaceAll('_', ' ') || 'verified repair'
+  const location = {
+    same_computer: 'Same computer history',
+    same_laboratory: 'Another computer · same lab',
+    another_laboratory: 'Cross-laboratory history',
+    unspecified: 'Institutional history',
+  }[match.source_location] || 'Institutional history'
+  const diagnostics = match.diagnostic_compatibility || {}
+  return <article className={`solution-match-card ${compact ? 'solution-match-card--compact' : ''}`}>
+    <div className="solution-match-card__top"><span className="solution-match-card__application">{match.application || 'General'} · {location}</span><StatusPill value={category} /></div>
+    <h3>{match.problem_title}</h3>
+    {!compact && <p className="solution-match-card__symptoms">Historical symptoms: {match.symptoms}</p>}
+    <div className="solution-block"><span>VERIFIED REPAIR</span><p>{match.solution}</p></div>
+    <p className="solution-match-card__why"><strong>Why this matched:</strong> {match.match_explanation}</p>
+    <details className="solution-match-card__details"><summary>Diagnostic compatibility and applicability</summary><p className="solution-match-card__diagnostics"><strong>Current diagnostics:</strong> {String(diagnostics.status || 'insufficient_evidence').replaceAll('_', ' ')}{diagnostics.supporting_evidence?.length > 0 && ` · ${diagnostics.supporting_evidence.map((item) => `${item.check_name.replaceAll('_', ' ')} ${item.result} (${item.data_source})`).join(', ')}`}{diagnostics.conflicting_evidence?.length > 0 && ` · ${diagnostics.conflicting_evidence.map((item) => `${item.check_name.replaceAll('_', ' ')} ${item.result} (${item.data_source})`).join(', ')}`}</p>{diagnostics.missing_information?.map((item) => <p className="solution-match-card__diagnostics" key={item}>{item}</p>)}{match.applicability_limitations?.length > 0 && <ul className="solution-match-card__limitations">{match.applicability_limitations.map((item) => <li key={item}>{item}</li>)}</ul>}</details>
+    <div className="source-row"><span className="source-avatar">{match.source_pc_code.replace('PC-', '')}</span><span><strong>{match.source_pc_code}</strong><small>{match.source_lab.name} · verified by {match.verified_by.name}</small></span><time>{new Date(match.verified_at).toLocaleDateString()}</time></div>
+    <p className="solution-match-card__evidence">Verification evidence: {match.verification_details}</p>
+    <div className="solution-match-card__links"><Link to={`/knowledge/${match.id}`}>View knowledge entry <Icon name="arrow-right" size={13} /></Link><Link to={`/computers/${match.source_computer_id}`}>Source computer</Link><Link to={`/faults/${match.associated_fault_id}`}>Fault #{match.associated_fault_id}</Link></div>
+    {match.is_demo && <span className="sample-label">Illustrative demonstration record</span>}
+  </article>
+}
+
+function AppShell({ health, actor, users, setActor, children }) {
+  const [collapsed, setCollapsed] = useState(false)
+  const [mobileOpen, setMobileOpen] = useState(false)
+  const location = useLocation()
+  const navigate = useNavigate()
+  const isMonitoringPilot = location.pathname === '/monitoring'
+  const pageTitle = pageNames[location.pathname] || (location.pathname.startsWith('/computers/') ? 'Computer details' : 'LabNexus')
+  const chooseActor = (event) => {
+    const value = event.target.value
+    setActor(value ? users.find((user) => String(user.id) === value) : null)
+  }
+  return <div className={`app-frame ${collapsed ? 'app-frame--collapsed' : ''}`}>
+    <button className="mobile-menu-button glass" aria-label={mobileOpen ? 'Close navigation' : 'Open navigation'} aria-expanded={mobileOpen} onClick={() => setMobileOpen((open) => !open)}><Icon name={mobileOpen ? 'close' : 'menu'} /></button>
+    {mobileOpen && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileOpen(false)} />}
+    <aside className={`sidebar glass ${mobileOpen ? 'sidebar--mobile-open' : ''}`} aria-label="Main navigation">
+      <div className="sidebar-brand-row"><button className="brand" onClick={() => navigate('/')} aria-label="LabNexus overview"><span className="brand-mark"><Icon name="nexus" size={19} /></span><span className="brand-name">LabNexus</span></button><button className="collapse-button" onClick={() => setCollapsed((value) => !value)} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}><Icon name="chevrons" size={17} /></button></div>
+      <div className="sidebar-label">CAMPUS OPERATIONS</div>
+      <nav className="sidebar-nav">{navGroups.map((group) => <div className="nav-group" key={group.label}><p className="nav-group-label">{group.label}</p>{group.items.map((item) => <NavLink key={item.path} to={item.path} end={item.path === '/'} title={collapsed ? item.label : undefined} aria-label={item.label} onClick={() => setMobileOpen(false)} className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}><Icon name={item.icon} size={18} /><span>{item.label}</span>{item.path === '/assistant' && <span className="nav-link__spark" aria-hidden="true">✦</span>}</NavLink>)}</div>)}</nav>
+      <div className="sidebar-bottom"><div className="education-note"><span className="education-note__icon"><Icon name="heart" size={16} /></span><div><strong>Learning without barriers</strong><span>Inclusive Education</span></div></div><div className="sidebar-version">LABNEXUS · v{frontendPackage.version}</div></div>
+    </aside>
+    <div className="main-column">
+      <header className="topbar glass"><div className="breadcrumbs"><span>LabNexus</span><Icon name="chevron-right" size={14} /><strong>{pageTitle}</strong></div><div className="topbar-actions"><span className="data-scope-badge" title={isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span><div className="connection-indicator" role="status"><span className={`connection-dot connection-dot--${health.state}`} /><span>{health.label}</span></div>{!isMonitoringPilot && <><label className="actor-select"><span className="actor-select__label">Demo role</span><select aria-label="Select demo role" value={actor ? actor.id : ''} onChange={chooseActor}><option value="">Choose role</option>{users.map((user) => <option value={user.id} key={user.id}>{user.name} · {user.role.replaceAll('_', ' ')}</option>)}</select></label><div className="user-avatar" aria-label={actor ? `Selected demo role: ${actor.name}` : 'No demo role selected'}>{actor ? actor.name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase() : <Icon name="user" size={17} />}</div></>}</div></header>
+      <main className="main-content">{children}</main>
+      <footer className="app-footer"><span>LabNexus · CodeFlow</span><span>Wispr Flow × Scaler · Inclusive Education</span></footer>
+    </div>
+  </div>
+}
+
+function useResource(path, deps = []) {
+  const [state, setState] = useState({ data: null, loading: true, error: '' })
+  const refresh = useCallback(async () => {
+    setState((current) => ({ ...current, loading: true, error: '' }))
+    try { setState({ data: await requestJson(path), loading: false, error: '' }) }
+    catch (error) { setState({ data: null, loading: false, error: error.message }) }
+  // Path and explicitly supplied dependencies define when to refresh.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, ...deps])
+  useEffect(() => { refresh() }, [refresh])
+  return { ...state, refresh }
+}
+
+function MetricCard({ label, value, icon, note, tone = 'purple' }) {
+  return <GlassPanel className={`metric-card metric-card--${tone}`}><div className="metric-card__top"><span>{label}</span><span className="metric-icon"><Icon name={icon} size={18} /></span></div><div className="metric-value">{value ?? '—'}</div><div className="metric-note">{note}</div></GlassPanel>
+}
+
+function DashboardPage() {
+  const { data, loading, error, refresh } = useResource('/api/dashboard')
+  useEffect(() => {
+    const handleDataChanged = () => refresh()
+    window.addEventListener('labnexus:data-changed', handleDataChanged)
+    return () => window.removeEventListener('labnexus:data-changed', handleDataChanged)
+  }, [refresh])
+  const activity = useMemo(() => (data?.recent_faults || []).slice(0, 5), [data])
+  const distribution = [
+    ['Healthy', data?.healthy_computers || 0, 'healthy'],
+    ['Attention', data?.computers_requiring_attention || 0, 'attention'],
+    ['Critical', data?.critical_computers || 0, 'critical'],
+    ['Offline', data?.offline_computers || 0, 'offline'],
+    ['Unchecked', data?.unchecked_computers || 0, 'unchecked'],
+  ]
+  const total = data?.total_computers || 0
+  let accumulated = 0
+  const ringSegments = distribution.map(([, value, tone]) => {
+    const colors = { healthy: '#55ac86', attention: '#e4ad4a', critical: '#d35d72', offline: '#8998ad', unchecked: '#ced8e7' }
+    const start = total ? accumulated / total * 100 : 0
+    accumulated += value
+    const end = total ? accumulated / total * 100 : 100
+    return `${colors[tone]} ${start}% ${end}%`
+  }).join(', ')
+  const chartDescription = `Computer distribution: ${distribution.map(([label, value]) => `${label} ${value}`).join(', ')}. Counts are derived from registered records.`
+  return <>
+    <PageHeading eyebrow="CAMPUS OVERVIEW" title="Good day, team" description="A live view of available laboratory records, reported issues, and recent maintenance." action={<Link className="button button--primary" to="/assistant"><Icon name="spark" size={16} /> Open voice workspace</Link>} />
+    {loading && <LoadingState />}{!loading && <ErrorState error={error} retry={refresh} />}
+    {data && <>
+      <div className="demo-banner"><span className="demo-banner__mark"><Icon name="info" size={16} /></span><span><strong>Demonstration data</strong> · These fictional sample records are illustrative, not live monitoring results.</span><span className="demo-banner__scope">{data.data_scope}</span></div>
+      <section className="metric-grid" aria-label="Lab health summary">
+        <MetricCard label="Laboratories" value={data.total_laboratories} icon="building" note="Registered in this demo" tone="blue" />
+        <MetricCard label="Computers" value={data.total_computers} icon="computer" note={`${data.healthy_computers} currently recorded healthy`} tone="purple" />
+        <MetricCard label="Open faults" value={data.open_faults} icon="alert" note={`${data.in_progress_faults} in progress · ${data.escalated_faults} escalated`} tone="amber" />
+        <MetricCard label="Verified repairs" value={data.verified_repairs} icon="check" note={`${data.knowledge_base_entries} verified knowledge entries`} tone="green" />
+      </section>
+      <section className="dashboard-grid">
+        <GlassPanel className="distribution-panel"><div className="panel-heading"><div><p className="panel-kicker">COMPUTER HEALTH</p><h2>Status distribution</h2></div><Link to="/computers" className="subtle-link">View computers <Icon name="arrow-right" size={14} /></Link></div>
+          <div className="distribution-layout"><div className="health-ring-wrap"><div className="health-ring" style={{ background: `conic-gradient(${ringSegments})` }} role="img" aria-label={chartDescription}><div className="health-ring__center"><strong>{total}</strong><span>computers</span></div></div><div className="ring-caption">Recorded status<br /><span>from demo diagnostics</span></div></div><div className="distribution-legend">{distribution.map(([label, value, tone]) => <div className="legend-row" key={label}><span className={`legend-dot legend-dot--${tone}`} /><span>{label}</span><strong>{value}</strong><span className="legend-percent">{total ? Math.round(value / total * 100) : 0}%</span></div>)}</div></div>
+        </GlassPanel>
+        <GlassPanel className="activity-panel"><div className="panel-heading"><div><p className="panel-kicker">MAINTENANCE</p><h2>Recent fault reports</h2></div><Link to="/faults" className="icon-link" aria-label="View all fault reports"><Icon name="arrow-right" /></Link></div>
+          {activity.length ? <div className="activity-list">{activity.map((fault) => <Link to="/faults" className="activity-item" key={fault.id}><span className="activity-icon"><Icon name="alert" size={16} /></span><span className="activity-copy"><strong>{fault.title}</strong><small>{fault.lab.name} · {fault.pc_code}</small></span><StatusPill value={fault.status} /></Link>)}</div> : <EmptyState title="No recent fault activity" detail="No fault reports are available in this data scope." />}
+          <Link className="panel-footer-link" to="/faults">Open fault reports <Icon name="arrow-right" size={14} /></Link>
+          <div className="activity-subheading"><span>Recent repair activity</span><Link to="/repairs">All repairs <Icon name="arrow-right" size={12} /></Link></div>
+          {(data.recent_repair_activity || []).slice(0, 3).map((repair) => <Link to="/repairs" className="repair-activity-item" key={repair.id}><span className="repair-activity-icon"><Icon name="wrench" size={14} /></span><span className="activity-copy"><strong>{repair.repair_description}</strong><small>{repair.lab.name} · {repair.pc_code}</small></span><StatusPill value={repair.verification_status} /></Link>)}
+          {(data.recent_repair_activity || []).length === 0 && <p className="no-repair-activity">No repair attempts recorded in this data scope.</p>}
+        </GlassPanel>
+      </section>
+      <section className="assistant-promo glass"><div className="assistant-promo__orb"><span className="orb-core"><Icon name="soundwave" size={25} /></span></div><div className="assistant-promo__copy"><p className="panel-kicker">VOICE-FIRST WORKSPACE</p><h2>Speak naturally. Keep the context.</h2><p>Use Wispr Flow to dictate into an editable field, then review your words before taking action.</p></div><Link to="/assistant" className="button button--light">Explore voice assistant <Icon name="arrow-right" size={15} /></Link><span className="assistant-promo__glow" /></section><nav className="dashboard-tools" aria-label="Planning tools"><Link to="/exams"><Icon name="clipboard" size={15} /> Check examination readiness <Icon name="arrow-right" size={13} /></Link><Link to="/analytics"><Icon name="chart" size={15} /> Review fault analytics <Icon name="arrow-right" size={13} /></Link></nav>
+    </>}
+  </>
+}
+
+function AssistantPage({ actor }) {
+  const examples = ['PC-23 lo MySQL open avvatledu. Previous solution emaina undha?', 'PC-14 status enti?', 'DBMS practical ki lab ready ga undha?', 'PC-22 lo javac command dorakatledu.']
+  const [text, setText] = useState('')
+  const [inputMethod, setInputMethod] = useState('manual')
+  const [voiceStatus, setVoiceStatus] = useState(null)
+  const [labs, setLabs] = useState([])
+  const [computers, setComputers] = useState([])
+  const [result, setResult] = useState(null)
+  const [interpretError, setInterpretError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [labId, setLabId] = useState('')
+  const [computerId, setComputerId] = useState('')
+  const [faultId, setFaultId] = useState('')
+  const [faultTitle, setFaultTitle] = useState('')
+  const [application, setApplication] = useState('')
+  const [symptoms, setSymptoms] = useState('')
+  const [repairDescription, setRepairDescription] = useState('')
+  const [duplicateReviewed, setDuplicateReviewed] = useState(false)
+  const [mutationError, setMutationError] = useState('')
+  const [createdFault, setCreatedFault] = useState(null)
+  const [createdRepair, setCreatedRepair] = useState(null)
+  const [verificationDetails, setVerificationDetails] = useState('')
+  const [verificationConfirmed, setVerificationConfirmed] = useState(false)
+  const [verificationResult, setVerificationResult] = useState(null)
+  const previousTextRef = useRef('')
+  const canReport = actor && ['admin', 'faculty', 'lab_assistant'].includes(actor.role)
+  const canRepair = actor && ['admin', 'lab_assistant'].includes(actor.role)
+
+  useEffect(() => {
+    getVoiceStatus().then(setVoiceStatus).catch(() => setVoiceStatus(null))
+    Promise.all([requestJson('/api/labs?limit=100'), requestJson('/api/computers?limit=100')])
+      .then(([labData, computerData]) => { setLabs(labData.items); setComputers(computerData.items) })
+      .catch(() => { setLabs([]); setComputers([]) })
+  }, [])
+
+  const prepareInput = (value, method = 'example') => {
+    previousTextRef.current = ''
+    setText(value); setInputMethod(method); setResult(null); setLabId(''); setComputerId(''); setFaultId(''); setInterpretError(''); setMutationError(''); setCreatedFault(null); setCreatedRepair(null); setVerificationResult(null); setVerificationDetails(''); setVerificationConfirmed(false)
+  }
+  const interpret = async (event) => {
+    event?.preventDefault()
+    if (!text.trim()) return
+    setBusy(true); setInterpretError(''); setMutationError(''); setCreatedFault(null); setCreatedRepair(null); setVerificationResult(null); setVerificationDetails(''); setVerificationConfirmed(false)
+    try {
+      const payload = { text: text.trim(), input_method: inputMethod }
+      if (labId) payload.laboratory_id = Number(labId)
+      if (computerId) payload.computer_id = Number(computerId)
+      if (faultId) payload.fault_id = Number(faultId)
+      if (previousTextRef.current) payload.context = { previous_text: previousTextRef.current }
+      const interpreted = await interpretVoiceText(payload)
+      interpreted.originalText = text.trim()
+      previousTextRef.current = text.trim()
+      setResult(interpreted)
+      setComputerId(interpreted.computer?.id ? String(interpreted.computer.id) : computerId)
+      setFaultId(interpreted.fault?.id ? String(interpreted.fault.id) : faultId)
+      setFaultTitle(interpreted.problem_title || '')
+      setApplication(interpreted.application || '')
+      setSymptoms(interpreted.reported_symptoms || text.trim())
+      setRepairDescription(interpreted.repair_description || '')
+      setDuplicateReviewed(false)
+    } catch (error) { setInterpretError(error.message) } finally { setBusy(false) }
+  }
+  const inputMethodForRecord = inputMethod === 'example' ? 'manual' : inputMethod
+  const createFault = async () => {
+    setBusy(true); setMutationError('')
+    try {
+      const created = await createVoiceFault(actor?.id, {
+        computer_id: Number(computerId || result?.computer?.id), application: application.trim() || null,
+        title: faultTitle.trim(), description: symptoms.trim(), reported_symptoms: symptoms.trim(), severity: 'unknown',
+        input_method: inputMethodForRecord, transcription: text.trim(),
+      })
+      setCreatedFault(created); setFaultId(String(created.id))
+      window.dispatchEvent(new Event('labnexus:data-changed'))
+    } catch (error) { setMutationError(error.message) } finally { setBusy(false) }
+  }
+  const createRepair = async () => {
+    setBusy(true); setMutationError('')
+    try {
+      const repair = await createVoiceRepair(actor?.id, {
+        fault_id: Number(faultId || result?.fault?.id), repair_description: repairDescription.trim(),
+        input_method: inputMethodForRecord, transcription: text.trim(),
+      })
+      setCreatedRepair(repair)
+      window.dispatchEvent(new Event('labnexus:data-changed'))
+    } catch (error) { setMutationError(error.message) } finally { setBusy(false) }
+  }
+  const verifyRepair = async (outcome) => {
+    setBusy(true); setMutationError('')
+    try {
+      const saved = await verifyVoiceRepair(actor?.id, createdRepair.id, {
+        outcome, verification_details: verificationDetails.trim(), confirmed: true,
+      })
+      setVerificationResult(saved)
+      window.dispatchEvent(new Event('labnexus:data-changed'))
+    } catch (error) { setMutationError(error.message) } finally { setBusy(false) }
+  }
+  const selectedComputer = result?.computer || computers.find((computer) => String(computer.id) === computerId)
+  const needsComputer = result?.intents?.some((intent) => ['REPORT_FAULT', 'LOG_REPAIR', 'CHECK_PC_STATUS'].includes(intent))
+  const reportReady = result?.intents?.includes('REPORT_FAULT') && selectedComputer && faultTitle.trim() && symptoms.trim() && !result.missing_information.includes('laboratory') && (!result.possible_duplicates.length || duplicateReviewed)
+  const repairReady = result?.intents?.includes('LOG_REPAIR') && (faultId || result?.fault?.id) && repairDescription.trim() && !result.missing_information.includes('fault')
+
+  return <>
+    <PageHeading eyebrow="VOICE-FIRST WORKSPACE" title="Tell LabNexus what you need" description="Dictate with Wispr Flow, review the inserted text, and confirm every database change." />
+    <section className="assistant-hero glass"><div className="assistant-hero__visual"><div className="voice-orb" aria-hidden="true"><span className="voice-orb__inner"><Icon name="soundwave" size={32} /></span><i /><i /><i /></div><span className="orb-caption"><span className="orb-caption__dot" /> READY FOR DICTATION</span></div><div className="assistant-hero__content"><p className="panel-kicker">WISPR FLOW · EXTERNAL DICTATION</p><h2>Your words, your way.</h2><p>Focus the editable workspace, activate Wispr Flow using the shortcut configured on your device, then review the inserted text. This orb does not indicate recording.</p><div className="instruction-steps"><span><b>01</b> Focus the transcription field</span><span><b>02</b> Dictate with Wispr Flow</span><span><b>03</b> Review and interpret</span></div></div></section>
+    <GlassPanel className="transcription-panel"><div className="panel-heading"><div><p className="panel-kicker">EDITABLE TRANSCRIPTION</p><h2>What would you like help with?</h2></div><label className="input-method-label">Input source<select aria-label="Declared text input source" value={inputMethod} onChange={(event) => setInputMethod(event.target.value)}><option value="manual">Typed manually</option><option value="wispr_flow_dictation">Wispr Flow used</option><option value="other_voice">Other voice input</option><option value="example">Example text (not dictated)</option></select></label></div><label className="sr-only" htmlFor="transcription">Editable text for Wispr Flow dictation</label><textarea id="transcription" className="transcription-input" value={text} onChange={(event) => { if (result?.originalText) previousTextRef.current = result.originalText; setText(event.target.value); setResult(null); setLabId(''); setComputerId(''); setFaultId('') }} placeholder="Click here, activate Wispr Flow, and describe the issue…" rows={5} maxLength={3000} /><div className="transcription-footer"><span>{text.length}/3000 characters · Review the transcript before interpretation.</span><span><button type="button" className="text-button" onClick={() => prepareInput('','manual')} disabled={!text}>Clear</button> <button type="button" className="button button--primary" onClick={interpret} disabled={!text.trim() || busy}>{busy ? 'Interpreting…' : 'Interpret text'} <Icon name="arrow-right" size={14} /></button></span></div><div className="voice-hint">{voiceStatus?.message || 'Checking optional AI configuration…'} {voiceStatus?.provider === 'openai' && <span>Only the utterance and optional prior user text are sent to the configured AI provider.</span>}</div>{interpretError && <ErrorState error={interpretError} />}</GlassPanel>
+    <div className="assistant-columns"><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">TRY A PHRASE</p><h2>Example commands</h2></div></div><div className="example-command-list">{examples.map((example) => <button type="button" className="example-command" onClick={() => prepareInput(example)} key={example}><span className="example-command__icon"><Icon name="quote" size={15} /></span><span>{example}</span><Icon name="arrow-up-right" size={14} /></button>)}</div><p className="helper-note">Examples are inserted as text and are not Wispr Flow dictation. Their records are labeled manual if you confirm an action.</p></GlassPanel><GlassPanel className="assistant-status-panel"><span className="feature-icon feature-icon--purple"><Icon name="spark" size={19} /></span><p className="panel-kicker">INTERPRETATION STATUS</p><h2>{voiceStatus?.configured ? 'Optional AI configured' : 'Local rules available'}</h2><p>{voiceStatus?.configured ? 'A configured provider returns schema-validated intent fields. Results remain reviewable and do not execute actions.' : 'Without provider credentials, a small deterministic rule set is used. Its results are labeled local rules, not live AI.'}</p><span className="phase-tag">Wispr Flow remains external dictation</span></GlassPanel></div>
+    {result && <GlassPanel className="voice-result-panel" aria-live="polite"><div className="panel-heading"><div><p className="panel-kicker">REVIEW BEFORE ACTION</p><h2>Interpretation and matching records</h2></div><span className={`source-badge source-badge--${result.source}`}>{result.source === 'live_ai' ? 'Live AI' : 'Local rules'}</span></div><p className="helper-note">{result.provider_message}</p><div className="intent-chips">{result.intents.map((intent) => <span className="intent-chip" key={intent}>{intent.replaceAll('_', ' ')}</span>)}</div>
+      {result.clarification_question && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>{result.clarification_question}</span></div>}
+      {(result.computer_candidates.length > 0 || result.examination_profile?.laboratory_candidates?.length > 0) && <label className="field-label">Choose laboratory context<select className="standalone-select" value={labId} onChange={(event) => setLabId(event.target.value)}><option value="">Select laboratory</option>{labs.map((lab) => <option key={lab.id} value={lab.id}>{lab.name}</option>)}</select><small>PC codes may repeat across laboratories; LabNexus will not choose one arbitrarily. Select a lab and interpret again to calculate its readiness.</small></label>}
+      {needsComputer && !selectedComputer && <label className="field-label">Computer<select className="standalone-select" value={computerId} onChange={(event) => setComputerId(event.target.value)}><option value="">Select computer</option>{computers.filter((computer) => !labId || String(computer.lab_id) === labId).map((computer) => <option key={computer.id} value={computer.id}>{computer.pc_code} · {labs.find((lab) => lab.id === computer.lab_id)?.name}</option>)}</select></label>}
+      {selectedComputer && <div className="voice-context-card"><strong>{selectedComputer.pc_code}</strong><span>{selectedComputer.lab_name || labs.find((lab) => lab.id === selectedComputer.lab_id)?.name}</span><StatusPill value={selectedComputer.status} />{result.computer_status && <div className="diagnostic-mini-list">{result.computer_status.latest_diagnostics.map((check) => <span key={check.check_name}>{check.check_name.replaceAll('_',' ')} · {check.result} · {check.data_source}</span>)}</div>}</div>}
+      {result.intents.includes('REPORT_FAULT') && !createdFault && <div className="voice-edit-grid"><label>Application <span className="optional">optional</span><input value={application} maxLength={120} onChange={(event) => setApplication(event.target.value)} /></label><label>Fault title<input value={faultTitle} maxLength={240} onChange={(event) => setFaultTitle(event.target.value)} /></label><label className="form-wide">Reported symptoms<textarea rows={3} value={symptoms} onChange={(event) => setSymptoms(event.target.value)} /><small>These are user-reported symptoms, not a confirmed cause.</small></label></div>}
+      {result.possible_duplicates.length > 0 && <div className="possible-duplicates"><strong>Possible duplicate open reports</strong><p>These unresolved reports may describe the same current incident. Review before creating another report.</p>{result.possible_duplicates.map((fault) => <p key={fault.id}><Link to={`/computers/${fault.computer_id}`}>#{fault.id} · {fault.pc_code} · {fault.title} ({fault.status})</Link></p>)}<label className="confirm-check"><input type="checkbox" checked={duplicateReviewed} onChange={(event) => setDuplicateReviewed(event.target.checked)} />I reviewed these possible duplicates and still want a new report.</label></div>}
+      {result.possible_recurring?.length > 0 && <div className="recurring-issues"><strong>Similar resolved incidents</strong><p>These are historical recurrences, not duplicate reports of the current incident.</p>{result.possible_recurring.map((fault) => <p key={fault.id}><Link to={`/computers/${fault.computer_id}`}>#{fault.id} · {fault.pc_code} · {fault.title} · resolved</Link></p>)}</div>}
+      {result.knowledge_matches.length > 0 && <div className="voice-matches"><h3><Icon name="book" size={16} /> Ranked verified solutions from LabNexus records</h3>{result.knowledge_matches.map((match) => <SolutionMatchCard match={match} compact key={match.id} />)}</div>}
+      {result.intents.includes('FIND_SOLUTION') && result.knowledge_matches.length === 0 && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>No relevant verified solution was found in the current demonstration knowledge base. Escalate to a lab assistant and document a repair after testing it. <Link to="/faults">Open fault reports</Link></span></div>}
+      {result.intents.includes('LOG_REPAIR') && !createdRepair && <div className="voice-edit-grid"><label className="form-wide">Repair performed<input value={repairDescription} onChange={(event) => setRepairDescription(event.target.value)} placeholder="Describe exactly what was done…" /></label>{result.fault_candidates.length > 0 && <label>Fault to update<select className="standalone-select" value={faultId} onChange={(event) => setFaultId(event.target.value)}><option value="">Select fault</option>{result.fault_candidates.map((fault) => <option value={fault.id} key={fault.id}>#{fault.id} · {fault.title}</option>)}</select></label>}</div>}
+      {result.examination_profile && <div className="voice-context-card"><strong>{result.examination_profile.name}{result.examination_profile.laboratory ? ` · ${result.examination_profile.laboratory.name}` : ''}</strong><span>{result.examination_profile.message || 'Select a laboratory and interpret again to assess stored checks.'}</span><div className="diagnostic-mini-list">{result.examination_profile.required_checks.map((check) => <span key={check.check_name}>{check.check_name} · expected {check.expected_result}</span>)}</div>{result.readiness_assessment && <><div className="readiness-voice-summary"><b>{result.readiness_assessment.summary.readiness_percentage}% ready</b><span>{result.readiness_assessment.summary.ready_computers} of {result.readiness_assessment.summary.total_computers} computers have fresh passing sample checks.</span>{result.readiness_assessment.computers.filter((computer) => computer.readiness_status !== 'ready').slice(0, 5).map((computer) => <span key={computer.computer_id}><Link to={`/computers/${computer.computer_id}`}>{computer.pc_code}</Link> · {computer.readiness_status}: {computer.main_issue}</span>)}<Link to="/exams">Open examination readiness</Link></div><span className="sample-label">Stored demonstration diagnostics · not a live check</span></>}</div>}
+      {result.missing_information.length > 0 && <p className="helper-note">Still needed: {result.missing_information.join(', ').replaceAll('_', ' ')}. Edit the text or select the missing record, then interpret again.</p>}
+      {createdFault && <div className="success-box" role="status">Fault #{createdFault.id} was saved as open. No cause was inferred. <Link to="/faults">View fault reports</Link></div>}
+      {result.intents.includes('REPORT_FAULT') && !createdFault && <div className="voice-actions"><button className="button button--primary" onClick={createFault} disabled={!reportReady || !canReport || busy}>{busy ? 'Saving…' : 'Confirm and create fault'}</button>{!actor && <span>Choose a demo role in the top bar. This is a local demo selector, not authentication.</span>}</div>}
+      {result.intents.includes('LOG_REPAIR') && !createdRepair && <div className="voice-actions"><button className="button button--primary" onClick={createRepair} disabled={!repairReady || !canRepair || busy}>{busy ? 'Saving…' : 'Confirm and save unverified repair'}</button><span>A repair attempt does not resolve the fault or create trusted knowledge.</span></div>}
+      {createdRepair && !verificationResult && <section className="verification-box"><h3>Repair attempt #{createdRepair.id} saved as unverified</h3><p>A separate human verification is required before the fault can be resolved.</p><label className="field-label">Verification evidence<textarea className="standalone-textarea" rows={3} value={verificationDetails} onChange={(event) => setVerificationDetails(event.target.value)} placeholder="Describe the test performed and its observed result…" /></label><label className="confirm-check"><input type="checkbox" checked={verificationConfirmed} onChange={(event) => setVerificationConfirmed(event.target.checked)} />I performed or reviewed this test and confirm this outcome.</label><div className="verification-actions"><button className="button button--primary" onClick={() => verifyRepair('verified')} disabled={!canRepair || !verificationConfirmed || !verificationDetails.trim() || busy}>Confirm successful verification</button><button className="button button--quiet" onClick={() => verifyRepair('failed')} disabled={!canRepair || !verificationConfirmed || !verificationDetails.trim() || busy}>Record failed verification</button></div></section>}
+      {verificationResult && <div className="success-box" role="status">Repair recorded as {verificationResult.verification_status}. {verificationResult.knowledge_entry_id ? 'A verified knowledge entry now retains its source.' : 'No knowledge entry was created.'} <Link to="/repairs">View repair history</Link></div>}
+      {mutationError && <ErrorState error={mutationError} />}
+    </GlassPanel>}
+  </>
+}
+
+function LaboratoriesPage() {
+  const { data, loading, error, refresh } = useResource('/api/labs?limit=100')
+  return <><PageHeading eyebrow="LABORATORY MANAGEMENT" title="Your laboratories" description="Browse registered teaching labs and their recorded computer health." />{loading && <LoadingState />}{!loading && <ErrorState error={error} retry={refresh} />}{data && <>{data.items.length ? <div className="lab-grid">{data.items.map((lab) => <GlassPanel className="lab-card" key={lab.id}><div className="lab-card__top"><span className="feature-icon feature-icon--blue"><Icon name="building" size={20} /></span><StatusPill value={lab.is_demo ? 'sample' : 'active'} /></div><p className="panel-kicker">{lab.lab_code}</p><h2>{lab.name}</h2><p className="lab-location"><Icon name="pin" size={15} />{lab.location || 'Location not specified'}</p><div className="lab-card__counts"><span><strong>{lab.computer_count}</strong> computers</span>{Object.entries(lab.computer_status_counts || {}).slice(0, 3).map(([status, count]) => <span key={status}><i className={`legend-dot legend-dot--${status}`} />{count} {status}</span>)}</div><Link className="panel-footer-link" to={`/computers?lab=${lab.id}`}>View computers <Icon name="arrow-right" size={14} /></Link></GlassPanel>)}</div> : <EmptyState title="No laboratories found" detail="The API returned no laboratories in this data scope." />}</>}</>
+}
+
+function ComputersPage() {
+  const location = useLocation()
+  const searchParams = new URLSearchParams(location.search)
+  const [labId, setLabId] = useState(searchParams.get('lab') || '')
+  const [status, setStatus] = useState('')
+  const [search, setSearch] = useState(searchParams.get('pc') || '')
+  const labs = useResource('/api/labs?limit=100')
+  const query = new URLSearchParams({ limit: '100' })
+  if (labId) query.set('lab_id', labId)
+  if (status) query.set('status', status)
+  if (search.trim()) query.set('search', search.trim())
+  const resource = useResource(`/api/computers?${query.toString()}`, [labId, status, search])
+  const [selected, setSelected] = useState(null)
+  const [detail, setDetail] = useState(null)
+  const [detailError, setDetailError] = useState('')
+  const [qrData, setQrData] = useState(null)
+  const [qrLoading, setQrLoading] = useState(false)
+  const [qrError, setQrError] = useState('')
+  const dialogRef = useRef(null)
+  const closeButtonRef = useRef(null)
+  const previousFocus = useRef(null)
+  useEffect(() => {
+    if (!selected) return undefined
+    closeButtonRef.current?.focus()
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setSelected(null)
+        window.requestAnimationFrame(() => previousFocus.current?.focus())
+      } else if (event.key === 'Tab') {
+        const focusable = dialogRef.current?.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+        if (!focusable?.length) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [selected])
+  const openDetails = async (computer) => {
+    previousFocus.current = document.activeElement
+    setSelected(computer)
+    setDetail(null)
+    setDetailError('')
+    setQrData(null)
+    setQrError('')
+    try { setDetail(await requestJson(`/api/computers/${computer.id}`)) } catch (error) { setDetailError(error.message) }
+  }
+  const closeDetails = () => { setSelected(null); window.requestAnimationFrame(() => previousFocus.current?.focus()) }
+  const generateComputerQr = async () => {
+    if (!detail?.is_demo) return
+    setQrLoading(true)
+    setQrError('')
+    try { setQrData(await getComputerQrCode(detail.id)) }
+    catch (error) { setQrData(null); setQrError(error.message) }
+    finally { setQrLoading(false) }
+  }
+  return <><PageHeading eyebrow="COMPUTER MANAGEMENT" title="Computer inventory" description="Recorded computer statuses and diagnostic summaries. Missing or unknown checks remain visible as unknown." />
+    <GlassPanel className="filter-bar"><label className="search-box"><Icon name="search" size={17} /><span className="sr-only">Search computer code</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search PC code…" /></label><label className="filter-select"><span className="sr-only">Filter by laboratory</span><select value={labId} onChange={(event) => setLabId(event.target.value)}><option value="">All laboratories</option>{(labs.data?.items || []).map((lab) => <option key={lab.id} value={lab.id}>{lab.name}</option>)}</select></label><label className="filter-select"><span className="sr-only">Filter by status</span><select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All statuses</option>{['healthy', 'attention', 'critical', 'offline', 'unchecked'].map((item) => <option key={item} value={item}>{item}</option>)}</select></label></GlassPanel>
+    {resource.loading && <LoadingState />}{!resource.loading && <ErrorState error={resource.error} retry={resource.refresh} />}{resource.data && <><div className="results-line">{resource.data.total} computers <span>·</span> {resource.data.items.filter((item) => item.is_demo).length ? 'Demonstration records' : 'Current data scope'}</div><div className="computer-grid">{resource.data.items.map((computer) => { const lab = labs.data?.items?.find((item) => item.id === computer.lab_id); return <button className="computer-card glass" key={computer.id} onClick={() => openDetails(computer)}><div className="computer-card__top"><span className={`computer-glyph computer-glyph--${computer.status}`}><Icon name="computer" size={20} /></span><StatusPill value={computer.status} /></div><h2>{computer.pc_code}</h2><p>{lab?.name || `Laboratory ${computer.lab_id}`}</p><div className="computer-card__meta"><span><Icon name="monitor" size={14} />{computer.hostname || 'Hostname unavailable'}</span><span><Icon name="clock" size={14} />{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'No heartbeat recorded'}</span></div><span className="computer-card__open">Open details <Icon name="arrow-right" size={14} /></span></button>})}</div>{resource.data.items.length === 0 && <EmptyState title="No computers match" detail="Try changing or clearing the filters." />}</>}
+    {selected && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDetails() }}><section ref={dialogRef} tabIndex={-1} className="detail-modal glass" role="dialog" aria-modal="true" aria-labelledby="computer-modal-title"><button ref={closeButtonRef} className="modal-close" onClick={closeDetails} aria-label="Close computer details"><Icon name="close" /></button>{detail ? <><p className="panel-kicker">COMPUTER DETAILS · {detail.lab.name}</p><h2 id="computer-modal-title">{detail.pc_code}</h2><div className="detail-status"><StatusPill value={detail.status} /><span>{detail.is_demo ? 'Illustrative demonstration record' : 'Registered computer'}</span></div><div className="detail-facts"><span><small>Hostname</small><strong>{detail.hostname || 'Not reported'}</strong></span><span><small>Operating system</small><strong>{detail.operating_system || 'Not reported'}</strong></span><span><small>Last heartbeat</small><strong>{detail.last_seen_at ? new Date(detail.last_seen_at).toLocaleString() : 'Not reported'}</strong></span><span><small>Active faults</small><strong>{detail.active_fault_count}</strong></span></div><h3>Latest recorded checks</h3>{detail.diagnostic_summaries.length ? <div className="check-list">{detail.diagnostic_summaries.map((check) => <div className="check-row" key={`${check.check_name}:${check.checked_at}`}><span>{check.check_name.replaceAll('_', ' ')}</span><StatusPill value={check.result} /></div>)}</div> : <EmptyState title="No diagnostic results" detail="No checks have been reported for this computer." />}<section className="computer-qr-section" aria-labelledby="computer-qr-title"><div className="computer-qr-copy"><p className="panel-kicker">COMPUTER IDENTIFICATION</p><h3 id="computer-qr-title">QR code · {detail.pc_code}</h3><p>Encodes this computer’s LabNexus details URL only. The QR code does not grant access.</p>{detail.is_demo && <button type="button" className="button button--primary" onClick={generateComputerQr} disabled={qrLoading}>{qrLoading ? 'Generating QR code…' : qrData ? 'Regenerate QR code' : 'Generate QR code'} <Icon name="arrow-right" size={14} /></button>}{!detail.is_demo && <p className="helper-note">QR generation is currently available for eligible demonstration computers only.</p>}{qrError && <ErrorState error={qrError} retry={generateComputerQr} />}{qrData && <><div className="qr-identity"><strong>{qrData.pc_code}</strong><span>{qrData.laboratory}</span></div><p className="qr-destination-label">Encoded destination</p><a className="qr-destination" href={qrData.destination_url}>{qrData.destination_url}</a><a className="button button--quiet qr-download" href={qrData.qr_code_data_url} download={`${qrData.pc_code.toLowerCase()}-labnexus-qr.png`} aria-label={`Download QR code PNG for ${qrData.pc_code}`}><Icon name="download" size={15} /> Download QR code (PNG)</a></>}</div>{qrData && <img className="computer-qr-image" src={qrData.qr_code_data_url} alt={`Generated QR code linking to ${qrData.pc_code} details`} width="180" height="180" />}</section><Link to={`/faults?computer=${detail.id}`} className="button button--primary computer-detail-fault-link" onClick={closeDetails}>View fault reports</Link></> : detailError ? <ErrorState error={detailError} /> : <LoadingState label="Loading computer details…" />}</section></div>}
+  </>
+}
+
+function FaultsPage({ actor }) {
+  const location = useLocation()
+  const [computerId, setComputerId] = useState(new URLSearchParams(location.search).get('computer') || '')
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('')
+  const [showForm, setShowForm] = useState(false)
+  const [form, setForm] = useState({ computer_id: '', application: '', title: '', description: '', reported_symptoms: '', severity: 'unknown', input_method: 'manual' })
+  const [formError, setFormError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const labs = useResource('/api/labs?limit=100')
+  const computers = useResource('/api/computers?limit=100')
+  const query = new URLSearchParams({ limit: '100' }); if (search) query.set('search', search); if (status) query.set('status', status); if (computerId) query.set('computer_id', computerId)
+  const faults = useResource(`/api/faults?${query}`, [search, status, computerId])
+  const changeStatus = async (fault, nextStatus) => {
+    try { await requestJson(`/api/faults/${fault.id}/status`, { method: 'PATCH', actorId: actor?.id, body: { status: nextStatus } }); faults.refresh() }
+    catch (error) { setFormError(error.message) }
+  }
+  const submitFault = async (event) => {
+    event.preventDefault(); setSaving(true); setFormError('')
+    try { await requestJson('/api/faults', { method: 'POST', actorId: actor?.id, body: { ...form, computer_id: Number(form.computer_id), application: form.application || null } }); setShowForm(false); setForm({ computer_id: '', application: '', title: '', description: '', reported_symptoms: '', severity: 'unknown', input_method: 'manual' }); faults.refresh() }
+    catch (error) { setFormError(error.message) } finally { setSaving(false) }
+  }
+  const canReport = actor && ['admin', 'faculty', 'lab_assistant'].includes(actor.role)
+  return <><PageHeading eyebrow="FAULT MANAGEMENT" title="Fault reports" description="Reported symptoms are kept separate from confirmed diagnostic findings." action={<button className="button button--primary" onClick={() => { setShowForm((open) => !open); setFormError('') }}><Icon name="plus" size={16} /> Report a fault</button>} />
+    <GlassPanel className="filter-bar"><label className="search-box"><Icon name="search" size={17} /><span className="sr-only">Search faults</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search reports…" /></label><label className="filter-select"><span className="sr-only">Filter by status</span><select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All statuses</option>{['open', 'in_progress', 'escalated', 'resolved'].map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}</select></label>{computerId && <button className="text-button" onClick={() => setComputerId('')}>Clear computer filter</button>}</GlassPanel>
+    {showForm && <GlassPanel className="form-panel"><div className="panel-heading"><div><p className="panel-kicker">NEW REPORT</p><h2>Describe the reported issue</h2></div><button className="icon-button" onClick={() => setShowForm(false)} aria-label="Close report form"><Icon name="close" /></button></div>{!actor && <div className="inline-error" role="status">Choose a demo role in the top bar to create a demonstration report.</div>}{formError && <ErrorState error={formError} />}<form className="data-form" onSubmit={submitFault}><label>Computer<select required value={form.computer_id} onChange={(event) => setForm({ ...form, computer_id: event.target.value })}><option value="">Select a computer</option>{(computers.data?.items || []).map((computer) => <option key={computer.id} value={computer.id}>{computer.pc_code} · {labs.data?.items?.find((lab) => lab.id === computer.lab_id)?.name}</option>)}</select></label><label>Application <span className="optional">optional</span><input value={form.application} onChange={(event) => setForm({ ...form, application: event.target.value })} maxLength="120" /></label><label className="form-wide">Title<input required value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} maxLength="240" /></label><label className="form-wide">Description<textarea required rows="2" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><label className="form-wide">Reported symptoms<textarea required rows="2" value={form.reported_symptoms} onChange={(event) => setForm({ ...form, reported_symptoms: event.target.value })} /><small>Describe what was observed; this is not a verified diagnosis.</small></label><label>Severity<select value={form.severity} onChange={(event) => setForm({ ...form, severity: event.target.value })}>{['unknown', 'low', 'medium', 'high', 'critical'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Input method<select value={form.input_method} onChange={(event) => setForm({ ...form, input_method: event.target.value })}><option value="manual">Manual</option><option value="wispr_flow_dictation">Wispr Flow dictation (declared)</option><option value="other_voice">Other voice input (declared)</option></select></label><div className="form-actions form-wide"><button className="button button--primary" type="submit" disabled={!canReport || saving}>{saving ? 'Saving…' : 'Create fault report'}</button></div></form></GlassPanel>}
+    {faults.loading && <LoadingState />}{!faults.loading && <ErrorState error={faults.error} retry={faults.refresh} />}{faults.data && <GlassPanel className="table-panel"><div className="table-scroll"><table><thead><tr><th>Issue</th><th>Computer / lab</th><th>Severity</th><th>Status</th><th>Reported</th><th>Next action</th></tr></thead><tbody>{faults.data.items.map((fault) => <tr key={fault.id}><td><strong>{fault.title}</strong><small>{fault.application || 'Application not specified'} · reported symptoms</small></td><td>{fault.computer.pc_code}<small>{fault.laboratory.name}</small></td><td><StatusPill value={fault.severity} /></td><td><StatusPill value={fault.status} /></td><td>{new Date(fault.reported_at).toLocaleDateString()}</td><td>{fault.status === 'open' && actor && ['admin', 'lab_assistant'].includes(actor.role) ? <button className="text-button" onClick={() => changeStatus(fault, 'in_progress')}>Start work</button> : fault.status === 'in_progress' && actor && ['admin', 'lab_assistant'].includes(actor.role) ? <button className="text-button" onClick={() => changeStatus(fault, 'escalated')}>Escalate</button> : <Link className="text-button" to="/repairs">Repair history</Link>}</td></tr>)}</tbody></table></div>{faults.data.items.length === 0 && <EmptyState title="No fault reports found" detail="Adjust the filters or create a report if a demo actor is selected." />}</GlassPanel>}
+  </>
+}
+
+function RepairsPage({ actor }) {
+  const [faultId, setFaultId] = useState('')
+  const [description, setDescription] = useState('')
+  const [selectedRepair, setSelectedRepair] = useState(null)
+  const [verification, setVerification] = useState('')
+  const [confirmed, setConfirmed] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const faults = useResource('/api/faults?status=open&limit=100')
+  const repairs = useResource('/api/repairs?limit=100')
+  const mutate = async (path, method, body) => { setMessage(''); setError(''); try { await requestJson(path, { method, actorId: actor?.id, body }); setMessage('Update saved.'); setDescription(''); setVerification(''); setSelectedRepair(null); setConfirmed(false); repairs.refresh(); faults.refresh() } catch (err) { setError(err.message) } }
+  const canManage = actor && ['admin', 'lab_assistant'].includes(actor.role)
+  return <><PageHeading eyebrow="MAINTENANCE" title="Repair history" description="Track attempts and record human verification. Unverified and failed attempts remain in the history." />{error && <ErrorState error={error} />}{message && <div className="success-note" role="status"><Icon name="check" size={16} />{message}</div>}
+    <div className="assistant-columns"><GlassPanel className="form-panel"><div className="panel-heading"><div><p className="panel-kicker">NEW ATTEMPT</p><h2>Document a repair</h2></div></div>{!actor && <p className="helper-note">Choose a demo role in the top bar to create a demonstration repair.</p>}<form className="data-form data-form--single" onSubmit={(event) => { event.preventDefault(); mutate('/api/repairs', 'POST', { fault_id: Number(faultId), repair_description: description, input_method: 'manual' }) }}><label>Open fault<select required value={faultId} onChange={(event) => setFaultId(event.target.value)}><option value="">Select a fault</option>{(faults.data?.items || []).map((fault) => <option value={fault.id} key={fault.id}>{fault.computer.pc_code} · {fault.title}</option>)}</select></label><label>Repair performed<textarea required rows="4" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe the action taken…" /></label><button className="button button--primary" disabled={!canManage}>Save unverified attempt</button><small>New repair attempts always begin unverified. This does not resolve the fault.</small></form></GlassPanel><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">VERIFICATION</p><h2>Confirm a repair result</h2></div></div><label className="field-label">Unverified attempt<select className="standalone-select" value={selectedRepair || ''} onChange={(event) => setSelectedRepair(event.target.value)}><option value="">Select repair</option>{(repairs.data?.items || []).filter((repair) => repair.verification_status === 'unverified').map((repair) => <option key={repair.id} value={repair.id}>#{repair.id} · {repair.repair_description.slice(0, 55)}</option>)}</select></label><label className="field-label">Verification evidence<textarea className="standalone-textarea" rows="3" value={verification} onChange={(event) => setVerification(event.target.value)} placeholder="What was tested and observed?" /></label><label className="confirm-check"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />I performed or reviewed this verification.</label><div className="verification-actions"><button className="button button--primary" disabled={!canManage || !selectedRepair || !verification.trim() || !confirmed} onClick={() => mutate(`/api/repairs/${selectedRepair}/verify`, 'POST', { outcome: 'verified', verification_details: verification, confirmed: true })}>Verify successful repair</button><button className="button button--quiet" disabled={!canManage || !selectedRepair || !verification.trim() || !confirmed} onClick={() => mutate(`/api/repairs/${selectedRepair}/verify`, 'POST', { outcome: 'failed', verification_details: verification, confirmed: true })}>Record failure</button></div></GlassPanel></div>
+    {repairs.loading && <LoadingState />}{!repairs.loading && <ErrorState error={repairs.error} retry={repairs.refresh} />}{repairs.data && <GlassPanel className="table-panel"><div className="panel-heading table-heading"><div><p className="panel-kicker">REPAIR RECORDS</p><h2>{repairs.data.total} attempts</h2></div></div><div className="table-scroll"><table><thead><tr><th>Repair</th><th>Fault</th><th>Verification</th><th>Verified at</th><th>Knowledge</th></tr></thead><tbody>{repairs.data.items.map((repair) => <tr key={repair.id}><td><strong>{repair.repair_description}</strong><small>Attempt #{repair.id}</small></td><td>Fault #{repair.fault_id}</td><td><StatusPill value={repair.verification_status} /></td><td>{repair.verified_at ? new Date(repair.verified_at).toLocaleString() : '—'}</td><td>{repair.knowledge_entry_id ? `Entry #${repair.knowledge_entry_id}` : '—'}</td></tr>)}</tbody></table></div></GlassPanel>}
+  </>
+}
+
+function KnowledgePage() {
+  const [search, setSearch] = useState('')
+  const [application, setApplication] = useState('')
+  const [labId, setLabId] = useState('')
+  const [targetComputerId, setTargetComputerId] = useState('')
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState('')
+  const [ranked, setRanked] = useState(null)
+  const base = useResource('/api/knowledge-base?limit=100')
+  const labs = useResource('/api/labs?limit=100')
+  const computers = useResource('/api/computers?limit=100')
+  const submit = async (event) => {
+    event.preventDefault(); setSearching(true); setSearchError('')
+    try {
+      const payload = { limit: 20 }
+      if (search.trim()) payload.query = search.trim()
+      if (application) payload.application = application
+      if (labId) payload.laboratory_id = Number(labId)
+      if (targetComputerId) payload.computer_id = Number(targetComputerId)
+      setRanked(await searchSolutions(payload))
+    } catch (error) { setSearchError(error.message) } finally { setSearching(false) }
+  }
+  const entries = ranked ? ranked.items : (base.data?.items || [])
+  return <><PageHeading eyebrow="INSTITUTIONAL MEMORY" title="Verified knowledge base" description="Search historical repairs ranked by application, symptom similarity, computer history, and recency. Every recommendation keeps its source and verification evidence." />
+    <form className="knowledge-search-panel glass" onSubmit={submit}><label className="knowledge-natural-search"><Icon name="search" size={19} /><span className="sr-only">Search verified repairs in natural language</span><input value={search} onChange={(event) => setSearch(event.target.value)} maxLength={2000} placeholder="Describe the issue, e.g. MySQL service will not start…" /></label><label className="knowledge-filter">Application<select value={application} onChange={(event) => setApplication(event.target.value)}><option value="">All applications</option>{['MySQL','Java','Jupyter','Python','NumPy','Pandas','Scikit-learn','Node.js','Network'].map((item) => <option key={item}>{item}</option>)}</select></label><label className="knowledge-filter">Laboratory scope<select value={labId} onChange={(event) => setLabId(event.target.value)}><option value="">All laboratories</option>{(labs.data?.items || []).map((lab) => <option key={lab.id} value={lab.id}>{lab.name}</option>)}</select></label><label className="knowledge-filter">Compare with computer<select value={targetComputerId} onChange={(event) => setTargetComputerId(event.target.value)}><option value="">No computer selected</option>{(computers.data?.items || []).map((computer) => <option key={computer.id} value={computer.id}>{computer.pc_code} · {labs.data?.items?.find((lab) => lab.id === computer.lab_id)?.name}</option>)}</select></label><button className="button button--primary" type="submit" disabled={searching || (!search.trim() && !application && !labId)}>{searching ? 'Searching…' : 'Find verified solutions'} <Icon name="arrow-right" size={14} /></button></form>
+    {base.loading && !ranked && <LoadingState label="Loading verified institutional records…" />}{base.error && !ranked && <ErrorState error={base.error} retry={base.refresh} />}{labs.error && <ErrorState error={`Laboratory filters unavailable: ${labs.error}`} retry={labs.refresh} />}{computers.error && <ErrorState error={`Computer context unavailable: ${computers.error}`} retry={computers.refresh} />}{searchError && <ErrorState error={searchError} />}
+    {ranked && <p className="results-line" aria-live="polite">{ranked.total} relevant verified {ranked.total === 1 ? 'repair' : 'repairs'} · ranked by documented rules</p>}
+    {ranked && !ranked.items.length && <GlassPanel><EmptyState title="No sufficiently relevant verified repair" detail={ranked.no_results_message || 'Try a specific application or symptom, or escalate the issue to a lab assistant.'} /></GlassPanel>}
+    {entries.length > 0 && <div className="knowledge-results">{ranked ? entries.map((match) => <SolutionMatchCard key={match.id} match={match} />) : entries.map((entry) => <GlassPanel className="knowledge-card" key={entry.id}><div className="knowledge-card__top"><span className="feature-icon feature-icon--purple"><Icon name="book" size={18} /></span><StatusPill value="verified" /></div><p className="panel-kicker">{entry.application || 'GENERAL'} · VERIFIED ENTRY #{entry.id}</p><h2>{entry.problem_title}</h2><p className="knowledge-symptoms">{entry.symptoms}</p><div className="solution-block"><span>VERIFIED REPAIR</span><p>{entry.solution}</p></div><div className="source-row"><span className="source-avatar">{entry.source_pc_code.replace('PC-', '')}</span><span><strong>{entry.source_pc_code}</strong><small>{entry.source_lab.name} · verified by {entry.verified_by.name}</small></span><time>{new Date(entry.verified_at).toLocaleDateString()}</time></div><Link className="text-link" to={`/knowledge/${entry.id}`}>View original entry and provenance <Icon name="arrow-right" size={13} /></Link><span className="sample-label">{entry.is_demo ? 'Illustrative demonstration record' : 'Institutional record'}</span></GlassPanel>)}</div>}
+  </>
+}
+
+function KnowledgeEntryPage() {
+  const { solutionId } = useParams()
+  const entry = useResource(`/api/knowledge-base/${solutionId}`)
+  return <><Link className="back-link" to="/knowledge"><Icon name="arrow-left" size={15} /> Knowledge base</Link>{entry.loading && <LoadingState />}{entry.error && <ErrorState error={entry.error} retry={entry.refresh} />}{entry.data && <><PageHeading eyebrow="SOURCE RECORD · VERIFIED REPAIR" title={entry.data.problem_title} description={`${entry.data.application || 'General'} · knowledge entry #${entry.data.id}`} action={<StatusPill value="verified" />} /><div className="knowledge-detail-grid"><GlassPanel><p className="panel-kicker">REPORTED HISTORICAL SYMPTOMS</p><p>{entry.data.symptoms}</p><div className="solution-block"><span>REPAIR PERFORMED</span><p>{entry.data.solution}</p></div><div className="verification-box"><h3>Verification evidence</h3><p>{entry.data.verification_details}</p></div></GlassPanel><GlassPanel><p className="panel-kicker">SOURCE PROVENANCE</p><h2>{entry.data.source_pc_code}</h2><p>{entry.data.source_lab.name} · {entry.data.source_lab.location}</p><p>Verified by {entry.data.verified_by.name} ({entry.data.verified_by.role.replaceAll('_',' ')})</p><p>{new Date(entry.data.verified_at).toLocaleString()}</p><p>Associated fault #{entry.data.associated_fault_id} · repair #{entry.data.associated_repair_id}</p>{entry.data.is_demo && <span className="sample-label">Illustrative demonstration record</span>}<div className="solution-match-card__links"><Link to={`/computers/${entry.data.source_computer_id}`}>View source computer and repairs</Link><Link to={`/faults/${entry.data.associated_fault_id}`}>Fault #{entry.data.associated_fault_id}</Link></div></GlassPanel></div></>}</>
+}
+
+function FaultRecordPage() {
+  const { faultId } = useParams()
+  const fault = useResource(`/api/faults/${faultId}`)
+  return <><Link className="back-link" to="/faults"><Icon name="arrow-left" size={15} /> Fault reports</Link>{fault.loading && <LoadingState />}{fault.error && <ErrorState error={fault.error} retry={fault.refresh} />}{fault.data && <><PageHeading eyebrow={`${fault.data.computer.pc_code} · ${fault.data.laboratory.name}`} title={fault.data.title} description={`Fault #${fault.data.id} · reported ${new Date(fault.data.reported_at).toLocaleString()}`} action={<StatusPill value={fault.data.status} />} /><div className="knowledge-detail-grid"><GlassPanel><p className="panel-kicker">USER-REPORTED INFORMATION</p><p><strong>Application:</strong> {fault.data.application || 'Not specified'}</p><p>{fault.data.description}</p><div className="solution-block"><span>REPORTED SYMPTOMS · NOT A VERIFIED DIAGNOSIS</span><p>{fault.data.reported_symptoms}</p></div><p>Reported by {fault.data.reported_by.name} · severity {fault.data.severity}</p><p>{fault.data.is_demo && 'Illustrative demonstration record'}</p></GlassPanel><GlassPanel><p className="panel-kicker">SOURCE COMPUTER</p><h2>{fault.data.computer.pc_code}</h2><p>{fault.data.laboratory.name}</p><p>Input recorded as {fault.data.input_method.replaceAll('_',' ')}</p><Link className="button button--quiet" to={`/computers/${fault.data.computer_id}`}>View computer and repair history <Icon name="arrow-right" size={14} /></Link></GlassPanel></div></>}</>
+}
+
+function ExamsPage() {
+  const [profiles, setProfiles] = useState([]); const [labs, setLabs] = useState([]); const [profileId, setProfileId] = useState(''); const [labId, setLabId] = useState(''); const [assessment, setAssessment] = useState(null); const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState('')
+  const refresh = () => { setLoading(true); Promise.all([requestJson('/api/exam-profiles?active_only=true&limit=100'), requestJson('/api/labs?limit=100')]).then(([p, l]) => { setProfiles(p.items); setLabs(l.items); setProfileId((value) => value || String(p.items[0]?.id || '')); setLabId((value) => value || String(l.items[0]?.id || '')); setError('') }).catch((e) => setError(e.message)).finally(() => setLoading(false)) }
+  useEffect(() => { refresh() }, [])
+  const runAssessment = async (event) => { event.preventDefault(); setBusy(true); setError(''); try { setAssessment(await checkExamReadiness({ profile_id: Number(profileId), lab_id: Number(labId) })) } catch (e) { setError(e.message); setAssessment(null) } finally { setBusy(false) } }
+  const totals = assessment?.summary
+  return <><PageHeading eyebrow="EXAM PREPARATION" title="Examination readiness" description="Deterministic rule checks over stored diagnostic records. Results are sample data and do not represent live physical computer checks." action={<span className="sample-label">DEMONSTRATION DATA</span>} />
+    <GlassPanel className="readiness-selector"><form onSubmit={runAssessment}><label>Examination profile<select className="standalone-select" value={profileId} onChange={(e) => setProfileId(e.target.value)}>{profiles.map((p) => <option value={p.id} key={p.id}>{p.name}</option>)}</select></label><label>Laboratory<select className="standalone-select" value={labId} onChange={(e) => setLabId(e.target.value)}>{labs.map((l) => <option value={l.id} key={l.id}>{l.name}</option>)}</select></label><button className="button button--primary" disabled={busy || !profileId || !labId}>{busy ? 'Checking stored results…' : 'Assess readiness'}</button></form><p>Only the latest required diagnostic for each computer is used. Missing, unknown, unsupported or stale results cannot count as passed.</p></GlassPanel>
+    {loading && <LoadingState />}{error && <ErrorState error={error} retry={refresh} />}
+    {profiles.length > 0 && <div className="exam-grid">{profiles.map((profile) => <GlassPanel className={`exam-card ${String(profile.id) === profileId ? 'exam-card--selected' : ''}`} key={profile.id}><div className="exam-card__top"><span className="feature-icon feature-icon--blue"><Icon name="clipboard" size={19} /></span><span className="exam-subject">{profile.subject}</span></div><h2>{profile.name}</h2><p>{profile.description || 'Subject specific checks.'}</p><div className="required-checks"><span>REQUIRED DIAGNOSTIC CHECKS</span>{profile.required_checks.map((check) => <div className="check-row" key={check.check_name}><span>{check.check_name.replaceAll('_', ' ')}</span><span className="expected-result">Expected: {check.expected_result}</span></div>)}</div><button type="button" className="text-button" onClick={() => { setProfileId(String(profile.id)); setAssessment(null) }}>Select profile</button></GlassPanel>)}</div>}
+    {assessment && totals && <section className="readiness-results"><div className="readiness-result-heading"><div><p className="panel-kicker">STORED SAMPLE ASSESSMENT</p><h2>{assessment.profile.name} · {assessment.laboratory.name}</h2><p>Calculated {new Date(assessment.assessment_at).toLocaleString()}</p></div><div className="readiness-percent">{totals.readiness_percentage}%<small>ready</small></div></div><div className="metric-grid readiness-metrics">{[['Computers', totals.total_computers, 'blue'], ['Ready', totals.ready_computers, 'green'], ['Not ready', totals.not_ready_computers, 'red'], ['Attention', totals.attention_computers, 'amber'], ['Offline', totals.offline_computers, 'grey'], ['Unchecked', totals.unchecked_computers, 'purple']].map(([label, value, tone]) => <MetricCard key={label} label={label} value={value} note="Stored sample results" tone={tone} icon="computer" />)}</div>{assessment.computers.length ? <div className="readiness-computers">{assessment.computers.map((computer) => <GlassPanel className="readiness-computer" key={computer.computer_id}><div className="readiness-computer__head"><Link to={`/computers/${computer.computer_id}`}>{computer.pc_code}</Link><StatusPill value={computer.readiness_status} /></div><p>{computer.checks_passed}/{computer.checks_required} checks passed · {computer.main_issue}</p><details><summary>Review required checks</summary><div className="check-list">{computer.checks.map((check) => <div className="check-row" key={check.check_name}><span>{check.check_name.replaceAll('_', ' ')}</span><StatusPill value={check.state} /><small>{check.actual_result || 'No result'} · {check.data_source || 'No source'}{check.checked_at ? ` · ${new Date(check.checked_at).toLocaleString()}` : ''}</small><span>{check.explanation}</span></div>)}</div></details></GlassPanel>)}</div> : <EmptyState title="No computers in this laboratory" detail="There are no computers in the selected assessment scope. Readiness is zero for an empty selection." />}<p className="helper-note">No live check was run. The readiness percentage is the share of computers with all currently required sample checks passing.</p></section>}
+  </>
+}
+
+function AnalyticsPage() {
+  const [labs, setLabs] = useState([]); const [labId, setLabId] = useState(''); const [period, setPeriod] = useState('30d'); const [data, setData] = useState(null); const [error, setError] = useState(''); const [loading, setLoading] = useState(true)
+  const refresh = () => { setLoading(true); Promise.all([requestJson('/api/labs?limit=100'), getAnalytics({ lab_id: labId, period })]).then(([l, a]) => { setLabs(l.items); setData(a); setError('') }).catch((e) => setError(e.message)).finally(() => setLoading(false)) }
+  useEffect(() => { refresh() }, [labId, period])
+  const BarRows = ({ rows, label, valueKey = 'total' }) => <div className="analytics-bars" role="img" aria-label={label}>{rows?.length ? rows.map((row, index) => { const value = Number(row[valueKey] || 0); const max = Math.max(1, ...rows.map((item) => Number(item[valueKey] || 0))); const title = row.application || row.laboratory || row.computer || row.date; return <div className="analytics-bar-row" key={`${title}-${index}`}><span>{title}</span><div className="analytics-bar-track"><i style={{ width: `${Math.max(value ? 3 : 0, value / max * 100)}%` }} /></div><strong>{value}</strong></div> }) : <EmptyState title="No records in this view" detail="No matching database records were returned." />}</div>
+  return <><PageHeading eyebrow="MAINTENANCE INSIGHTS" title="Fault and repair analytics" description="Aggregations are calculated from persisted demonstration records. They are illustrative and not institutional performance claims." action={<span className="sample-label">DEMO DATA</span>} /><div className="analytics-filters"><label>Period<select value={period} onChange={(e) => setPeriod(e.target.value)}><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="all">All records</option></select></label><label>Laboratory<select value={labId} onChange={(e) => setLabId(e.target.value)}><option value="">All demonstration labs</option>{labs.map((lab) => <option key={lab.id} value={lab.id}>{lab.name}</option>)}</select></label></div>{loading && <LoadingState />}{error && <ErrorState error={error} retry={refresh} />}{data && <><div className="metric-grid"><MetricCard label="Faults reported" value={data.faults.total_reported_in_period} note={`${data.period} reporting window`} tone="blue" icon="alert" /><MetricCard label="Repair attempts" value={data.repairs.attempts_created_in_period} note="Created in selected period" tone="purple" icon="wrench" /><MetricCard label="Verified repairs" value={data.repairs.verified_during_period} note={`Verification rate ${data.repairs.verification_rate_percent}%`} tone="green" icon="check" /><MetricCard label="Verified knowledge" value={data.knowledge.eligible_verified_entries} note={`${data.knowledge.created_in_period} created in period`} tone="amber" icon="book" /></div><div className="analytics-grid"><GlassPanel><h2>Fault status</h2><BarRows label="Fault status counts" rows={Object.entries(data.faults.status_distribution).map(([application, total]) => ({ application, total }))} /></GlassPanel><GlassPanel><h2>By application</h2><BarRows label="Faults by application" rows={data.faults.applications} /></GlassPanel><GlassPanel><h2>Most affected computers</h2><BarRows label="Most affected computers" rows={data.faults.most_affected_computers.map((row) => ({ ...row, computer: `${row.computer} · ${row.laboratory}`, total: row.faults }))} /></GlassPanel><GlassPanel><h2>Laboratory reports</h2><BarRows label="Faults by lab" rows={data.faults.laboratories.map((row) => ({ ...row, total: row.faults }))} /></GlassPanel><GlassPanel><h2>30 day activity</h2><BarRows label="Faults reported by day" rows={data.trends_last_30_days} valueKey="faults_reported" /></GlassPanel><GlassPanel><h2>Potential recurrence signals</h2>{data.faults.potential_recurrences.length ? data.faults.potential_recurrences.map((row, index) => <div className="recurrence-row" key={`${row.application}-${index}`}><strong>{row.application || 'General'} · {row.kind.replaceAll('_', ' ')}</strong><span>{row.report_count} related reports across {row.computer_count} computers</span><small>{row.interpretation}</small></div>) : <EmptyState title="No potential recurrence groups" detail="No repeated normalized application and symptom groups were found." />}</GlassPanel></div><p className="helper-note">Average/median resolution time uses resolved records with valid report and resolution timestamps. Recurrence groups are possible similarities, not confirmed shared causes.</p></>}</>
+}
+
+function SettingsPage({ health, actor, users, setActor }) {
+  return <><PageHeading eyebrow="PREFERENCES" title="Settings" description="Demo environment and connection information for this LabNexus instance." /><div className="settings-grid"><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">DEMO ROLE</p><h2>Local evaluation access</h2></div><span className="feature-icon feature-icon--purple"><Icon name="user" size={18} /></span></div><p className="settings-copy">Choose a fictional demo actor for local sample-data mutations. This selector is not production authentication.</p><label className="field-label">Current demo actor<select className="standalone-select" value={actor?.id || ''} onChange={(event) => setActor(users.find((user) => String(user.id) === event.target.value) || null)}><option value="">No actor selected</option>{users.map((user) => <option key={user.id} value={user.id}>{user.name} · {user.role.replaceAll('_', ' ')}</option>)}</select></label><div className="security-note"><Icon name="shield" size={16} /><span>Demo API access is intended for local evaluation. Do not expose demo mutations publicly.</span></div></GlassPanel><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">SERVICE STATUS</p><h2>Backend connection</h2></div><span className="feature-icon feature-icon--blue"><Icon name="pulse" size={18} /></span></div><div className="settings-health"><StatusPill value={health.state === 'connected' ? 'healthy' : health.state === 'connecting' ? 'unchecked' : 'offline'} /><strong>{health.label}</strong></div><p className="settings-copy">{health.detail}</p><p className="settings-footnote">Application v{frontendPackage.version} · API requests use the relative <code>/api</code> path.</p></GlassPanel></div></>
+}
+
+function ComputerDetailsPage() {
+  const { computerId } = useParams()
+  const detail = useResource(`/api/computers/${computerId}`)
+  const history = useResource(`/api/computers/${computerId}/history?limit=20`)
+  const navigate = useNavigate()
+  const [qr, setQr] = useState(null); const [qrError, setQrError] = useState(''); const [qrBusy, setQrBusy] = useState(false)
+  const generateQr = async () => { setQrBusy(true); setQrError(''); try { setQr(await getComputerQrCode(computerId)) } catch (e) { setQrError(e.message) } finally { setQrBusy(false) } }
+  return <><button className="back-link" onClick={() => navigate('/computers')}><Icon name="arrow-left" size={15} /> All computers</button>{detail.loading && <LoadingState />}{!detail.loading && <ErrorState error={detail.error} retry={detail.refresh} />}{detail.data && <><PageHeading eyebrow={detail.data.lab.name} title={detail.data.pc_code} description={`${detail.data.hostname || 'Hostname not reported'} · ${detail.data.operating_system || 'Operating system not reported'}`} action={<StatusPill value={detail.data.status} />} /><div className="detail-facts detail-facts--page"><span><small>Last heartbeat</small><strong>{detail.data.last_seen_at ? new Date(detail.data.last_seen_at).toLocaleString() : 'Not reported'}</strong></span><span><small>Active faults</small><strong>{detail.data.active_fault_count}</strong></span><span><small>Data type</small><strong>{detail.data.is_demo ? 'Illustrative demo data' : 'Registered record'}</strong></span></div><GlassPanel className="qr-card"><div><p className="panel-kicker">COMPUTER IDENTIFICATION</p><h2>QR code for {detail.data.pc_code}</h2><p>Encodes a LabNexus details page URL only. No credentials or diagnostic information are embedded.</p><button className="button button--primary" onClick={generateQr} disabled={qrBusy}>{qrBusy ? 'Generating…' : qr ? 'Refresh QR code' : 'Generate QR code'}</button>{qrError && <ErrorState error={qrError} />}{qr && <><p><a href={qr.destination_url}>{qr.destination_url}</a></p><a className="button button--quiet" href={qr.qr_code_data_url} download={`${qr.pc_code.toLowerCase()}-labnexus-qr.png`}>Download PNG</a></>}</div>{qr && <img src={qr.qr_code_data_url} alt={`QR code linking to ${qr.pc_code} details`} width="180" height="180" />}</GlassPanel><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">DIAGNOSTICS</p><h2>Latest recorded checks</h2></div></div>{detail.data.diagnostic_summaries.length ? <div className="check-list">{detail.data.diagnostic_summaries.map((check) => <div className="check-row" key={`${check.check_name}:${check.checked_at}`}><span>{check.check_name.replaceAll('_', ' ')}</span><StatusPill value={check.result} /><small>{check.data_source}</small></div>)}</div> : <EmptyState title="No diagnostic results" detail="Missing checks are not treated as passed." />}</GlassPanel><GlassPanel className="table-panel"><div className="panel-heading"><div><p className="panel-kicker">MAINTENANCE HISTORY</p><h2>Faults and repair attempts</h2></div></div>{history.loading ? <LoadingState /> : history.error ? <ErrorState error={history.error} retry={history.refresh} /> : history.data?.items.length ? history.data.items.map((fault) => <div className="history-fault" key={fault.id}><div className="history-fault__head"><strong>{fault.title}</strong><StatusPill value={fault.status} /></div><p>{fault.reported_symptoms}</p>{fault.repairs.map((repair) => <div className="history-repair" key={repair.id}><Icon name="wrench" size={15} /><span>{repair.repair_description}</span><StatusPill value={repair.verification_status} /></div>)}</div>) : <EmptyState title="No maintenance history" detail="No fault records are associated with this computer." />}</GlassPanel></>}</>
+}
+
+function MonitoringPage() {
+  const [token, setToken] = useState('')
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const refresh = async (event) => {
+    event?.preventDefault()
+    if (!token.trim()) { setError('Enter the locally configured monitoring operator token.'); return }
+    setLoading(true); setError('')
+    try { setData(await getMonitoringStatus(token.trim())) }
+    catch (failure) { setData(null); setError(failure.message) }
+    finally { setLoading(false) }
+  }
+  useEffect(() => {
+    if (!token || !data) return undefined
+    const timer = window.setInterval(() => getMonitoringStatus(token).then(setData).catch((failure) => setError(failure.message)), 30000)
+    return () => window.clearInterval(timer)
+  }, [token, Boolean(data)])
+  const items = data?.items || []
+  const counts = items.reduce((result, item) => ({ ...result, [item.status]: (result[item.status] || 0) + 1 }), {})
+  return <><PageHeading eyebrow="AUTHORIZED LOCAL PILOT" title="Computer monitoring" description="Live agent observations from explicitly registered non-demo devices. This view is separate from the fictional demonstration data." />
+    <GlassPanel className="monitoring-access"><div><p className="panel-kicker">OPERATOR ACCESS</p><h2>Connect to the local monitoring pilot</h2><p>The token is sent only to the LabNexus backend and retained in this page's memory while open. It is not saved in browser storage.</p></div><form onSubmit={refresh} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Connecting…' : data ? 'Refresh now' : 'Connect'}</button></form></GlassPanel>
+    {error && <ErrorState error={error} retry={refresh} />}
+    {data && <><div className="metric-grid monitoring-metrics"><MetricCard label="Registered pilot devices" value={data.total} icon="computer" note="Real agent credentials" tone="blue" /><MetricCard label="Healthy" value={counts.healthy || 0} icon="check" note="Fresh required checks passed" tone="green" /><MetricCard label="Needs attention" value={counts.attention || 0} icon="alert" note="Fresh warning or failed check" tone="amber" /><MetricCard label="Offline / unchecked" value={(counts.offline || 0) + (counts.unchecked || 0)} icon="pulse" note="No current healthy evidence" tone="purple" /></div>
+      <div className="monitoring-devices">{items.length ? items.map((computer) => <GlassPanel className="monitoring-device" key={computer.computer_id}><div className="monitoring-device__header"><div><p className="panel-kicker">REAL AGENT RECORD</p><h2>{computer.pc_code}</h2><p>{computer.lab_name}</p></div><StatusPill value={computer.status} /></div><div className="monitoring-device__facts"><span><small>Operating system</small><strong>{computer.operating_system || 'Not reported'}</strong></span><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never'}</strong></span><span><small>Latest diagnostic</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div><div className="check-list">{computer.diagnostics.length ? computer.diagnostics.map((check) => <div className="check-row" key={check.id}><span>{check.check_name.replaceAll('_', ' ')}</span>{check.measured_value !== null && <strong>{check.measured_value}%</strong>}<StatusPill value={check.is_stale ? 'stale' : check.result} /><small>{check.is_stale ? 'Historical' : 'Current'} agent check · {new Date(check.checked_at).toLocaleTimeString()}</small></div>) : <EmptyState title="No diagnostic observations" detail="Missing checks are not treated as passed." />}</div><span className="live-data-label">Agent data · most recent receipt {computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'not yet'}</span></GlassPanel>) : <GlassPanel><EmptyState title="No monitoring devices registered" detail="Provision an authorized computer from the backend command line; arbitrary devices cannot self-register." /></GlassPanel>}</div>
+      <p className="monitoring-updated">Status retrieved {new Date(data.generated_at).toLocaleString()} · refreshes every 30 seconds while connected.</p>
+    </>}
+  </>
+}
+
+function NotFoundPage() { return <GlassPanel className="not-found"><span className="feature-icon feature-icon--purple"><Icon name="search" size={20} /></span><h1>Page not found</h1><Link className="button button--primary" to="/">Return to overview</Link></GlassPanel> }
+
+export default function App() {
+  const [health, setHealth] = useState({ state: 'connecting', label: 'Connecting', detail: 'Checking the LabNexus API…' })
+  const [users, setUsers] = useState([])
+  const [actor, setActorState] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('labnexus-demo-actor') || 'null') } catch { return null }
+  })
+  const setActor = (nextActor) => { setActorState(nextActor); if (nextActor) localStorage.setItem('labnexus-demo-actor', JSON.stringify(nextActor)); else localStorage.removeItem('labnexus-demo-actor') }
+  const refreshHealth = useCallback(() => getHealth().then(setHealth), [])
+  useEffect(() => { refreshHealth(); const timer = window.setInterval(refreshHealth, 60000); return () => window.clearInterval(timer) }, [refreshHealth])
+  useEffect(() => { requestJson('/api/users?limit=100').then((data) => { setUsers(data.items); if (actor && !data.items.some((user) => user.id === actor.id)) setActorState(null) }).catch(() => setUsers([])) }, [])
+  return <AppShell health={health} actor={actor} users={users} setActor={setActor}><Routes>
+    <Route path="/" element={<DashboardPage />} />
+    <Route path="/assistant" element={<AssistantPage actor={actor} />} />
+    <Route path="/labs" element={<LaboratoriesPage />} />
+    <Route path="/computers" element={<ComputersPage />} />
+    <Route path="/computers/:computerId" element={<ComputerDetailsPage />} />
+    <Route path="/monitoring" element={<MonitoringPage />} />
+    <Route path="/faults" element={<FaultsPage actor={actor} />} />
+    <Route path="/faults/:faultId" element={<FaultRecordPage />} />
+    <Route path="/repairs" element={<RepairsPage actor={actor} />} />
+    <Route path="/knowledge" element={<KnowledgePage />} />
+    <Route path="/knowledge/:solutionId" element={<KnowledgeEntryPage />} />
+    <Route path="/exams" element={<ExamsPage />} />
+    <Route path="/analytics" element={<AnalyticsPage />} />
+    <Route path="/settings" element={<SettingsPage health={health} actor={actor} users={users} setActor={setActor} />} />
+    <Route path="*" element={<NotFoundPage />} />
+  </Routes></AppShell>
+}

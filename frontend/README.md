@@ -1,0 +1,40 @@
+# LabNexus Frontend
+
+React, Vite, Tailwind CSS v4, and React Router frontend for the LabNexus campus laboratory health platform.
+
+## Run locally
+
+From the repository root, start FastAPI as documented in the root [README](../README.md), then:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open <http://localhost:5173>. Vite proxies relative `/api` calls to `http://localhost:8000` by default. Set `VITE_BACKEND_TARGET` if the local backend uses another address. Browser code does not call Docker-only hostnames.
+
+## Monitoring pilot
+
+The `/monitoring` page uses the protected `GET /api/monitoring/status` endpoint. Enter the operator token configured on the backend; it is held in page memory only and sent as a bearer header. Data comes from the backend and refreshes every 30 seconds while connected. The view contains only explicitly registered live agent computers. Existing dashboard/computer pages remain demonstration-data scoped. This pilot gate is not production authentication; do not publish the app with the pilot enabled.
+
+## Tests and production build
+
+```bash
+npm test
+npm run build
+```
+
+API client tests use Node's built-in test runner. The build output is written to `dist/`.
+
+## Visual system
+
+The workspace uses a restrained glassmorphism system: Deep Navy `#101B35`, Nexus Purple `#7957E8`, Electric Blue `#528DFF`, Soft Lavender `#E8E0FF`, Ice Blue `#DDEEFF`, and Frosted White `#F8FAFF`. Shared `GlassPanel` and `Icon` components provide consistent surfaces and navigation. `index.css` includes solid frosted fallbacks, keyboard focus styles, responsive layouts, and reduced-motion rules.
+
+The dashboard, labs, computers, faults, repairs, knowledge, readiness and analytics views call backend endpoints. Examination results use stored sample diagnostics and are explicitly not live physical checks. Analytics are database-derived and demo-labeled. The ComputersPage details popup can generate, render and download a QR image for eligible demo computers; the root virtual environment dependency and actual image rendering have been verified. The voice page accepts editable text for external Wispr Flow dictation and calls `/api/voice/interpret`; readiness queries use the deterministic assessment service and request lab context when it cannot be resolved. The page does not claim active recording or control Wispr Flow. Example phrases are labeled as examples and are recorded as manual input if submitted.
+
+See [../docs/VOICE_AI_GUIDE.md](../docs/VOICE_AI_GUIDE.md) for input source declaration, optional provider setup, privacy notes, manual evaluation, and limitations. The actual Wispr Flow desktop dictation workflow was not verified in this environment.
+
+The knowledge page also supports natural-language solution search through the deterministic `POST /api/solutions/search` endpoint. Results are ranked, label same-computer/same-lab/cross-lab source history, display verification evidence and diagnostic compatibility, and link to the source knowledge entry and computer. Search requires no AI credentials. Empty results and API errors are stated directly; no match is fabricated. See [../docs/KNOWLEDGE_RETRIEVAL_GUIDE.md](../docs/KNOWLEDGE_RETRIEVAL_GUIDE.md).
+
+All currently displayed database records are clearly identified as demo data. Dashboard statistics and status distribution are API-derived, not hardcoded.

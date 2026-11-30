@@ -1,0 +1,1 @@
+"""LabNexus API application package."""

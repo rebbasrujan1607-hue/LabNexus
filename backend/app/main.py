@@ -3,10 +3,11 @@
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi import Request
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -30,6 +31,7 @@ from app.routes.solutions import router as solutions_router
 from app.routes.monitoring import router as monitoring_router
 from app.routes.readiness import router as readiness_router
 from app.routes.analytics import router as analytics_router
+from app.services.preview_auth import basic_credentials_match
 
 def make_lifespan(database_engine: Engine, *, demo_mode: bool):
     @asynccontextmanager
@@ -54,6 +56,29 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def protect_preview(request: Request, call_next):
+    """Require server-side Basic Auth for every preview route except the health probe."""
+    if settings.preview_auth_enabled and not (request.method == "GET" and request.url.path == "/api/health"):
+        password = settings.preview_auth_password.get_secret_value()
+        if not basic_credentials_match(
+            request.headers.get("authorization"),
+            settings.preview_auth_username,
+            password,
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"error": {"code": "preview_auth_required", "message": "Authentication is required for the LabNexus preview."}},
+                headers={
+                    "WWW-Authenticate": 'Basic realm="LabNexus preview", charset="UTF-8"',
+                    "Cache-Control": "no-store",
+                },
+            )
+    return await call_next(request)
+
+
 app.include_router(health_router)
 app.include_router(users_router)
 app.include_router(dashboard_router)
@@ -116,3 +141,26 @@ async def database_error_handler(_request: Request, exc: SQLAlchemyError):
 async def unexpected_error_handler(_request: Request, exc: Exception):
     logging.getLogger("labnexus.api").exception("Unexpected API error", exc_info=exc)
     return _api_error(500, "internal_error", "The request could not be completed.")
+
+
+@app.get("/{frontend_path:path}", include_in_schema=False)
+def serve_preview_frontend(frontend_path: str):
+    """Serve built frontend files and React Router deep links in the single-service preview."""
+    if not settings.preview_auth_enabled:
+        return _api_error(404, "not_found", "The requested resource was not found.")
+    if frontend_path == "api" or frontend_path.startswith("api/"):
+        return _api_error(404, "not_found", "The requested API route was not found.")
+
+    root = Path(settings.frontend_dist_dir).resolve()
+    index = root / "index.html"
+    if not index.is_file():
+        return _api_error(503, "preview_assets_unavailable", "The preview frontend is unavailable.")
+
+    candidate = (root / frontend_path).resolve() if frontend_path else index
+    if not candidate.is_relative_to(root):
+        return _api_error(404, "not_found", "The requested resource was not found.")
+    if candidate.is_file():
+        return FileResponse(candidate)
+    if Path(frontend_path).suffix:
+        return _api_error(404, "not_found", "The requested resource was not found.")
+    return FileResponse(index)

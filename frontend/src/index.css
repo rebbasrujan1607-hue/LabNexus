@@ -522,3 +522,7 @@ td strong { color: #46536d; font-size: 10px; font-weight: 620; }.table-panel td 
 @media (prefers-reduced-motion: reduce) {
   .resource-gauge__arc, .resource-storage__fill { transition: none; }
 }
+/* Access-limited hosted preview notice; keep it visually consistent with the glass UI. */
+.preview-notice { display: flex; align-items: center; gap: 10px; margin: 12px 0 0; padding: 12px 16px; border: 1px solid rgba(121,87,232,.2); border-radius: 16px; background: rgba(248,250,255,.82); color: #394568; box-shadow: 0 8px 24px rgba(55,70,120,.06); font-size: 13px; line-height: 1.5; }
+.preview-notice svg { flex: 0 0 auto; color: #7957e8; }
+@media (prefers-reduced-motion: reduce) { .preview-notice, .preview-notice * { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; } }

@@ -4,7 +4,7 @@
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.
 
-> **Current status (November 30, 2026):** The six core modules are implemented. Codex independently passed 121 backend tests, 21 frontend tests, and 7 monitoring-agent tests; the frontend production build passed. The team reports that its real MacBook pilot displayed actual CPU/RAM measurements, pastel utilization gradients, root-volume storage, and the compact dashboard layout, and also reports successful Docker startup/connectivity/persistence, actual Wispr Flow dictation, the simulated repair/verification workflow, and QR download/scanning. Docker and live UI/device checks could not be independently repeated in this Codex environment because the Docker executable and local app server were unavailable. Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
+> **Current status (November 30, 2026):** The six core modules are implemented. Codex independently passed 127 backend tests, 21 frontend tests, and 7 monitoring-agent tests; the frontend production build passed. The team reports that its real MacBook pilot displayed actual CPU/RAM measurements, pastel utilization gradients, root-volume storage, and the compact dashboard layout, and also reports successful local Docker startup/connectivity/persistence, actual Wispr Flow dictation, the simulated repair/verification workflow, and QR download/scanning. Docker and live UI/device checks could not be independently repeated in this Codex environment because the Docker executable and local app server were unavailable. The optional protected Render preview has not been built or deployed. Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
 
 ## Product vision
 
@@ -161,6 +161,10 @@ lab-agent/.venv/bin/python -m pytest lab-agent/tests -q
 The agent package is not installed into the backend `.venv` by design.
 
 ## API and database configuration
+
+### Optional protected Render preview
+
+An optional single-service Render preview is prepared on the local `deploy/render-preview` branch. It serves the built React app and FastAPI from one container, requires server-side HTTP Basic credentials for all routes except `GET /api/health`, and runs with `APP_ENV=production` so demo writes and real-device monitoring remain disabled. It uses fictional sample records and no OpenAI credentials. The service has not been deployed by Codex. See [the Render preview guide](docs/RENDER_PREVIEW_GUIDE.md) for configuration and its non-persistent SQLite limitations on a free instance.
 
 `GET /api/health` performs a real lightweight `SELECT 1` database connection check. It returns HTTP 200 when connected and HTTP 503 with a degraded response when unavailable. FastAPI interactive documentation is exposed at `/docs`. Implemented product endpoints and parameters are listed in [docs/API_REFERENCE.md](docs/API_REFERENCE.md).
 

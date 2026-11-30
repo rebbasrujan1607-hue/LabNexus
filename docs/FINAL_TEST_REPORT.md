@@ -5,6 +5,28 @@
 
 This report separates tests executed by Codex from manual results reported by the LabNexus project team. A team-reported manual pass is not represented as an independent Codex verification.
 
+## Protected Render preview preparation (November 30, 2026)
+
+Code was prepared on the local `deploy/render-preview` branch at the same base commit as `main` (`abfa95912be7ec84decced8d9b361a8bee740553`). `main` was not modified. The preview image combines the React build and FastAPI server in one container. It applies server-side HTTP Basic authentication to all routes except `GET /api/health`, requires credentials at startup when auth is enabled, and serves React Router deep links. Production-mode safeguards disable demo mutations, real-device monitoring ingestion/status and external OpenAI provider use. The frontend preview banner explains that data is fictional and hosted writes/monitoring are unavailable.
+
+### Codex-executed Phase 7 checks
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend suite | **PASS — 127 tests** | `PYTHONPATH=backend /opt/anaconda3/bin/python -m pytest backend/tests -q` (all dependencies satisfied within the documented version ranges) |
+| Frontend suite | **PASS — 21 tests** | `npm test` from `frontend/` |
+| Monitoring agent suite | **PASS — 7 tests** | `/opt/anaconda3/bin/python -m pytest lab-agent/tests -q` |
+| Frontend production build | **PASS** | `npm run build` from `frontend/` |
+| Protected-preview focused tests | **PASS — 6 tests, included in backend total** | Auth boundary, public health, frontend fallback, API 404 behavior, production mutation denial, monitoring/AI shutoff |
+| Credential-pattern scan | **PASS — 135 tracked/non-ignored files scanned; no matches** | Secret values were not printed. `backend/data/labnexus.db` and `lab-agent/config.json` exist locally but are ignored and not tracked. The local video workspace and voice/audio assets are also excluded from Git and the Docker build context. |
+| `git diff --check` | **PASS** | No whitespace errors |
+| Docker availability/image build/runtime | **NOT TESTED** | No Docker executable is available in this Codex environment. The preview image has not been built or run here. |
+| Render deployment / HTTPS URL | **NOT DONE** | No branch push and no service creation/deployment were performed. |
+
+The project team's earlier successful local Docker, actual Wispr Flow, real MacBook monitoring and downloaded/decoded QR checks remain **team-reported** from earlier validation. They are not independent verification of this new Render image or Render deployment. Current Render preview caveats and setup steps are in [RENDER_PREVIEW_GUIDE.md](RENDER_PREVIEW_GUIDE.md). Render Free filesystem loss and idle spin-down limitations are described in that guide; confirm plan details in current Render documentation before choosing a paid option.
+
+The `.venv` backend rerun became unusually slow while importing installed packages, so it was interrupted; the complete 127-test run passed using the available Anaconda Python environment above. The project root virtual environment was not modified.
+
 ## Codex-executed checks
 
 | Check | Result | Evidence |
@@ -23,7 +45,7 @@ This report separates tests executed by Codex from manual results reported by th
 | Actual Wispr Flow dictation | **NOT TESTED by Codex** | Team reports a successful manual test; Codex did not independently observe it. |
 | Windows/Linux physical agent run | **NOT TESTED** | No physical Windows or Linux target was available. |
 
-The automated suites total **149 passing tests** (121 backend + 21 frontend + 7 agent). The focused 3-test migration/monitoring rerun is included in, not added to, the backend total. Backend tests include role and demo access restrictions, monitoring agent authentication, demo/real data boundaries, unsupported voice inputs, readiness evidence states, analytics/API behavior, isolated repair/knowledge workflows, and monitoring metadata migration/compatibility. These are automated checks, not a substitute for deployment penetration testing or real hardware validation.
+At the earlier final-validation checkpoint, the automated suites totaled **149 passing tests** (121 backend + 21 frontend + 7 agent). Phase 7 added six backend tests; the latest complete total is **155 passing tests** (127 backend + 21 frontend + 7 agent). The focused migration/monitoring checks are included in, not added to, their backend suite. Backend tests include role and demo access restrictions, monitoring agent authentication, demo/real data boundaries, unsupported voice inputs, readiness evidence states, analytics/API behavior, isolated repair/knowledge workflows, and monitoring metadata migration/compatibility. These are automated checks, not a substitute for deployment penetration testing or real hardware validation.
 
 ## Project-team manual results (reported November 30, 2026)
 

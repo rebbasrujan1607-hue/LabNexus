@@ -17,6 +17,10 @@ class ProviderFailure(Exception):
 
 
 def provider_is_configured(settings: Settings) -> bool:
+    # Hosted preview deployments must not send user text to a third party,
+    # even if provider variables are accidentally added in the service UI.
+    if settings.app_env.lower() in {"production", "prod"}:
+        return False
     endpoint = urlparse(settings.ai_base_url)
     secure_endpoint = endpoint.scheme == "https" or (endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"})
     return (

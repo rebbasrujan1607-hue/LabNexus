@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.models import AgentCredential, Computer, Diagnostic
 from app.models.base import utc_now
 
@@ -19,6 +19,8 @@ def token_digest(token: str) -> str:
 
 
 def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
+    if get_settings().app_env.lower() in {"production", "prod"}:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring ingestion is disabled in the hosted preview."})
     if not token:
         raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
     credential = db.scalar(select(AgentCredential).where(AgentCredential.token_hash == token_digest(token)))
@@ -28,6 +30,8 @@ def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
 
 
 def require_operator(settings: Settings, token: str | None) -> None:
+    if settings.app_env.lower() in {"production", "prod"}:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "The real-device monitoring pilot is disabled in this hosted environment."})
     configured = settings.monitoring_operator_token
     if not configured:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Configure MONITORING_OPERATOR_TOKEN to enable the local monitoring pilot view."})

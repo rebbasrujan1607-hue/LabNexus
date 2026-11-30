@@ -2,8 +2,13 @@
 
 ## Software and repository
 
+- [x] Optional access-protected Render preview configuration prepared locally on `deploy/render-preview`; server-side Basic Auth is fail-closed, and production mode disables demo writes, real-device monitoring, and external AI.
+- [ ] Render image build/runtime is **not independently verified** because Docker is unavailable in this Codex environment. No deployment URL exists; the branch has not been pushed and no Render service has been created.
+- [x] Render preview test coverage: backend regression is 127 passed, frontend 21 passed, monitoring agent 7 passed, frontend production build passed; `git diff --check` and the local credential-pattern scan passed.
+- [x] Local `backend/data/labnexus.db` and `lab-agent/config.json` remain ignored/untracked. Do not stage them when publishing.
+
 - [x] LabNexus source remains in one local Git repository; public remote: [rebbasrujan1607-hue/LabNexus](https://github.com/rebbasrujan1607-hue/LabNexus).
-- [x] Latest Codex regression: 121 backend, 21 frontend, and 7 monitoring-agent tests passed (149 total); frontend production build passed.
+- [x] Latest Codex regression: 127 backend, 21 frontend, and 7 monitoring-agent tests passed (155 total); frontend production build passed.
 - [x] SQLite metric metadata migration preserves existing diagnostics; monitoring API compatibility and ingestion tests passed.
 - [x] Credential-pattern scan of 129 publishable files found no matches. Local agent config and SQLite database are ignored/untracked; safe example files remain trackable.
 - [x] `git diff --check` passed after release documentation updates.

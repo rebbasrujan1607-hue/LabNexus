@@ -4,7 +4,7 @@
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.
 
-> **Current status (November 30, 2026):** The six core modules are implemented. The latest Codex regression run passed 118 backend tests, 15 frontend tests, and 6 monitoring-agent tests; the frontend production build passed. The project team separately reports successful Docker startup/connectivity/persistence, actual Wispr Flow dictation and interpretation, the simulated repair-and-verification workflow, and QR PNG download and independent scanning after the Phase 3.5.1 voice safety fix. Codex could not independently repeat Docker/browser/device checks in this environment (`docker` is unavailable). Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
+> **Current status (November 30, 2026):** The six core modules are implemented. Codex independently passed 121 backend tests, 21 frontend tests, and 7 monitoring-agent tests; the frontend production build passed. The team reports that its real MacBook pilot displayed actual CPU/RAM measurements, pastel utilization gradients, root-volume storage, and the compact dashboard layout, and also reports successful Docker startup/connectivity/persistence, actual Wispr Flow dictation, the simulated repair/verification workflow, and QR download/scanning. Docker and live UI/device checks could not be independently repeated in this Codex environment because the Docker executable and local app server were unavailable. Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
 
 ## Product vision
 
@@ -133,6 +133,8 @@ The monitoring pilot uses separate real, non-demo records. Never attach a real a
 4. Open <http://localhost:5173/monitoring> and enter the same operator token. The page holds it in memory only.
 
 The API computes offline and unchecked status from server heartbeat and diagnostic freshness. Demo dashboard, demo computer pages, demo diagnostic history and voice assistant remain unable to read real pilot records. See [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).
+
+The Monitoring Pilot presents each explicitly registered real device with CPU and RAM radial gauges, a root-volume storage bar, heartbeat connection state, separate backend health status, and the existing detailed checks. It uses actual agent observations, exact raw byte counts where available, agent-configured warning thresholds, and neutral states for missing or stale measurements. The data contract is backward-compatible with agents that omit optional structured resource metadata; existing agent processes should be restarted with their current private config after updating agent code, without re-registering the computer.
 
 ### Frontend
 

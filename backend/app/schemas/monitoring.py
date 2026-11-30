@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.schemas.common import APIModel, reject_inline_credentials
 
@@ -11,11 +11,24 @@ class HeartbeatRequest(APIModel):
     hostname: str | None = Field(default=None, max_length=255)
 
 
+class DiagnosticMetricData(APIModel):
+    """Optional raw resource measurements; byte values are never inferred from rounded percentages."""
+
+    utilization_percent: float | None = Field(default=None, ge=0, le=100)
+    warning_threshold: float | None = Field(default=None, ge=0, le=100)
+    total_bytes: int | None = Field(default=None, ge=0)
+    used_bytes: int | None = Field(default=None, ge=0)
+    available_bytes: int | None = Field(default=None, ge=0)
+    free_bytes: int | None = Field(default=None, ge=0)
+    scope: Literal["root_volume"] | None = None
+
+
 class AgentDiagnosticInput(APIModel):
     check_name: str = Field(min_length=1, max_length=80)
     check_category: str = Field(min_length=1, max_length=80)
     result: Literal["passed", "failed", "warning", "unknown", "unsupported"]
     measured_value: float | None = Field(default=None, ge=0, le=1000000000000)
+    metric_data: DiagnosticMetricData | None = None
     details: str | None = Field(default=None, max_length=2000)
     checked_at: datetime
 
@@ -23,6 +36,17 @@ class AgentDiagnosticInput(APIModel):
     @classmethod
     def reject_credentials(cls, value):
         return reject_inline_credentials(value)
+
+    @model_validator(mode="after")
+    def validate_metric_data(self):
+        if self.metric_data is None:
+            return self
+        if self.check_name not in {"cpu_usage", "ram_usage", "disk_space"}:
+            raise ValueError("Structured metric data is supported only for CPU, RAM, and disk measurements.")
+        if self.metric_data.utilization_percent is not None and self.measured_value is not None:
+            if abs(self.metric_data.utilization_percent - self.measured_value) > 0.01:
+                raise ValueError("Structured utilization must match the recorded measurement.")
+        return self
 
 
 class DiagnosticBatchRequest(APIModel):
@@ -35,6 +59,7 @@ class MonitoringDiagnostic(APIModel):
     check_category: str
     result: str
     measured_value: float | None
+    metric_data: DiagnosticMetricData | None = None
     details: str | None
     checked_at: datetime
     received_at: datetime
@@ -48,6 +73,7 @@ class MonitoringComputer(APIModel):
     lab_name: str
     operating_system: str | None
     status: str
+    connection_status: Literal["connected", "offline", "unchecked"]
     last_seen_at: datetime | None
     latest_diagnostic_at: datetime | None
     data_scope: Literal["agent_data"] = "agent_data"

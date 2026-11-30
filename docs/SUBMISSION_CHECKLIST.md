@@ -3,13 +3,16 @@
 ## Software and repository
 
 - [x] LabNexus source remains in one local Git repository; public remote: [rebbasrujan1607-hue/LabNexus](https://github.com/rebbasrujan1607-hue/LabNexus).
-- [x] Latest Codex regression: 118 backend, 15 frontend, and 6 monitoring-agent tests passed; frontend production build passed.
-- [x] Tracked-file secret-pattern and sensitive-path checks completed with no matches or tracked local credentials/database/environment files.
+- [x] Latest Codex regression: 121 backend, 21 frontend, and 7 monitoring-agent tests passed (149 total); frontend production build passed.
+- [x] SQLite metric metadata migration preserves existing diagnostics; monitoring API compatibility and ingestion tests passed.
+- [x] Credential-pattern scan of 129 publishable files found no matches. Local agent config and SQLite database are ignored/untracked; safe example files remain trackable.
+- [x] `git diff --check` passed after release documentation updates.
 - [x] Root `.env.example` documents supported settings. Default startup does not require a `.env`, OpenAI key, or monitoring credentials.
 - [x] Fictional demo data, demo access limits, voice safety, and module limitations are documented.
 - [x] Project team reports Docker image build/start, backend connectivity, database connectivity, and data persistence after container recreation passed. Codex could not repeat these checks because Docker is unavailable in its current environment.
 - [x] Project team reports actual Wispr Flow dictation/interpretation passed; Codex did not independently observe it.
 - [x] Project team reports QR PNG download and independent scan passed; Codex did not independently decode the downloaded file in this pass.
+- [x] Project team reports real MacBook CPU/RAM monitoring, radial gauges, dynamic pastel gradients, root-volume storage bar, and compact dashboard layout passed manual visual verification. Codex verified tests/build but could not inspect a live rendered page.
 - [ ] Prepare pitch deck PDF (maximum 30 pages and 10 MB); verify addressable market, third-party dependencies/costs, availability risks and go-to-market content. Check current vendor pricing before quoting it.
 - [ ] Record and review a public or unlisted YouTube demo, maximum three minutes, following [Demo Guide](DEMO_GUIDE.md).
 - [ ] Push the final approved local commit to the existing public GitHub remote using the project team's GitHub Desktop workflow. Codex will not push.

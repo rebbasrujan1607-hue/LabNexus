@@ -13,7 +13,7 @@ from app.models import AgentCredential, Computer, Diagnostic
 from app.models.constants import DIAGNOSTIC_CHECK_NAMES
 from app.models.base import utc_now
 from app.schemas.monitoring import DiagnosticBatchRequest, HeartbeatRequest, MonitoringStatusResponse
-from app.services.monitoring import authenticate_agent, classify_computer, latest_diagnostics, require_operator
+from app.services.monitoring import authenticate_agent, classify_computer, latest_diagnostics, require_operator, resource_metric_data
 
 router = APIRouter(tags=["monitoring pilot"])
 
@@ -62,6 +62,7 @@ def ingest_diagnostics(
             check_category=item.check_category,
             result=item.result,
             measured_value=item.measured_value,
+            metric_data=item.metric_data.model_dump(exclude_none=True) if item.metric_data else None,
             details=item.details,
             data_source="agent",
             is_demo=False,
@@ -101,17 +102,26 @@ def monitoring_status(
         historical = latest_diagnostics(db, computer.id, max_age_seconds=None)
         current = latest_diagnostics(db, computer.id, max_age_seconds=settings.monitoring_diagnostic_stale_seconds)
         status = classify_computer(computer, current, settings)
+        now = utc_now()
+        heartbeat_age = now - computer.last_seen_at if computer.last_seen_at else None
+        connection_status = (
+            "unchecked" if heartbeat_age is None else
+            "offline" if heartbeat_age > timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds) else
+            "connected"
+        )
         output.append({
             "computer_id": computer.id,
             "pc_code": computer.pc_code,
             "lab_name": computer.lab.name,
             "operating_system": computer.operating_system,
             "status": status,
+            "connection_status": connection_status,
             "last_seen_at": computer.last_seen_at,
             "latest_diagnostic_at": max((d.received_at for d in historical), default=None),
             "diagnostics": [{
                 "id": row.id, "check_name": row.check_name, "check_category": row.check_category,
                 "result": row.result, "measured_value": row.measured_value, "details": row.details,
+                "metric_data": resource_metric_data(row.check_name, row.measured_value, row.details, row.metric_data),
                 "checked_at": row.checked_at, "received_at": row.received_at, "data_source": row.data_source,
                 "is_stale": utc_now() - row.checked_at > timedelta(seconds=settings.monitoring_diagnostic_stale_seconds),
             } for row in historical],

@@ -13,9 +13,12 @@ import psutil
 from config import AgentConfig
 
 
-def _item(name, category, result, value=None, details=None):
-    return {"check_name": name, "check_category": category, "result": result, "measured_value": value,
+def _item(name, category, result, value=None, details=None, metric_data=None):
+    item = {"check_name": name, "check_category": category, "result": result, "measured_value": value,
             "details": details, "checked_at": datetime.now(timezone.utc).isoformat()}
+    if metric_data is not None:
+        item["metric_data"] = metric_data
+    return item
 
 
 def _run(args, timeout=4):
@@ -70,9 +73,17 @@ def collect_diagnostics(config: AgentConfig) -> tuple[dict, list[dict]]:
     disk = psutil.disk_usage("/")
     cpu = psutil.cpu_percent(interval=0.15)
     result = [
-        _item("cpu_usage", "system", "warning" if cpu >= config.cpu_warning_percent else "passed", cpu, f"Current CPU utilization; a momentary reading is not a hardware diagnosis."),
-        _item("ram_usage", "system", "warning" if memory.percent >= config.memory_warning_percent else "passed", memory.percent, f"Total {memory.total} bytes; available {memory.available} bytes."),
-        _item("disk_space", "system", "warning" if disk.percent >= config.disk_warning_percent else "passed", disk.percent, f"Root volume: {disk.free} bytes available of {disk.total} bytes."),
+        _item("cpu_usage", "system", "warning" if cpu >= config.cpu_warning_percent else "passed", cpu,
+              f"Current CPU utilization; a momentary reading is not a hardware diagnosis. Warning threshold: {config.cpu_warning_percent}%.",
+              {"utilization_percent": cpu, "warning_threshold": config.cpu_warning_percent}),
+        _item("ram_usage", "system", "warning" if memory.percent >= config.memory_warning_percent else "passed", memory.percent,
+              f"Total {memory.total} bytes; used {memory.used} bytes; available {memory.available} bytes. Warning threshold: {config.memory_warning_percent}%.",
+              {"utilization_percent": memory.percent, "warning_threshold": config.memory_warning_percent,
+               "total_bytes": memory.total, "used_bytes": memory.used, "available_bytes": memory.available}),
+        _item("disk_space", "system", "warning" if disk.percent >= config.disk_warning_percent else "passed", disk.percent,
+              f"Root volume: total {disk.total} bytes; used {disk.used} bytes; free {disk.free} bytes. Warning threshold: {config.disk_warning_percent}%.",
+              {"utilization_percent": disk.percent, "warning_threshold": config.disk_warning_percent,
+               "total_bytes": disk.total, "used_bytes": disk.used, "free_bytes": disk.free, "scope": "root_volume"}),
     ]
     try:
         with socket.create_connection((config.network_test_host, config.network_test_port), timeout=config.request_timeout_seconds):

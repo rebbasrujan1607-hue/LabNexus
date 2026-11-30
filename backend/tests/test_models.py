@@ -73,6 +73,35 @@ def test_initialization_registers_all_core_tables_and_is_repeatable(db_engine):
     assert expected.issubset(set(inspect(db_engine).get_table_names()))
 
 
+def test_metric_data_migration_adds_nullable_column_without_losing_old_diagnostics(tmp_path):
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'legacy-monitoring.sqlite'}")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE diagnostics (id INTEGER PRIMARY KEY, computer_id INTEGER NOT NULL, "
+                "check_name VARCHAR(80) NOT NULL, check_category VARCHAR(80) NOT NULL, result VARCHAR(24) NOT NULL, "
+                "measured_value FLOAT, details TEXT, data_source VARCHAR(24) NOT NULL, is_demo BOOLEAN NOT NULL, "
+                "checked_at DATETIME NOT NULL, received_at DATETIME NOT NULL)"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO diagnostics (id, computer_id, check_name, check_category, result, measured_value, details, "
+                "data_source, is_demo, checked_at, received_at) VALUES (7, 44, 'cpu_usage', 'system', 'passed', 41, "
+                "'legacy observation', 'agent', 0, '2026-11-30 00:00:00', '2026-11-30 00:00:00')"
+            )
+
+        initialize_database(engine, demo_mode=False)
+        initialize_database(engine, demo_mode=False)
+
+        assert "metric_data" in {column["name"] for column in inspect(engine).get_columns("diagnostics")}
+        with engine.connect() as connection:
+            row = connection.execute(text("SELECT id, details, metric_data FROM diagnostics WHERE id = 7")).one()
+        assert row.id == 7
+        assert row.details == "legacy observation"
+        assert row.metric_data is None
+    finally:
+        engine.dispose()
+
+
 def test_user_and_lab_creation(db_session):
     user = User(name="Faculty One", email="faculty@example.invalid", role="faculty")
     lab = Laboratory(lab_code="LAB-DB-1", name="DBMS Laboratory", location="Block A")

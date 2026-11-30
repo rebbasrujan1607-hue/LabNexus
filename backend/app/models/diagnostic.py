@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Index, String, Text, text
+from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Index, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.models.base import Base, UTCDateTime, utc_now
@@ -33,6 +33,7 @@ class Diagnostic(Base):
     check_category: Mapped[str] = mapped_column(String(80), nullable=False)
     result: Mapped[str] = mapped_column(String(24), nullable=False)
     measured_value: Mapped[float | None] = mapped_column(Float)
+    metric_data: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     details: Mapped[str | None] = mapped_column(Text)
     data_source: Mapped[str] = mapped_column(String(24), nullable=False)
     is_demo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))

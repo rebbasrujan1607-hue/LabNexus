@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import JSON, create_engine, event, inspect, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
@@ -64,6 +64,7 @@ def initialize_database(database_engine: Engine = engine, *, demo_mode: bool = F
     from app.models import Base
 
     Base.metadata.create_all(bind=database_engine)
+    _add_monitoring_metric_data_column(database_engine)
     _install_sqlite_integrity_triggers(database_engine)
 
     if demo_mode:
@@ -72,6 +73,18 @@ def initialize_database(database_engine: Engine = engine, *, demo_mode: bool = F
         session_factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
         with session_factory() as session:
             seed_demo_data(session)
+
+
+def _add_monitoring_metric_data_column(database_engine: Engine) -> None:
+    """Add nullable structured resource measurements without rebuilding populated diagnostics."""
+    if "diagnostics" not in inspect(database_engine).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(database_engine).get_columns("diagnostics")}
+    if "metric_data" in columns:
+        return
+    column_type = database_engine.dialect.type_compiler.process(JSON())
+    with database_engine.begin() as connection:
+        connection.exec_driver_sql(f"ALTER TABLE diagnostics ADD COLUMN metric_data {column_type} NULL")
 
 
 def _install_sqlite_integrity_triggers(database_engine: Engine) -> None:

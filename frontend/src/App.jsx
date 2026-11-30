@@ -5,6 +5,8 @@ import { isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoice
 import frontendPackage from '../package.json'
 import { GlassPanel } from './components/GlassPanel.jsx'
 import { Icon } from './components/Icon.jsx'
+import { MonitoringResourceVisuals } from './components/MonitoringResourceVisuals.jsx'
+import { connectionState } from './services/monitoringMetrics.js'
 
 const navGroups = [
   { label: 'Workspace', items: [
@@ -523,7 +525,27 @@ function MonitoringPage() {
     <GlassPanel className="monitoring-access"><div><p className="panel-kicker">OPERATOR ACCESS</p><h2>Connect to the local monitoring pilot</h2><p>The token is sent only to the LabNexus backend and retained in this page's memory while open. It is not saved in browser storage.</p></div><form onSubmit={refresh} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Connecting…' : data ? 'Refresh now' : 'Connect'}</button></form></GlassPanel>
     {error && <ErrorState error={error} retry={refresh} />}
     {data && <><div className="metric-grid monitoring-metrics"><MetricCard label="Registered pilot devices" value={data.total} icon="computer" note="Real agent credentials" tone="blue" /><MetricCard label="Healthy" value={counts.healthy || 0} icon="check" note="Fresh required checks passed" tone="green" /><MetricCard label="Needs attention" value={counts.attention || 0} icon="alert" note="Fresh warning or failed check" tone="amber" /><MetricCard label="Offline / unchecked" value={(counts.offline || 0) + (counts.unchecked || 0)} icon="pulse" note="No current healthy evidence" tone="purple" /></div>
-      <div className="monitoring-devices">{items.length ? items.map((computer) => <GlassPanel className="monitoring-device" key={computer.computer_id}><div className="monitoring-device__header"><div><p className="panel-kicker">REAL AGENT RECORD</p><h2>{computer.pc_code}</h2><p>{computer.lab_name}</p></div><StatusPill value={computer.status} /></div><div className="monitoring-device__facts"><span><small>Operating system</small><strong>{computer.operating_system || 'Not reported'}</strong></span><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never'}</strong></span><span><small>Latest diagnostic</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div><div className="check-list">{computer.diagnostics.length ? computer.diagnostics.map((check) => <div className="check-row" key={check.id}><span>{check.check_name.replaceAll('_', ' ')}</span>{check.measured_value !== null && <strong>{check.measured_value}%</strong>}<StatusPill value={check.is_stale ? 'stale' : check.result} /><small>{check.is_stale ? 'Historical' : 'Current'} agent check · {new Date(check.checked_at).toLocaleTimeString()}</small></div>) : <EmptyState title="No diagnostic observations" detail="Missing checks are not treated as passed." />}</div><span className="live-data-label">Agent data · most recent receipt {computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'not yet'}</span></GlassPanel>) : <GlassPanel><EmptyState title="No monitoring devices registered" detail="Provision an authorized computer from the backend command line; arbitrary devices cannot self-register." /></GlassPanel>}</div>
+      <div className="monitoring-devices">{items.length ? items.map((computer) => <GlassPanel className="monitoring-device" key={computer.computer_id}>
+        <header className="monitoring-device__header">
+          <div className="monitoring-device__identity"><span className="monitoring-device__icon"><Icon name="laptop" size={25} /></span><div><p className="panel-kicker">REGISTERED COMPUTER</p><h2>{computer.pc_code}</h2><p>{computer.lab_name} · {computer.operating_system || 'Operating system not reported'}</p></div></div>
+          <div className="monitoring-device__states">
+            <span className={`monitoring-connection monitoring-connection--${connectionState(computer)}`} role="status"><i aria-hidden="true" />{connectionState(computer)}</span>
+            <span className="monitoring-device__health"><small>Recorded health</small><StatusPill value={computer.status} /></span>
+          </div>
+        </header>
+        <MonitoringResourceVisuals computer={computer} />
+        <section className="monitoring-diagnostics" aria-label={`Additional diagnostic information for ${computer.pc_code}`}>
+          <div className="monitoring-diagnostics__heading"><div><p className="panel-kicker">LATEST AGENT OBSERVATIONS</p><h3>Additional diagnostics</h3></div><span className="monitoring-diagnostics__source">Authenticated agent data</span></div>
+          {computer.diagnostics.length ? <div className="monitoring-diagnostics__list">{computer.diagnostics.map((check) => <div className="monitoring-diagnostic-row" key={check.id}>
+            <strong>{check.check_name.replaceAll('_', ' ')}</strong>
+            <span>{['cpu_usage', 'ram_usage', 'disk_space'].includes(check.check_name) && Number.isFinite(check.measured_value) ? `${check.measured_value}%` : check.measured_value ?? '—'}</span>
+            <StatusPill value={check.is_stale ? 'stale' : check.result} />
+            <small>{check.is_stale || connectionState(computer) === 'offline' ? 'Last recorded' : 'Checked'} {new Date(check.checked_at).toLocaleString()}</small>
+            {check.details && <details><summary>Details</summary><span>{check.details}</span></details>}
+          </div>)}</div> : <EmptyState title="No diagnostic observations" detail="Missing checks are not treated as passed." />}
+        </section>
+        <div className="monitoring-device__timestamps"><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never reported'}</strong></span><span><small>Latest diagnostic received</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div>
+      </GlassPanel>) : <GlassPanel><EmptyState title="No monitoring devices registered" detail="Provision an authorized computer from the backend command line; arbitrary devices cannot self-register." /></GlassPanel>}</div>
       <p className="monitoring-updated">Status retrieved {new Date(data.generated_at).toLocaleString()} · refreshes every 30 seconds while connected.</p>
     </>}
   </>

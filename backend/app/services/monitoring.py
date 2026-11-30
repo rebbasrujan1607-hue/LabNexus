@@ -3,6 +3,7 @@
 from datetime import timedelta
 import hashlib
 import hmac
+import re
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -49,6 +50,36 @@ def latest_diagnostics(db: Session, computer_id: int, *, max_age_seconds: int | 
     for row in rows:
         latest.setdefault(row.check_name, row)
     return list(latest.values())
+
+
+def resource_metric_data(check_name: str, measured_value: float | None, details: str | None, stored: dict | None) -> dict | None:
+    """Return structured resource fields, including a compatibility parse for pre-metadata agent records."""
+    if stored:
+        return stored
+    if check_name not in {"cpu_usage", "ram_usage", "disk_space"}:
+        return None
+    data: dict = {}
+    if measured_value is not None:
+        data["utilization_percent"] = measured_value
+    text = details or ""
+    if check_name == "ram_usage":
+        total = re.search(r"\bTotal\s+(\d+)\s+bytes\b", text, re.IGNORECASE)
+        available = re.search(r"\bavailable\s+(\d+)\s+bytes\b", text, re.IGNORECASE)
+        if total:
+            data["total_bytes"] = int(total.group(1))
+        if available:
+            data["available_bytes"] = int(available.group(1))
+    elif check_name == "disk_space":
+        legacy = re.search(r"Root volume:\s*(\d+)\s+bytes\s+available\s+of\s+(\d+)\s+bytes", text, re.IGNORECASE)
+        if legacy:
+            free_bytes, total_bytes = map(int, legacy.groups())
+            data.update({
+                "scope": "root_volume",
+                "total_bytes": total_bytes,
+                "free_bytes": free_bytes,
+                "used_bytes": max(0, total_bytes - free_bytes),
+            })
+    return data or None
 
 
 def classify_computer(computer: Computer, diagnostics: list[Diagnostic], settings: Settings, *, now=None) -> str:

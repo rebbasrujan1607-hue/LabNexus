@@ -33,6 +33,8 @@ def test_basic_auth_rejects_malformed_and_wrong_credentials():
 
 def test_preview_protects_frontend_and_api_but_keeps_health_public(api, monkeypatch, tmp_path):
     (tmp_path / "index.html").write_text("<main>LabNexus preview</main>")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "app.js").write_text("window.labnexusPreview = true")
     monkeypatch.setattr("app.main.settings", Settings(
         _env_file=None, preview_auth_enabled=True, preview_auth_username="preview",
         preview_auth_password="correct horse battery staple", frontend_dist_dir=str(tmp_path),
@@ -41,6 +43,7 @@ def test_preview_protects_frontend_and_api_but_keeps_health_public(api, monkeypa
 
     assert api("GET", "/").status_code == 401
     assert api("GET", "/api/labs").status_code == 401
+    assert api("GET", "/assets/app.js").status_code == 401
     health = api("GET", "/api/health")
     assert health.status_code == 200 and health.json()["database"] == "connected"
     assert health.headers.get("www-authenticate") is None
@@ -49,6 +52,8 @@ def test_preview_protects_frontend_and_api_but_keeps_health_public(api, monkeypa
     assert root.status_code == 200 and "LabNexus preview" in root.text
     deep_link = api("GET", "/computers/23", headers=auth_header())
     assert deep_link.status_code == 200 and "LabNexus preview" in deep_link.text
+    asset = api("GET", "/assets/app.js", headers=auth_header())
+    assert asset.status_code == 200 and "labnexusPreview" in asset.text
     missing_asset = api("GET", "/missing.js", headers=auth_header())
     assert missing_asset.status_code == 404
     missing_api = api("GET", "/api/not-a-route", headers=auth_header())

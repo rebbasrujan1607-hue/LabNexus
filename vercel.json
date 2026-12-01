@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "installCommand": "npm ci --prefix frontend",
+  "buildCommand": "VITE_PROTECTED_PREVIEW=true npm run build --prefix frontend",
+  "functions": {
+    "main.py": {
+      "includeFiles": "frontend/dist/**",
+      "excludeFiles": "{backend/tests/**,lab-agent/**,LabNexus_Video/**,VIDEO_CONTEXT.md,frontend/node_modules/**,frontend/src/**,frontend/public/**,frontend/package*.json,docs/**}"
+    }
+  }
+}

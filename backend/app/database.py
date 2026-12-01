@@ -1,6 +1,7 @@
 """SQLAlchemy engine and connection checks."""
 
 from pathlib import Path
+from threading import RLock
 
 from sqlalchemy import JSON, create_engine, event, inspect, text
 from sqlalchemy.engine import Engine, make_url
@@ -8,6 +9,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from app.config import get_settings
+
+_DATABASE_INITIALIZATION_LOCK = RLock()
 
 
 def create_database_engine(database_url: str | None = None) -> Engine:
@@ -60,19 +63,25 @@ def check_database_connection(database_engine: Engine = engine) -> bool:
 
 
 def initialize_database(database_engine: Engine = engine, *, demo_mode: bool = False) -> None:
-    """Create missing tables and optionally seed a fresh database once."""
+    """Create missing tables and optionally seed a fresh database once.
+
+    The process-local lock serializes concurrent serverless lifespan starts that
+    share the same writable SQLite file. Other function instances have isolated
+    temporary files and initialize their own fictional demo dataset.
+    """
     from app.models import Base
 
-    Base.metadata.create_all(bind=database_engine)
-    _add_monitoring_metric_data_column(database_engine)
-    _install_sqlite_integrity_triggers(database_engine)
+    with _DATABASE_INITIALIZATION_LOCK:
+        Base.metadata.create_all(bind=database_engine)
+        _add_monitoring_metric_data_column(database_engine)
+        _install_sqlite_integrity_triggers(database_engine)
 
-    if demo_mode:
-        from app.services.seed_data import seed_demo_data
+        if demo_mode:
+            from app.services.seed_data import seed_demo_data
 
-        session_factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
-        with session_factory() as session:
-            seed_demo_data(session)
+            session_factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+            with session_factory() as session:
+                seed_demo_data(session)
 
 
 def _add_monitoring_metric_data_column(database_engine: Engine) -> None:

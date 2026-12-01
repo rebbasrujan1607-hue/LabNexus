@@ -1,0 +1,93 @@
+"""Vercel entrypoint, build configuration, and instance-local database checks."""
+
+import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tomllib
+import pytest
+
+from fastapi import FastAPI
+from sqlalchemy.orm import sessionmaker
+
+from app.config import Settings
+from app.database import initialize_database
+from app.main import make_lifespan
+from app.services.seed_data import demo_record_counts
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_vercel_entrypoint_exports_the_existing_fastapi_application():
+    import main as vercel_entrypoint
+    from app.main import app
+
+    assert vercel_entrypoint.app is app
+
+
+def test_vercel_config_keeps_frontend_routing_inside_authenticated_fastapi():
+    config = json.loads((ROOT / "vercel.json").read_text())
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+    assert config["framework"] == "fastapi"
+    assert config["functions"]["main.py"]["includeFiles"] == "frontend/dist/**"
+    excluded = config["functions"]["main.py"]["excludeFiles"]
+    assert "lab-agent/**" in excluded and "LabNexus_Video/**" in excluded
+    assert "backend/tests/**" in excluded and "frontend/src/**" in excluded
+    assert "VITE_PROTECTED_PREVIEW=true" in config["buildCommand"]
+    assert pyproject["tool"]["vercel"]["entrypoint"] == "main:app"
+    assert pyproject["tool"]["vercel"]["fastapi"]["static"]["cdn"] is False
+    assert (ROOT / ".python-version").read_text().strip() == "3.12"
+
+
+def test_vercel_deployment_url_is_used_for_qr_base_and_explicit_override_wins(monkeypatch):
+    monkeypatch.setenv("VERCEL_URL", "labnexus-preview.vercel.app")
+    monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    vercel_settings = {
+        "_env_file": None, "app_env": "production", "demo_mode": True,
+        "database_url": "sqlite:////tmp/labnexus-vercel-preview.db",
+        "preview_auth_enabled": True, "preview_auth_username": "preview",
+        "preview_auth_password": "test-only-password",
+    }
+    assert Settings(**vercel_settings).app_public_base_url == "https://labnexus-preview.vercel.app"
+    assert Settings(**vercel_settings, app_public_base_url="https://labs.example.edu").app_public_base_url == "https://labs.example.edu"
+
+
+def test_vercel_lifespan_initializes_and_concurrent_initialization_is_idempotent(db_engine):
+    app = FastAPI(lifespan=make_lifespan(db_engine, demo_mode=True))
+
+    async def start_runtime():
+        async with app.router.lifespan_context(app):
+            return True
+
+    assert asyncio.run(start_runtime()) is True
+
+    # Model simultaneous first starts against a shared instance-local SQLite
+    # file; startup locking and the demo marker must prevent partial/duplicate rows.
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(lambda _: initialize_database(db_engine, demo_mode=True), range(8)))
+
+    factory = sessionmaker(bind=db_engine, autoflush=False, expire_on_commit=False)
+    with factory() as session:
+        counts = demo_record_counts(session)
+    assert counts["users"] == 4
+    assert counts["laboratories"] == 3
+    assert counts["computers"] == 60
+    assert counts["faults"] == 18
+
+
+def test_vercel_preview_database_setting_is_under_tmp(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:////tmp/labnexus-vercel-preview.db")
+    settings = Settings(_env_file=None, app_env="production", demo_mode=True,
+                        preview_auth_enabled=True, preview_auth_username="preview",
+                        preview_auth_password="test-only-password")
+    assert settings.database_url == "sqlite:////tmp/labnexus-vercel-preview.db"
+
+
+def test_vercel_runtime_fails_closed_for_missing_or_unsafe_settings(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    with pytest.raises(ValueError, match="APP_ENV=production"):
+        Settings(_env_file=None)
+    with pytest.raises(ValueError, match="under /tmp"):
+        Settings(_env_file=None, app_env="production", preview_auth_enabled=True,
+                 preview_auth_username="preview", preview_auth_password="test-only-password")

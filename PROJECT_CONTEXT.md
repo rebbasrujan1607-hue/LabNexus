@@ -167,6 +167,13 @@ Validate API requests, keep secrets in backend environment variables, protect pr
 - The root environment's system Python lacks the monitoring agent's `psutil`; the agent suite passed when run with the configured Anaconda Python that has the dependency. Use the environment from `lab-agent/requirements.txt` for agent development.
 - Configuration uses optional `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL`, `AI_TIMEOUT_SECONDS`, and `AI_FALLBACK_ENABLED`. Missing credentials do not block startup. See `docs/VOICE_AI_GUIDE.md` and `docs/API_REFERENCE.md`.
 
+### Optional Vercel preview preparation
+
+- The local `deploy/vercel-preview` branch is based on `deploy/render-preview`; it does not modify `main` or the Render branch. Root `main.py` exposes the existing FastAPI app as a Python Function, and Vercel builds the Vite frontend into `frontend/dist`. Requests, including assets and React Router paths, remain inside FastAPI; static CDN promotion is disabled because static promotion can bypass application middleware. Server-side Basic Auth protects all preview routes except `GET /api/health`.
+- Hosted configuration requires production mode, fictional demo data, preview credentials, and SQLite under `/tmp`. Database initialization and fictional seed loading run through FastAPI lifespan; a process-local lock serializes concurrent initialization in a reused runtime. Each serverless instance has isolated ephemeral storage, so this is not durable storage or an institutional deployment.
+- In production mode, demo mutations, real monitoring, agent ingestion, and external AI requests are disabled. Vercel's system `VERCEL_URL` is used for QR destinations unless server-side `APP_PUBLIC_BASE_URL` is configured. No local database or monitoring credentials are included in the deployment package.
+- See `docs/VERCEL_PREVIEW_GUIDE.md` for dashboard values, security boundaries, and setup steps. Preparation and tests do not mean the branch was pushed or deployed.
+
 ### Phase 2.6 institutional memory and retrieval decisions
 
 - Reuse the existing knowledge, repair, fault, computer, laboratory and diagnostic tables. The shared `solution_retrieval` service is called by read-only `POST /api/solutions/search` and the voice FIND_SOLUTION/combined REPORT_FAULT pipeline. Search has no LLM, embedding, or external service dependency; successful verified repair transactions are searchable on the next request without a separate index.

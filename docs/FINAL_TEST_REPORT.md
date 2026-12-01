@@ -5,6 +5,26 @@
 
 This report separates tests executed by Codex from manual results reported by the LabNexus project team. A team-reported manual pass is not represented as an independent Codex verification.
 
+## Protected Vercel preview preparation (December 1, 2026)
+
+The local `deploy/vercel-preview` branch was created from `deploy/render-preview`; neither `main` nor the Render branch was modified. The root FastAPI entrypoint serves the Vite build and API through one protected app. Vercel static CDN promotion is disabled to keep static assets behind the FastAPI authentication middleware. Startup requires production mode, fictional demo mode, preview credentials, and SQLite under `/tmp`; app lifespan initializes the schema and fictionally seeds each instance-local database. The process lock serializes concurrent initialization in a warm instance. Production safeguards disable demo writes, monitoring and agent ingestion, and external AI. No push or deployment has occurred, so Vercel-hosted behavior and a live URL remain unverified.
+
+### Codex-executed Vercel branch checks
+
+| Check | Result | Evidence |
+|---|---|---|
+| Complete backend suite | **PASS — 133 tests** | `PYTHONPATH=backend /opt/anaconda3/bin/python -m pytest backend/tests -q` |
+| Vercel deployment tests | **PASS — 6 tests, included in backend total** | Entrypoint/configuration, static-CDN protection, package inclusion/exclusion, VERCEL_URL QR base, `/tmp` settings, fail-closed configuration, lifespan seeding, concurrent idempotent initialization |
+| Protected-preview routing/auth regression | **PASS — 5 tests, included in backend total** | UI, static asset, deep link and API require Basic Auth; public health exception; production writes/monitoring/AI disabled |
+| Frontend tests | **PASS — 21 tests** | `npm test` from `frontend/` |
+| Monitoring-agent tests | **PASS — 7 tests** | `/opt/anaconda3/bin/python -m pytest lab-agent/tests -q` |
+| Frontend production build | **PASS** | `npm run build` from `frontend/`; Vite 8.4.0 |
+| Total automated tests | **PASS — 161 tests** | 133 backend + 21 frontend + 7 agent |
+| Vercel deployment/runtime | **NOT TESTED** | No Vercel project, CLI deployment, or pushed branch was used. Static hosting/config is verified by code/tests, not by a live deployment. |
+| GitHub push/deployment | **NOT DONE** | User requested no automatic push; branch remains local. |
+
+Dashboard values and exact environment settings are in [the Vercel preview guide](VERCEL_PREVIEW_GUIDE.md). The local `/tmp` SQLite arrangement is only for a protected fictional preview: Vercel runtime storage is ephemeral and isolated per instance, so any database changes may disappear and concurrent instances do not share data.
+
 ## Protected Render preview preparation (November 30, 2026)
 
 Code was prepared on the local `deploy/render-preview` branch at the same base commit as `main` (`abfa95912be7ec84decced8d9b361a8bee740553`). `main` was not modified. The preview image combines the React build and FastAPI server in one container. It applies server-side HTTP Basic authentication to all routes except `GET /api/health`, requires credentials at startup when auth is enabled, and serves React Router deep links. Production-mode safeguards disable demo mutations, real-device monitoring ingestion/status and external OpenAI provider use. The frontend preview banner explains that data is fictional and hosted writes/monitoring are unavailable.

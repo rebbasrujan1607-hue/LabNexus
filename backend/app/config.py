@@ -12,6 +12,9 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 def _default_public_base_url() -> str:
+    vercel_host = os.environ.get("VERCEL_URL")
+    if vercel_host:
+        return f"https://{vercel_host}"
     return os.environ.get("RENDER_EXTERNAL_URL") or "http://localhost:5173"
 
 
@@ -54,6 +57,21 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def require_preview_credentials(self):
+        is_vercel = os.environ.get("VERCEL", "").lower() not in {"", "0", "false"} or bool(os.environ.get("VERCEL_URL"))
+        if is_vercel:
+            if self.app_env.lower() not in {"production", "prod"}:
+                raise ValueError("APP_ENV=production is required on Vercel.")
+            if not self.demo_mode:
+                raise ValueError("DEMO_MODE=true is required for the fictional Vercel preview database.")
+            raw_database_path = urlsplit(self.database_url).path
+            # SQLAlchemy's absolute SQLite URL (sqlite:////tmp/file.db) parses
+            # with a leading double slash. Normalize it to the filesystem's
+            # ordinary absolute path without resolving macOS /tmp symlinks.
+            database_path = Path(os.path.abspath("/" + raw_database_path.lstrip("/")))
+            if not self.database_url.startswith("sqlite:") or not database_path.is_relative_to(Path("/tmp")):
+                raise ValueError("Vercel preview DATABASE_URL must use a SQLite file under /tmp.")
+            if not self.preview_auth_enabled:
+                raise ValueError("PREVIEW_AUTH_ENABLED=true is required on Vercel.")
         if self.preview_auth_enabled:
             if not self.preview_auth_username or not self.preview_auth_username.strip():
                 raise ValueError("PREVIEW_AUTH_USERNAME is required when PREVIEW_AUTH_ENABLED=true.")

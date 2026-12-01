@@ -4,7 +4,7 @@
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.
 
-> **Current status (November 30, 2026):** The six core modules are implemented. Codex independently passed 127 backend tests, 21 frontend tests, and 7 monitoring-agent tests; the frontend production build passed. The team reports that its real MacBook pilot displayed actual CPU/RAM measurements, pastel utilization gradients, root-volume storage, and the compact dashboard layout, and also reports successful local Docker startup/connectivity/persistence, actual Wispr Flow dictation, the simulated repair/verification workflow, and QR download/scanning. Docker and live UI/device checks could not be independently repeated in this Codex environment because the Docker executable and local app server were unavailable. The optional protected Render preview has not been built or deployed. Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
+> **Current status (December 1, 2026):** The six core modules are implemented. The latest Codex checks passed 133 backend tests, 21 frontend tests, and 7 monitoring-agent tests; the production frontend build passed. The team reports that its real MacBook pilot displayed actual CPU/RAM measurements, pastel utilization gradients, root-volume storage, and the compact dashboard layout, and also reports successful local Docker startup/connectivity/persistence, actual Wispr Flow dictation, the simulated repair/verification workflow, and QR download/scanning. Docker and live UI/device checks could not be independently repeated in this Codex environment because Docker and a local app server were unavailable. Protected Render and Vercel deployment configurations are prepared on separate local branches; neither has been deployed by Codex. Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
 
 ## Product vision
 
@@ -42,6 +42,7 @@ Wispr Flow is the preferred speech input. The approach is external dictation int
 ├── docs/DEMO_GUIDE.md        # Reproducible three-minute demo sequence
 ├── docs/FINAL_TEST_REPORT.md # Release verification evidence and gaps
 ├── docs/SUBMISSION_CHECKLIST.md # Remaining software and hackathon actions
+├── docs/VERCEL_PREVIEW_GUIDE.md # Protected serverless Vercel preview configuration
 ├── lab-agent/                # Independent read-only Python monitoring agent
 ├── AGENTS.md                 # Persistent contributor/agent instructions
 ├── PROJECT_CONTEXT.md        # Agreed product requirements and phase plan
@@ -165,6 +166,10 @@ The agent package is not installed into the backend `.venv` by design.
 ### Optional protected Render preview
 
 An optional single-service Render preview is prepared on the local `deploy/render-preview` branch. It serves the built React app and FastAPI from one container, requires server-side HTTP Basic credentials for all routes except `GET /api/health`, and runs with `APP_ENV=production` so demo writes and real-device monitoring remain disabled. It uses fictional sample records and no OpenAI credentials. The service has not been deployed by Codex. See [the Render preview guide](docs/RENDER_PREVIEW_GUIDE.md) for configuration and its non-persistent SQLite limitations on a free instance.
+
+### Optional protected Vercel preview
+
+The `deploy/vercel-preview` branch prepares a single-origin Vercel deployment. Vercel routes page, asset, React deep-link, and `/api` requests through the existing FastAPI app so its server-side Basic Auth protects the UI and APIs. The deployment uses instance-local SQLite under `/tmp` with fictional demo records; changes are ephemeral, and demo mutations, real-device monitoring/agent ingestion, and external AI are disabled. See [the Vercel preview guide](docs/VERCEL_PREVIEW_GUIDE.md). This branch is prepared locally and has not been pushed or deployed; no Vercel URL exists yet.
 
 `GET /api/health` performs a real lightweight `SELECT 1` database connection check. It returns HTTP 200 when connected and HTTP 503 with a degraded response when unavailable. FastAPI interactive documentation is exposed at `/docs`. Implemented product endpoints and parameters are listed in [docs/API_REFERENCE.md](docs/API_REFERENCE.md).
 

@@ -2,6 +2,12 @@
 
 ## Software and repository
 
+- [x] Protected Vercel preview configuration prepared on local branch `deploy/vercel-preview`, based on `deploy/render-preview`; `main` and Render branch are unchanged. Configuration routes frontend/assets/API through FastAPI authentication and requires production mode, demo data, `/tmp` SQLite and server-side credentials.
+- [ ] Vercel branch publication and deployment are **not done**. No Vercel project/URL exists; live function lifecycle, dashboard settings, hosted auth, and runtime limits still require deployment verification by the project team.
+- [x] Vercel branch Codex regressions: 133 backend, 21 frontend, 7 agent tests passed (161 total), and frontend production build passed. Vercel-specific six tests are included in the backend count.
+- [x] Vercel deployment guide documents preset, root, commands, Python version, environment settings, auth checks, and ephemeral SQLite limitations: [VERCEL_PREVIEW_GUIDE.md](VERCEL_PREVIEW_GUIDE.md).
+- [x] Vercel build configuration excludes local environment/database/agent/video data; `.vercelignore` and Git ignore rules exclude sensitive local files. Final stage-scope scan is recorded with this branch's release commit.
+
 - [x] Optional access-protected Render preview configuration prepared locally on `deploy/render-preview`; server-side Basic Auth is fail-closed, and production mode disables demo writes, real-device monitoring, and external AI.
 - [ ] Render image build/runtime is **not independently verified** because Docker is unavailable in this Codex environment. No deployment URL exists; the branch has not been pushed and no Render service has been created.
 - [x] Render preview test coverage: backend regression is 127 passed, frontend 21 passed, monitoring agent 7 passed, frontend production build passed; `git diff --check` and the local credential-pattern scan passed.

@@ -1,0 +1,12 @@
+[project]
+name = "labnexus-vercel-preview"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+
+[tool.vercel]
+entrypoint = "main:app"
+
+[tool.vercel.fastapi.static]
+# Vercel's static promotion can bypass app middleware. Keep all UI/static paths
+# inside FastAPI so the existing preview Basic Auth protects them.
+cdn = false

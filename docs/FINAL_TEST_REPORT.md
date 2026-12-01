@@ -2,15 +2,40 @@
 
 **Date:** December 1, 2026
 
-**Scope:** Final local validation of the persistent real-device directory and monitoring operator session update on `main`, including the existing local changes from the database-backed directory work.
+**Scope:** Release validation records for LabNexus. The latest appended section documents the Vercel Python dependency packaging correction on `deploy/vercel-preview`.
 
 This report distinguishes Codex-executed tests from manual checks previously reported by the project team. Team-reported results are not presented as independently verified.
+
+## Vercel Python runtime dependency correction (December 1, 2026)
+
+The project team reported production invocation failures on `https://labnexus.vercel.app`: `main.py` and backend source were present, but importing FastAPI failed with `ModuleNotFoundError`. The previous root `pyproject.toml` declared no dependencies, and `vercel.json` replaced the Python install command with an npm-only `installCommand`. The local correction declares all six Python runtime dependencies in root `[project].dependencies`, matches them to root `requirements.txt`, removes the npm-only install override, and places `npm ci --prefix frontend` in the protected frontend build command. The root `main:app` entrypoint, FastAPI preset, Python 3.12 pin, `cdn=false`, protected routing and production restrictions are retained.
+
+This section reports local checks only. The project team reports that the current production deployment is failing; Codex could not retrieve Vercel build/runtime logs because `api.vercel.com` DNS resolution failed. No corrected branch push, Vercel build, redeployment or live health/auth check was performed. The production application must not be considered fixed yet.
+
+### Codex-executed Vercel branch checks
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend suite | **PASS — 148 tests** | `PYTHONPATH=backend /opt/anaconda3/bin/python -m pytest backend/tests -q`; includes Vercel manifest consistency regression test |
+| Frontend suite | **PASS — 32 tests** | `npm test` from `frontend/` |
+| Monitoring-agent suite | **PASS — 7 tests** | `/opt/anaconda3/bin/python -m pytest tests -q` from `lab-agent/` |
+| Total automated tests | **PASS — 187 tests** | 148 backend + 32 frontend + 7 agent |
+| Frontend production build | **PASS** | `npm run build` from `frontend/` |
+| Python compilation | **PASS** | `/opt/anaconda3/bin/python -m compileall -q backend/app` |
+| Runtime manifest consistency | **PASS** | Test asserts root `pyproject.toml` dependencies match `requirements.txt` and are a subset of backend runtime dependencies |
+| Local application imports | **PASS, environment-limited** | Root `.venv` imported the app and FastAPI, SQLAlchemy, Pydantic, Pydantic Settings, HTTPX, qrcode, and Pillow under Python 3.14.3; this is not a Python 3.12 or Vercel bundle test. |
+| Vercel build/function bundle | **NOT TESTED** | No Python 3.12 interpreter available; Vercel CLI cannot reach Vercel API/DNS. No actual dependency bundle was inspected. |
+| Live production health and auth | **NOT TESTED** | Requires pushing/redeploying the fix and checking the live site. |
+| `git diff --check` | **PASS** | No whitespace errors after final changes |
+| Credential scan | **PASS** | Intended staged publication paths scanned without printing secret values; no credentials or private data added |
+
+Current Vercel settings and manual redeployment checks are in [the Vercel preview guide](VERCEL_PREVIEW_GUIDE.md). Vercel's Python runtime documentation accepts project dependencies in `pyproject.toml`; its FastAPI guide describes the build ordering, and the Python changelog records behavior around custom install/build commands. See the official references in the guide. The missing dependency is addressed in the local source configuration but only a new Vercel deployment can confirm packaging.
 
 ## Protected Vercel preview preparation and main synchronization (December 1, 2026)
 
 The local `deploy/vercel-preview` branch was updated by merging the latest published `main` commit `81c11d24418643169031fc174c54c5404411088e`. The Vercel branch retains its own root FastAPI entrypoint, Vercel runtime/build configuration, protected static/SPA serving, and hosted restrictions. No change was made to `main` or `deploy/render-preview`; no push or deployment was performed. The root `main.py` exports the existing FastAPI `app`; `pyproject.toml` selects `main:app`; Vercel builds the Vite assets into `frontend/dist` and includes that directory in the Python Function bundle. Static CDN promotion remains explicitly disabled so preview authentication runs before assets are returned.
 
-The preview requires `APP_ENV=production`, fictional `DEMO_MODE=true`, preview Basic Auth credentials, and SQLite under `/tmp`. FastAPI lifespan creates missing schema and initializes fictional seed records. A process-local lock serializes initialization within a reused runtime; separate Vercel instances have separate ephemeral databases. Production safeguards disable demo mutations, the real monitoring directory/session/status endpoints, agent ingestion, and external AI. Only `GET /api/health` is exempt from Basic Auth. Its response contains health/application/version/database status only. No actual Vercel project, deployment, CLI build, or hosted runtime has been created or tested.
+The preview requires `APP_ENV=production`, fictional `DEMO_MODE=true`, preview Basic Auth credentials, and SQLite under `/tmp`. FastAPI lifespan creates missing schema and initializes fictional seed records. A process-local lock serializes initialization within a reused runtime; separate Vercel instances have separate ephemeral databases. Production safeguards disable demo mutations, the real monitoring directory/session/status endpoints, agent ingestion, and external AI. Only `GET /api/health` is exempt from Basic Auth. Its response contains health/application/version/database status only. The project team now reports a Vercel project and production URL exist; their deployed runtime is currently failing and has not been independently inspected by Codex.
 
 ### Codex-executed Vercel branch checks
 

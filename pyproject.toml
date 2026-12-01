@@ -2,6 +2,14 @@
 name = "labnexus-vercel-preview"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "SQLAlchemy>=2.0,<3.0",
+    "pydantic>=2.10,<3.0",
+    "pydantic-settings>=2.7,<3.0",
+    "httpx>=0.28,<1.0",
+    "qrcode[pil]>=7.4,<9",
+]
 
 [tool.vercel]
 entrypoint = "main:app"

@@ -1,10 +1,20 @@
 # LabNexus Hackathon Submission Checklist
 
+## Latest Vercel dependency-fix status (December 1, 2026)
+
+- [x] Root `pyproject.toml` declares the six Python runtime dependencies and matches root `requirements.txt`.
+- [x] Removed the npm-only Vercel `installCommand`; frontend install now runs in the configured protected build command after Vercel's native Python dependency phase.
+- [x] Latest local tests: 148 backend, 32 frontend, 7 agent (187 total); frontend production build and Python compilation passed.
+- [x] Root `.venv` app/module imports passed under Python 3.14.3; this does not verify the configured Python 3.12 function bundle.
+- [ ] Push `deploy/vercel-preview`, redeploy the existing Vercel project, and verify `GET https://labnexus.vercel.app/api/health` returns HTTP 200 plus authenticated homepage/static/deep-link/API behavior.
+- [ ] Verify Vercel's actual function bundle includes FastAPI, SQLAlchemy, Pydantic/settings, HTTPX, qrcode, and Pillow. Vercel API/DNS access and Python 3.12 were unavailable to Codex, so runtime packaging remains unverified.
+
+This latest section supersedes older Vercel test counts and statements that no Vercel project or URL exists. Earlier entries below are historical records from their respective validation dates.
+
 ## Software and repository
 
 - [x] Protected Vercel preview configuration prepared on local branch `deploy/vercel-preview`, based on `deploy/render-preview`; `main` and Render branch are unchanged. Configuration routes frontend/assets/API through FastAPI authentication and requires production mode, demo data, `/tmp` SQLite and server-side credentials.
-- [ ] Vercel branch publication and deployment are **not done**. No Vercel project/URL exists; live function lifecycle, dashboard settings, hosted auth, and runtime limits still require deployment verification by the project team.
-- [x] Synchronized Vercel branch Codex regressions: 147 backend, 32 frontend, and 7 agent tests passed (186 total); production build and Python compilation passed. Vercel-specific and Render compatibility tests are included in the backend total.
+- [ ] Vercel dependency fix has not been pushed or redeployed; current live URL is team-reported as failing due to missing FastAPI. Latest local regressions: 148 backend, 32 frontend, and 7 agent tests (187 total); build and Python compilation passed.
 - [x] Vercel deployment guide documents preset, root, commands, Python version, environment settings, auth checks, and ephemeral SQLite limitations: [VERCEL_PREVIEW_GUIDE.md](VERCEL_PREVIEW_GUIDE.md).
 - [x] Vercel build configuration excludes local environment/database/agent/video data; `.vercelignore` and Git ignore rules exclude sensitive local files. Final stage-scope scan is recorded with this branch's release commit.
 
@@ -27,7 +37,7 @@
 - [ ] Prepare pitch deck PDF (maximum 30 pages and 10 MB); verify addressable market, third-party dependencies/costs, availability risks and go-to-market content. Check current vendor pricing before quoting it.
 
 - [x] LabNexus remains in one local Git repository; the existing public remote is the project team's intended destination.
-- [x] Published `main` baseline before this branch update: 134 backend, 32 frontend, and 7 monitoring-agent tests passed (173 total); the merged Vercel branch now passes 147 backend, 32 frontend, and 7 agent tests (186 total).
+- [x] Published `main` baseline before the Vercel synchronization: 134 backend, 32 frontend, and 7 monitoring-agent tests passed (173 total); Vercel test totals have since changed as recorded in the latest status section above.
 - [x] Frontend production build and Python compilation passed.
 - [x] Persistent monitoring directory and authenticated heartbeat-based Online/Offline state are implemented.
 - [x] Operator authentication uses a hashed, revocable server session and a host-only HttpOnly SameSite cookie; default lifetime is seven days and can be configured.

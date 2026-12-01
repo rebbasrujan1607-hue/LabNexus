@@ -1,6 +1,6 @@
 # Protected Vercel Preview Guide
 
-This guide prepares the LabNexus monorepo for a protected hackathon preview on Vercel. The existing `deploy/vercel-preview` branch has been updated by merging the latest published `main` release while preserving its Vercel configuration. This work does not modify `main` or `deploy/render-preview`. The branch has not been pushed or deployed, and no Vercel project or deployment URL exists.
+This guide documents the protected Vercel deployment and its dependency packaging fix. The project team reports that `https://labnexus.vercel.app` currently fails with `FUNCTION_INVOCATION_FAILED` because FastAPI is missing from the Python Function. The local `deploy/vercel-preview` branch contains a packaging correction, but it has not been pushed or redeployed, so the production site is not yet verified as fixed. The correction does not modify `main` or `deploy/render-preview`.
 
 ## Deployment model
 
@@ -11,17 +11,18 @@ This guide prepares the LabNexus monorepo for a protected hackathon preview on V
 - `/tmp` is ephemeral. Do not rely on user-created records surviving a cold start, instance replacement, or redeployment. This preview is not a persistent institutional service.
 - Production mode disables demo mutations, real-device monitoring, agent heartbeat/diagnostic ingestion, and external AI calls, even if corresponding provider or monitoring values are accidentally configured. The protected preview notice remains visible in the frontend.
 - QR links use Vercel's system `VERCEL_URL` (`https://` is added by LabNexus). Set `APP_PUBLIC_BASE_URL` only if intentionally overriding the deployment URL.
+- Python runtime dependencies are declared in root `pyproject.toml` under `[project].dependencies`, and kept identical in the root `requirements.txt`. Do not override Vercel's Python install step with an npm-only install command. The custom build command runs `npm ci` for the frontend and then performs the protected Vite build.
 
 ## Vercel project configuration
 
-Import the existing GitHub repository and configure the project as follows. Keep Root Directory at the repository root; Vercel needs both the `frontend/` and `backend/` directories.
+The Vercel project already exists. Keep its Root Directory at the repository root; Vercel needs both `frontend/` and `backend/`. Verify the project's build settings match this table, especially that Install Command is not overridden with `npm ci` alone.
 
 | Vercel setting | Value |
 |---|---|
 | Framework Preset | **FastAPI** |
 | Root Directory | `.` (repository root) |
-| Install Command | `npm ci --prefix frontend` |
-| Build Command | `VITE_PROTECTED_PREVIEW=true npm run build --prefix frontend` |
+| Install Command | Leave the override disabled; use Vercel's native Python dependency install from root `pyproject.toml` |
+| Build Command | `npm ci --prefix frontend && VITE_PROTECTED_PREVIEW=true npm run build --prefix frontend` |
 | Output Directory | Leave unset / use the FastAPI preset default; do not publish `frontend/dist` as an unprotected static output |
 | Python version | `3.12` from `.python-version` |
 | Python Function entrypoint | `main:app` (`pyproject.toml`, `main.py`) |
@@ -51,13 +52,12 @@ Do **not** configure `AI_API_KEY`, `MONITORING_OPERATOR_TOKEN`, `LABNEXUS_AGENT_
 
 ## Deployment steps
 
-1. Review and publish the `deploy/vercel-preview` branch to the existing GitHub repository using the team's approved Git workflow. This preparation does not push the branch.
-2. In Vercel, choose **Add New → Project**, import `rebbasrujan1607-hue/LabNexus`, and select `deploy/vercel-preview` as the Production Branch.
-3. Apply the settings and server-side environment variables from the tables above.
-4. Deploy, then wait for Vercel's build and function health check to complete.
-5. Open the deployment URL. The browser should request HTTP Basic credentials. Confirm the protected-preview notice is visible after authentication.
-6. Confirm a React deep link and a static asset require authentication, while `/api/health` returns a health-only response without credentials.
-7. Confirm the QR code destination uses the deployment's HTTPS host. Do not interpret the preview as persistent storage or actual device monitoring.
+1. Review and publish the validated `deploy/vercel-preview` commit using the team's approved Git workflow. The exact Git push command is `git push origin deploy/vercel-preview`.
+2. In the existing Vercel project, verify `deploy/vercel-preview` is selected as the Production Branch and apply the settings and server-side environment variables above.
+3. Pushing the branch should trigger the connected Git deployment. Alternatively, after the repository is linked through Vercel CLI, run `vercel --prod` from the repository root. Do not deploy until the local commit has been reviewed.
+4. Wait for Vercel's build and function health check. Verify `GET https://labnexus.vercel.app/api/health` returns HTTP 200 and a healthy database status; unauthenticated `GET /` should return HTTP 401 with the Basic Auth challenge.
+5. With the configured preview credentials, verify the frontend, a React deep link, a static asset, and an authenticated dashboard request. Confirm real monitoring/session/agent routes remain disabled and the QR code uses the deployment's HTTPS host.
+6. Do not interpret `/tmp` data as persistent storage or the hosted preview as real-device monitoring.
 
 ## Local configuration checks
 
@@ -94,6 +94,12 @@ curl -i -u 'preview:replace-with-a-local-test-secret' http://127.0.0.1:8000/comp
 
 Expected: unauthenticated `/`, asset, dashboard, and deep-link requests return `401`; `/api/health` may return `200` without credentials; authenticated UI and API requests return successful responses. Use an asset filename actually present in `frontend/dist/assets/`.
 
+## Dependency failure and fix
+
+The team-provided Vercel trace shows the root entrypoint and backend files were present but `from fastapi import FastAPI` failed in `backend/app/main.py`. The previous `vercel.json` set `installCommand` to `npm ci --prefix frontend`, replacing Python dependency installation, while root `pyproject.toml` declared no Python dependencies. The fix removes that npm-only install override, declares all six runtime dependencies in `[project].dependencies`, keeps root `requirements.txt` in sync, and moves `npm ci` into the existing protected frontend build command. Backend runtime dependencies stay in the Python project manifest; no runtime `pip install` into an unrelated temporary environment is used.
+
+Vercel's current Python runtime documentation accepts dependencies from `pyproject.toml` or `requirements.txt` and states that the FastAPI build command runs after dependencies are installed. The Python builder changelog notes that custom build/install commands disable deferred runtime dependency installation. These declarations preserve the native Python dependency build path; the actual function bundle must still be confirmed by a new Vercel deployment.
+
 ## Limitations and security boundaries
 
 - Basic Auth is preview access control, not production user authentication, institutional authorization, or a substitute for role-based access control.
@@ -102,7 +108,7 @@ Expected: unauthenticated `/`, asset, dashboard, and deep-link requests return `
 - External AI provider requests are disabled in production. Local deterministic interpretation and database-backed fictional solution retrieval can still operate.
 - Wispr Flow remains external dictation into the editable input field. Vercel does not add microphone capture or direct Wispr Flow integration.
 - `GET /api/health` is public for platform probes. It exposes service health only and does not return application records.
-- The branch must be pushed and deployed by the project team before an actual hosted URL, Vercel runtime behavior, or dashboard setup can be verified. No live deployment is claimed by this guide.
+- The current production deployment is team-reported as failing with a missing-FastAPI import. Codex cannot access the Vercel API or deployment logs from this environment, and the corrected code has not been pushed or redeployed. Do not claim the production application is fixed until the public health endpoint and protected frontend are checked after deployment.
 
 ## Official Vercel references
 
@@ -113,3 +119,5 @@ Expected: unauthenticated `/`, asset, dashboard, and deep-link requests return `
 - [Vercel project configuration](https://vercel.com/docs/project-configuration/vercel-json)
 - [Vercel system environment variables](https://vercel.com/docs/environment-variables/system-environment-variables)
 - [FastAPI frontend/static CDN behavior](https://vercel.com/changelog/fastapi-frontends-and-static-files-served-from-the-cdn) — static promotion bypasses the function; `cdn = false` keeps assets on the authenticated app path.
+
+- [Python runtime changelog](https://github.com/vercel/vercel/blob/main/packages/python/CHANGELOG.md) — includes the builder change concerning custom build/install commands and deferred runtime dependency installation.

@@ -31,11 +31,12 @@ def test_vercel_config_keeps_frontend_routing_inside_authenticated_fastapi():
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
 
     assert config["framework"] == "fastapi"
+    assert "installCommand" not in config
     assert config["functions"]["main.py"]["includeFiles"] == "frontend/dist/**"
     excluded = config["functions"]["main.py"]["excludeFiles"]
     assert "lab-agent/**" in excluded and "LabNexus_Video/**" in excluded
     assert "backend/tests/**" in excluded and "frontend/src/**" in excluded
-    assert "VITE_PROTECTED_PREVIEW=true" in config["buildCommand"]
+    assert config["buildCommand"] == "npm ci --prefix frontend && VITE_PROTECTED_PREVIEW=true npm run build --prefix frontend"
     assert pyproject["tool"]["vercel"]["entrypoint"] == "main:app"
     assert pyproject["tool"]["vercel"]["fastapi"]["static"]["cdn"] is False
     assert (ROOT / ".python-version").read_text().strip() == "3.12"
@@ -43,6 +44,22 @@ def test_vercel_config_keeps_frontend_routing_inside_authenticated_fastapi():
     assert ".env.*" in ignored and "backend/data/" in ignored
     assert "lab-agent/config.json" in ignored and "**/config.local.json" in ignored
     assert "LabNexus_Video/" in ignored and "VIDEO_CONTEXT.md" in ignored
+
+
+def test_vercel_python_runtime_dependencies_match_supported_manifests():
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+    def read_requirements(path):
+        return [line.strip() for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+    vercel_dependencies = pyproject["project"]["dependencies"]
+    root_dependencies = read_requirements(ROOT / "requirements.txt")
+    backend_dependencies = read_requirements(ROOT / "backend" / "requirements.txt")
+
+    assert vercel_dependencies == root_dependencies
+    assert set(vercel_dependencies).issubset(backend_dependencies)
+    assert "fastapi>=0.115,<1.0" in vercel_dependencies
+    assert "qrcode[pil]>=7.4,<9" in vercel_dependencies
 
 
 def test_vercel_deployment_url_is_used_for_qr_base_and_explicit_override_wins(monkeypatch):

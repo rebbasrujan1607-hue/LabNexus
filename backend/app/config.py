@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     preview_auth_password: SecretStr | None = None
     frontend_dist_dir: str = "/app/frontend-dist"
     demo_readiness_stale_seconds: int = Field(default=86400, gt=0, le=604800)
+    public_demo_enabled: bool = False
     app_public_base_url: str = Field(default_factory=_default_public_base_url)
     model_config = SettingsConfigDict(
         env_file=BACKEND_DIR.parent / ".env",
@@ -59,6 +60,17 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def require_preview_credentials(self):
         is_vercel = os.environ.get("VERCEL", "").lower() not in {"", "0", "false"} or bool(os.environ.get("VERCEL_URL"))
+        if self.public_demo_enabled and not is_vercel:
+            raise ValueError("PUBLIC_DEMO_ENABLED=true is allowed only on Vercel.")
+        if self.public_demo_enabled:
+            if self.app_env.lower() not in {"production", "prod"}:
+                raise ValueError("APP_ENV=production is required for the public Vercel demonstration.")
+            if not self.demo_mode:
+                raise ValueError("DEMO_MODE=true is required for the public Vercel demonstration.")
+            if self.preview_auth_enabled:
+                raise ValueError("PREVIEW_AUTH_ENABLED must be false when PUBLIC_DEMO_ENABLED=true.")
+            if self.ai_provider.lower() != "disabled":
+                raise ValueError("AI_PROVIDER=disabled is required for the public Vercel demonstration.")
         if is_vercel:
             if self.app_env.lower() not in {"production", "prod"}:
                 raise ValueError("APP_ENV=production is required on Vercel.")
@@ -71,8 +83,8 @@ class Settings(BaseSettings):
             database_path = Path(os.path.abspath("/" + raw_database_path.lstrip("/")))
             if not self.database_url.startswith("sqlite:") or not database_path.is_relative_to(Path("/tmp")):
                 raise ValueError("Vercel preview DATABASE_URL must use a SQLite file under /tmp.")
-            if not self.preview_auth_enabled:
-                raise ValueError("PREVIEW_AUTH_ENABLED=true is required on Vercel.")
+            if not self.public_demo_enabled and not self.preview_auth_enabled:
+                raise ValueError("Set PREVIEW_AUTH_ENABLED=true for a protected Vercel preview, or explicitly enable the safe public demo mode.")
         if self.preview_auth_enabled:
             if not self.preview_auth_username or not self.preview_auth_username.strip():
                 raise ValueError("PREVIEW_AUTH_USERNAME is required when PREVIEW_AUTH_ENABLED=true.")

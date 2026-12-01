@@ -26,7 +26,7 @@ def test_vercel_entrypoint_exports_the_existing_fastapi_application():
     assert vercel_entrypoint.app is app
 
 
-def test_vercel_config_keeps_frontend_routing_inside_authenticated_fastapi():
+def test_vercel_config_keeps_frontend_routing_inside_fastapi():
     config = json.loads((ROOT / "vercel.json").read_text())
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
 
@@ -36,7 +36,7 @@ def test_vercel_config_keeps_frontend_routing_inside_authenticated_fastapi():
     excluded = config["functions"]["main.py"]["excludeFiles"]
     assert "lab-agent/**" in excluded and "LabNexus_Video/**" in excluded
     assert "backend/tests/**" in excluded and "frontend/src/**" in excluded
-    assert config["buildCommand"] == "npm ci --prefix frontend && VITE_PROTECTED_PREVIEW=true npm run build --prefix frontend"
+    assert config["buildCommand"] == "npm ci --prefix frontend && VITE_PROTECTED_PREVIEW=true VITE_PUBLIC_DEMO=\"${PUBLIC_DEMO_ENABLED:-false}\" npm run build --prefix frontend"
     assert pyproject["tool"]["vercel"]["entrypoint"] == "main:app"
     assert pyproject["tool"]["vercel"]["fastapi"]["static"]["cdn"] is False
     assert (ROOT / ".python-version").read_text().strip() == "3.12"

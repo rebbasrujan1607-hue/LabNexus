@@ -2,9 +2,31 @@
 
 **Date:** December 1, 2026
 
-**Scope:** Release validation records for LabNexus. The latest appended section documents the Vercel Python dependency packaging correction on `deploy/vercel-preview`.
+**Scope:** Release validation records for LabNexus. The latest section documents the public read-only demo mode on `deploy/vercel-preview`.
 
 This report distinguishes Codex-executed tests from manual checks previously reported by the project team. Team-reported results are not presented as independently verified.
+
+## Public read-only Vercel hackathon demo (December 2, 2026)
+
+This branch adds an opt-in public mode intended to let judges explore LabNexus without a login. It is enabled only by the compatible Vercel production configuration (`PUBLIC_DEMO_ENABLED=true`, `APP_ENV=production`, fictional `DEMO_MODE=true`, `PREVIEW_AUTH_ENABLED=false`, `AI_PROVIDER=disabled`, and `/tmp` SQLite). The backend applies an exact API allowlist and retains demo-scoped read queries. Three read-only POST queries remain available for voice interpretation, solution search, and examination readiness. Mutations, monitoring/operator sessions, agent ingestion, API documentation, and external AI are unavailable. Frontend role selection and mutation controls are hidden; the public fictional-data notice is shown and monitoring is marked local-only. Protected Basic Auth behavior remains available when public mode is disabled.
+
+**Deployment status:** implementation and tests are local to `deploy/vercel-preview`. Codex has not pushed, deployed, or verified `https://labnexus.vercel.app`; do not claim that the public URL is currently accessible without credentials. Vercel Function lifecycle, Vercel runtime packaging, CDN/proxy behavior, and live production security remain unverified until the team deploys this commit and checks it.
+
+### Codex-executed verification for this change
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend regression suite | **PASS — 162 tests** | `PYTHONPATH=backend /opt/anaconda3/bin/python -m pytest backend/tests -q`; includes public mode, fail-closed settings, unauthenticated frontend/assets/deep links, API allowlist, fictional record scope, blocked mutations/monitoring/agent, body cap and rate limiter. Existing Vercel and Render tests are included. |
+| Frontend tests | **PASS — 34 tests** | `npm test` from `frontend/`; includes public/protected flag behavior and public/local-only notices. |
+| Monitoring-agent tests | **PASS — 7 tests** | `/opt/anaconda3/bin/python -m pytest tests -q` from `lab-agent/`. |
+| Total automated tests | **PASS — 203 tests** | 162 backend + 34 frontend + 7 agent. |
+| Frontend production build | **PASS** | `npm run build` from `frontend/`; Vite 8.4.0. |
+| Python compilation | **PASS** | `/opt/anaconda3/bin/python -m compileall -q backend/app`. |
+| `git diff --check` | **PASS** | No whitespace errors. |
+| Credential-pattern scan | **PASS** | Scanned 16 intended changed/untracked release files without outputting file contents; no private-key, GitHub, OpenAI, AWS, Slack, Vercel, or Google access-token patterns found. The only tracked path matching the private-file name check is the safe `.env.example` template. The pre-existing `.gitignore` edit was excluded from staging and the release scan. |
+| Live Vercel deployment | **NOT TESTED** | No push or deployment was performed. Vercel Function behavior, live route protection and actual no-login access require deployment verification. |
+
+No team-reported manual browser or hardware checks were counted as Codex-executed verification for this change.
 
 ## Vercel Python runtime dependency correction (December 1, 2026)
 

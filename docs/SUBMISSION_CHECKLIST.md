@@ -1,15 +1,17 @@
 # LabNexus Hackathon Submission Checklist
 
-## Latest Vercel dependency-fix status (December 1, 2026)
+## Latest public Vercel demo status (December 2, 2026)
 
-- [x] Root `pyproject.toml` declares the six Python runtime dependencies and matches root `requirements.txt`.
-- [x] Removed the npm-only Vercel `installCommand`; frontend install now runs in the configured protected build command after Vercel's native Python dependency phase.
-- [x] Latest local tests: 148 backend, 32 frontend, 7 agent (187 total); frontend production build and Python compilation passed.
-- [x] Root `.venv` app/module imports passed under Python 3.14.3; this does not verify the configured Python 3.12 function bundle.
-- [ ] Push `deploy/vercel-preview`, redeploy the existing Vercel project, and verify `GET https://labnexus.vercel.app/api/health` returns HTTP 200 plus authenticated homepage/static/deep-link/API behavior.
-- [ ] Verify Vercel's actual function bundle includes FastAPI, SQLAlchemy, Pydantic/settings, HTTPX, qrcode, and Pillow. Vercel API/DNS access and Python 3.12 were unavailable to Codex, so runtime packaging remains unverified.
+- [x] Public access is explicit and defaults off; configuration requires Vercel, production, fictional demo data, `PREVIEW_AUTH_ENABLED=false`, disabled external AI, and `/tmp` SQLite.
+- [x] Backend allowlist keeps fictional-data reads and the three read-only POST query endpoints; mutations, monitoring, agent ingestion, and API docs are blocked.
+- [x] Public frontend notice and local-only monitoring notice are implemented; protected Basic Auth mode remains available when public demo mode is off.
+- [x] Root `pyproject.toml` declares Python runtime dependencies; the npm-only Vercel install override remains removed and frontend `npm ci` runs in the build command.
+- [x] Latest public-demo regression run: 162 backend, 34 frontend, and 7 agent tests (203 total); production build and Python compilation passed.
+- [x] `git diff --check` and scoped credential-pattern scan passed; `.env.example` is the only safe template matching the private-path name scan, and no credential patterns were found.
+- [ ] Push and redeploy `deploy/vercel-preview`; verify unauthenticated homepage/assets/deep links and allowed fictional APIs at `https://labnexus.vercel.app`.
+- [ ] Verify the deployed Vercel Function dependency bundle, runtime initialization, and live production restrictions. Codex has not deployed or verified the hosted site.
 
-This latest section supersedes older Vercel test counts and statements that no Vercel project or URL exists. Earlier entries below are historical records from their respective validation dates.
+Current local regression counts and build/scan outcomes will be filled after validation of this public-demo change. Older Vercel counts and protected-preview status below are historical records.
 
 ## Software and repository
 

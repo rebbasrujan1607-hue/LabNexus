@@ -32,6 +32,7 @@ from app.routes.monitoring import router as monitoring_router
 from app.routes.readiness import router as readiness_router
 from app.routes.analytics import router as analytics_router
 from app.services.preview_auth import basic_credentials_match
+from app.services.public_demo import PUBLIC_QUERY_MAX_BYTES, PublicQueryRateLimiter, public_demo_route_allowed
 
 def make_lifespan(database_engine: Engine, *, demo_mode: bool):
     @asynccontextmanager
@@ -43,11 +44,15 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
 
 
 settings = get_settings()
+public_query_limiter = PublicQueryRateLimiter()
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     description="Campus laboratory health and exam readiness foundation API.",
     lifespan=make_lifespan(engine, demo_mode=settings.demo_mode),
+    docs_url=None if settings.public_demo_enabled else "/docs",
+    redoc_url=None if settings.public_demo_enabled else "/redoc",
+    openapi_url=None if settings.public_demo_enabled else "/openapi.json",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -61,6 +66,31 @@ app.add_middleware(
 @app.middleware("http")
 async def protect_preview(request: Request, call_next):
     """Require server-side Basic Auth for every preview route except the health probe."""
+    if settings.public_demo_enabled and request.url.path in {"/docs", "/redoc", "/openapi.json"}:
+        return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "The requested resource was not found."}}, headers={"Cache-Control": "no-store"})
+    if settings.public_demo_enabled and request.url.path.startswith("/api/"):
+        if not public_demo_route_allowed(request.method, request.url.path):
+            status = 403 if request.method != "GET" else 404
+            code = "public_demo_read_only" if status == 403 else "public_demo_route_unavailable"
+            message = "This public demonstration is read-only; database changes are disabled." if status == 403 else "The requested API route is not available in the public demonstration."
+            return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}}, headers={"Cache-Control": "no-store"})
+        if request.method == "POST":
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    body_bytes = int(content_length)
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"error": {"code": "invalid_content_length", "message": "The request size is invalid."}})
+                if body_bytes < 0 or body_bytes > PUBLIC_QUERY_MAX_BYTES:
+                    return JSONResponse(status_code=413, content={"error": {"code": "public_query_too_large", "message": "Public demonstration queries must be 16 KB or smaller."}})
+            client = request.client.host if request.client else "unknown"
+            allowed, retry_after = public_query_limiter.check(client, request.url.path)
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": {"code": "public_query_rate_limited", "message": "Too many demonstration queries. Please wait briefly and try again."}},
+                    headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+                )
     if settings.preview_auth_enabled and not (request.method == "GET" and request.url.path == "/api/health"):
         password = settings.preview_auth_password.get_secret_value()
         if not basic_credentials_match(
@@ -145,8 +175,8 @@ async def unexpected_error_handler(_request: Request, exc: Exception):
 
 @app.get("/{frontend_path:path}", include_in_schema=False)
 def serve_preview_frontend(frontend_path: str):
-    """Serve built frontend files and React Router deep links in the single-service preview."""
-    if not settings.preview_auth_enabled:
+    """Serve built frontend files and React Router deep links in hosted previews."""
+    if not (settings.preview_auth_enabled or settings.public_demo_enabled):
         return _api_error(404, "not_found", "The requested resource was not found.")
     if frontend_path == "api" or frontend_path.startswith("api/"):
         return _api_error(404, "not_found", "The requested API route was not found.")

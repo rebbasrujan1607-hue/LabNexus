@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { checkExamReadiness, createVoiceFault, createVoiceRepair, getAnalytics, getComputerQrCode, getHealth, getMonitoringStatus, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './services/api.js'
+import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './services/api.js'
 import { isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoiceInformationalResponse } from './services/voicePresentation.js'
 import frontendPackage from '../package.json'
 import { GlassPanel } from './components/GlassPanel.jsx'
 import { Icon } from './components/Icon.jsx'
 import { MonitoringResourceVisuals } from './components/MonitoringResourceVisuals.jsx'
 import { connectionState } from './services/monitoringMetrics.js'
+import { initialMonitoringSession, monitoringSessionReducer } from './services/monitoringSession.js'
+import { initialMonitoringDirectory, monitoringDirectoryReducer } from './services/monitoringDirectory.js'
 
 const isProtectedPreview = import.meta.env.VITE_PROTECTED_PREVIEW === 'true'
 
@@ -82,8 +84,8 @@ function AppShell({ health, actor, users, setActor, children }) {
   const [mobileOpen, setMobileOpen] = useState(false)
   const location = useLocation()
   const navigate = useNavigate()
-  const isMonitoringPilot = location.pathname === '/monitoring'
-  const pageTitle = pageNames[location.pathname] || (location.pathname.startsWith('/computers/') ? 'Computer details' : 'LabNexus')
+  const isMonitoringPilot = location.pathname === '/monitoring' || location.pathname.startsWith('/monitoring/')
+  const pageTitle = pageNames[location.pathname] || (location.pathname.startsWith('/computers/') ? 'Computer details' : isMonitoringPilot ? 'Computer monitoring' : 'LabNexus')
   const chooseActor = (event) => {
     const value = event.target.value
     setActor(value ? users.find((user) => String(user.id) === value) : null)
@@ -504,52 +506,210 @@ function ComputerDetailsPage() {
   return <><button className="back-link" onClick={() => navigate('/computers')}><Icon name="arrow-left" size={15} /> All computers</button>{detail.loading && <LoadingState />}{!detail.loading && <ErrorState error={detail.error} retry={detail.refresh} />}{detail.data && <><PageHeading eyebrow={detail.data.lab.name} title={detail.data.pc_code} description={`${detail.data.hostname || 'Hostname not reported'} · ${detail.data.operating_system || 'Operating system not reported'}`} action={<StatusPill value={detail.data.status} />} /><div className="detail-facts detail-facts--page"><span><small>Last heartbeat</small><strong>{detail.data.last_seen_at ? new Date(detail.data.last_seen_at).toLocaleString() : 'Not reported'}</strong></span><span><small>Active faults</small><strong>{detail.data.active_fault_count}</strong></span><span><small>Data type</small><strong>{detail.data.is_demo ? 'Illustrative demo data' : 'Registered record'}</strong></span></div><GlassPanel className="qr-card"><div><p className="panel-kicker">COMPUTER IDENTIFICATION</p><h2>QR code for {detail.data.pc_code}</h2><p>Encodes a LabNexus details page URL only. No credentials or diagnostic information are embedded.</p><button className="button button--primary" onClick={generateQr} disabled={qrBusy}>{qrBusy ? 'Generating…' : qr ? 'Refresh QR code' : 'Generate QR code'}</button>{qrError && <ErrorState error={qrError} />}{qr && <><p><a href={qr.destination_url}>{qr.destination_url}</a></p><a className="button button--quiet" href={qr.qr_code_data_url} download={`${qr.pc_code.toLowerCase()}-labnexus-qr.png`}>Download PNG</a></>}</div>{qr && <img src={qr.qr_code_data_url} alt={`QR code linking to ${qr.pc_code} details`} width="180" height="180" />}</GlassPanel><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">DIAGNOSTICS</p><h2>Latest recorded checks</h2></div></div>{detail.data.diagnostic_summaries.length ? <div className="check-list">{detail.data.diagnostic_summaries.map((check) => <div className="check-row" key={`${check.check_name}:${check.checked_at}`}><span>{check.check_name.replaceAll('_', ' ')}</span><StatusPill value={check.result} /><small>{check.data_source}</small></div>)}</div> : <EmptyState title="No diagnostic results" detail="Missing checks are not treated as passed." />}</GlassPanel><GlassPanel className="table-panel"><div className="panel-heading"><div><p className="panel-kicker">MAINTENANCE HISTORY</p><h2>Faults and repair attempts</h2></div></div>{history.loading ? <LoadingState /> : history.error ? <ErrorState error={history.error} retry={history.refresh} /> : history.data?.items.length ? history.data.items.map((fault) => <div className="history-fault" key={fault.id}><div className="history-fault__head"><strong>{fault.title}</strong><StatusPill value={fault.status} /></div><p>{fault.reported_symptoms}</p>{fault.repairs.map((repair) => <div className="history-repair" key={repair.id}><Icon name="wrench" size={15} /><span>{repair.repair_description}</span><StatusPill value={repair.verification_status} /></div>)}</div>) : <EmptyState title="No maintenance history" detail="No fault records are associated with this computer." />}</GlassPanel></>}</>
 }
 
-function MonitoringPage() {
-  const [token, setToken] = useState('')
-  const [data, setData] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const refresh = async (event) => {
-    event?.preventDefault()
-    if (!token.trim()) { setError('Enter the locally configured monitoring operator token.'); return }
-    setLoading(true); setError('')
-    try { setData(await getMonitoringStatus(token.trim())) }
-    catch (failure) { setData(null); setError(failure.message) }
-    finally { setLoading(false) }
-  }
+function useMonitoringDirectory() {
+  const [directory, dispatch] = useReducer(monitoringDirectoryReducer, initialMonitoringDirectory)
+  const controller = useRef(null)
+  const refresh = useCallback(async ({ quiet = false } = {}) => {
+    controller.current?.abort()
+    const requestController = new AbortController()
+    controller.current = requestController
+    if (!quiet) dispatch({ type: 'refresh_started' })
+    try {
+      const result = await getRegisteredMonitoringDevices({ signal: requestController.signal })
+      if (!requestController.signal.aborted) dispatch({ type: 'refresh_succeeded', items: result.items })
+    } catch (failure) {
+      if (!requestController.signal.aborted) dispatch({ type: 'refresh_failed', message: failure.message })
+    }
+  }, [])
   useEffect(() => {
-    if (!token || !data) return undefined
-    const timer = window.setInterval(() => getMonitoringStatus(token).then(setData).catch((failure) => setError(failure.message)), 30000)
+    refresh()
+    const timer = window.setInterval(() => refresh({ quiet: true }), 30000)
+    return () => { window.clearInterval(timer); controller.current?.abort() }
+  }, [refresh])
+  return { devices: directory.items, loading: directory.loading, error: directory.error, refresh }
+}
+
+function MonitoringDirectoryPage() {
+  const { devices, loading, error, refresh } = useMonitoringDirectory()
+  const [access, setAccess] = useState({ loading: true, authenticated: false, error: '' })
+  const checkAccess = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) setAccess((current) => ({ ...current, loading: true, error: '' }))
+    try {
+      const result = await getMonitoringSession()
+      setAccess({ loading: false, authenticated: result.authenticated, error: '' })
+    } catch (failure) {
+      setAccess({ loading: false, authenticated: false, error: failure.message })
+    }
+  }, [])
+  useEffect(() => {
+    checkAccess()
+    const timer = window.setInterval(() => checkAccess({ quiet: true }), 30000)
     return () => window.clearInterval(timer)
-  }, [token, Boolean(data)])
-  const items = data?.items || []
-  const counts = items.reduce((result, item) => ({ ...result, [item.status]: (result[item.status] || 0) + 1 }), {})
-  return <><PageHeading eyebrow="AUTHORIZED LOCAL PILOT" title="Computer monitoring" description="Live agent observations from explicitly registered non-demo devices. This view is separate from the fictional demonstration data." />
-    <GlassPanel className="monitoring-access"><div><p className="panel-kicker">OPERATOR ACCESS</p><h2>Connect to the local monitoring pilot</h2><p>The token is sent only to the LabNexus backend and retained in this page's memory while open. It is not saved in browser storage.</p></div><form onSubmit={refresh} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Connecting…' : data ? 'Refresh now' : 'Connect'}</button></form></GlassPanel>
-    {error && <ErrorState error={error} retry={refresh} />}
-    {data && <><div className="metric-grid monitoring-metrics"><MetricCard label="Registered pilot devices" value={data.total} icon="computer" note="Real agent credentials" tone="blue" /><MetricCard label="Healthy" value={counts.healthy || 0} icon="check" note="Fresh required checks passed" tone="green" /><MetricCard label="Needs attention" value={counts.attention || 0} icon="alert" note="Fresh warning or failed check" tone="amber" /><MetricCard label="Offline / unchecked" value={(counts.offline || 0) + (counts.unchecked || 0)} icon="pulse" note="No current healthy evidence" tone="purple" /></div>
-      <div className="monitoring-devices">{items.length ? items.map((computer) => <GlassPanel className="monitoring-device" key={computer.computer_id}>
-        <header className="monitoring-device__header">
-          <div className="monitoring-device__identity"><span className="monitoring-device__icon"><Icon name="laptop" size={25} /></span><div><p className="panel-kicker">REGISTERED COMPUTER</p><h2>{computer.pc_code}</h2><p>{computer.lab_name} · {computer.operating_system || 'Operating system not reported'}</p></div></div>
-          <div className="monitoring-device__states">
-            <span className={`monitoring-connection monitoring-connection--${connectionState(computer)}`} role="status"><i aria-hidden="true" />{connectionState(computer)}</span>
-            <span className="monitoring-device__health"><small>Recorded health</small><StatusPill value={computer.status} /></span>
-          </div>
-        </header>
-        <MonitoringResourceVisuals computer={computer} />
-        <section className="monitoring-diagnostics" aria-label={`Additional diagnostic information for ${computer.pc_code}`}>
-          <div className="monitoring-diagnostics__heading"><div><p className="panel-kicker">LATEST AGENT OBSERVATIONS</p><h3>Additional diagnostics</h3></div><span className="monitoring-diagnostics__source">Authenticated agent data</span></div>
-          {computer.diagnostics.length ? <div className="monitoring-diagnostics__list">{computer.diagnostics.map((check) => <div className="monitoring-diagnostic-row" key={check.id}>
-            <strong>{check.check_name.replaceAll('_', ' ')}</strong>
-            <span>{['cpu_usage', 'ram_usage', 'disk_space'].includes(check.check_name) && Number.isFinite(check.measured_value) ? `${check.measured_value}%` : check.measured_value ?? '—'}</span>
-            <StatusPill value={check.is_stale ? 'stale' : check.result} />
-            <small>{check.is_stale || connectionState(computer) === 'offline' ? 'Last recorded' : 'Checked'} {new Date(check.checked_at).toLocaleString()}</small>
-            {check.details && <details><summary>Details</summary><span>{check.details}</span></details>}
-          </div>)}</div> : <EmptyState title="No diagnostic observations" detail="Missing checks are not treated as passed." />}
-        </section>
-        <div className="monitoring-device__timestamps"><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never reported'}</strong></span><span><small>Latest diagnostic received</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div>
-      </GlassPanel>) : <GlassPanel><EmptyState title="No monitoring devices registered" detail="Provision an authorized computer from the backend command line; arbitrary devices cannot self-register." /></GlassPanel>}</div>
-      <p className="monitoring-updated">Status retrieved {new Date(data.generated_at).toLocaleString()} · refreshes every 30 seconds while connected.</p>
+  }, [checkAccess])
+  const logout = async () => {
+    try {
+      await deleteMonitoringSession()
+      setAccess({ loading: false, authenticated: false, error: '' })
+      if (typeof BroadcastChannel !== 'undefined') {
+        const channel = new BroadcastChannel('labnexus-monitoring-session')
+        channel.postMessage({ type: 'logged_out' })
+        channel.close()
+      }
+    } catch (failure) {
+      setAccess((current) => ({ ...current, error: failure.message }))
+    }
+  }
+  return <>
+    <PageHeading eyebrow="AUTHORIZED LOCAL PILOT" title="Computer monitoring" description="Registered real devices remain listed whether their agents are online or offline. Authenticate once to access device diagnostics across this browser session." />
+    <div className="monitoring-access-status" aria-live="polite"><span><Icon name="shield" size={16} /> Monitoring access: <strong>{access.loading ? 'Checking…' : access.authenticated ? 'Configured' : 'Not configured'}</strong></span>{access.authenticated && <button className="button button--quiet" onClick={logout}>Lock monitoring</button>}</div>
+    {access.error && <ErrorState error={access.error} retry={() => checkAccess()} />}
+    {error && <ErrorState error={devices.length ? `${error} Previously loaded registrations are still shown.` : error} retry={() => refresh()} />}
+    {loading && devices.length === 0 && <LoadingState label="Loading registered monitoring devices…" />}
+    {!loading && !error && devices.length === 0 && <GlassPanel><EmptyState title="No monitoring devices registered" detail="Provision a real computer with the authorized backend registration command. An agent cannot register itself." /></GlassPanel>}
+    {devices.length > 0 && <div className="monitoring-directory" aria-label="Registered monitoring devices">
+      {devices.map((device) => <Link className="monitoring-directory-card glass" to={`/monitoring/${device.computer_id}`} key={device.computer_id}>
+        <span className="monitoring-directory-card__icon"><Icon name="laptop" size={22} /></span>
+        <span className="monitoring-directory-card__identity"><strong>{device.pc_code}</strong><small>{device.lab_name}{device.operating_system ? ` · ${device.operating_system}` : ''}</small>{device.awaiting_first_connection && <small className="monitoring-directory-card__note">Awaiting first connection</small>}</span>
+        <span className={`monitoring-connection monitoring-connection--${device.connection_status}`} role="status"><i aria-hidden="true" />{device.connection_status}</span>
+        <Icon name="chevron-right" size={18} />
+      </Link>)}
+    </div>}
+    <GlassPanel className="monitoring-registration-note"><strong>Adding a device</strong><p>Registration and agent credentials are provisioned by an authorized administrator from the backend. The directory never displays agent credentials. See the Monitoring Agent Guide for the registration command.</p></GlassPanel>
+    <p className="monitoring-updated">Registry and connection status refresh every 30 seconds. Connection status uses the configured authenticated heartbeat timeout; it is separate from diagnostic health.</p>
+  </>
+}
+
+function MonitoringComputerPanel({ computer }) {
+  const online = connectionState(computer) === 'connected'
+  return <GlassPanel className="monitoring-device">
+    <header className="monitoring-device__header">
+      <div className="monitoring-device__identity"><span className="monitoring-device__icon"><Icon name="laptop" size={25} /></span><div><p className="panel-kicker">REGISTERED COMPUTER</p><h2>{computer.pc_code}</h2><p>{computer.lab_name} · {computer.operating_system || 'Operating system not reported'}</p></div></div>
+      <div className="monitoring-device__states"><span className={`monitoring-connection monitoring-connection--${online ? 'online' : 'offline'}`} role="status"><i aria-hidden="true" />{online ? 'Online' : 'Offline'}</span><span className="monitoring-device__health"><small>Recorded health</small><StatusPill value={computer.status} /></span></div>
+    </header>
+    <MonitoringResourceVisuals computer={computer} />
+    <section className="monitoring-diagnostics" aria-label={`Additional diagnostic information for ${computer.pc_code}`}>
+      <div className="monitoring-diagnostics__heading"><div><p className="panel-kicker">LATEST AGENT OBSERVATIONS</p><h3>Additional diagnostics</h3></div><span className="monitoring-diagnostics__source">Authenticated agent data</span></div>
+      {computer.diagnostics.length ? <div className="monitoring-diagnostics__list">{computer.diagnostics.map((check) => <div className="monitoring-diagnostic-row" key={check.id}>
+        <strong>{check.check_name.replaceAll('_', ' ')}</strong><span>{['cpu_usage', 'ram_usage', 'disk_space'].includes(check.check_name) && Number.isFinite(check.measured_value) ? `${check.measured_value}%` : check.measured_value ?? '—'}</span><StatusPill value={check.is_stale ? 'stale' : check.result} />
+        <small>{check.is_stale || !online ? 'Last recorded' : 'Checked'} {new Date(check.checked_at).toLocaleString()}</small>{check.details && <details><summary>Details</summary><span>{check.details}</span></details>}
+      </div>)}</div> : <EmptyState title="No diagnostic data received" detail="This registered device has not submitted any diagnostic observations." />}
+    </section>
+    <div className="monitoring-device__timestamps"><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never reported'}</strong></span><span><small>Latest diagnostic received</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div>
+    <p className="monitoring-updated">{online ? 'Current readings refresh every 30 seconds.' : 'Device is offline; any previous readings are historical.'} Status retrieved {new Date(computer.generated_at || Date.now()).toLocaleString()}.</p>
+  </GlassPanel>
+}
+
+function MonitoringComputerPage() {
+  const { computerId } = useParams()
+  const navigate = useNavigate()
+  const directory = useMonitoringDirectory()
+  const selected = directory.devices.find((device) => String(device.computer_id) === computerId)
+  const [session, dispatch] = useReducer(monitoringSessionReducer, initialMonitoringSession)
+  const { token, computer, authenticated, sessionChecked, loading, error } = session
+  const requestController = useRef(null)
+  const mounted = useRef(true)
+
+  const loadAuthorizedDetails = useCallback(async ({ background = false } = {}) => {
+    requestController.current?.abort()
+    const controller = new AbortController()
+    requestController.current = controller
+    if (!background) dispatch({ type: 'details_loading' })
+    try {
+      const result = await getMonitoringStatus(undefined, Number(computerId), { signal: controller.signal })
+      if (controller.signal.aborted) return
+      const matched = result.items.find((item) => item.computer_id === Number(computerId))
+      if (!matched) throw Object.assign(new Error('No monitoring details were returned for this registered computer.'), { status: 404 })
+      const refreshed = { ...matched, generated_at: result.generated_at }
+      dispatch({ type: 'refresh_succeeded', computer: refreshed })
+    } catch (failure) {
+      if (controller.signal.aborted) return
+      if (background || [401, 403, 503].includes(failure.status)) dispatch({ type: 'refresh_failed', message: failure.message, status: failure.status })
+      else dispatch({ type: 'configure_failed', message: failure.message, status: failure.status })
+    }
+  }, [computerId])
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false; requestController.current?.abort() }
+  }, [])
+  useEffect(() => {
+    requestController.current?.abort()
+    const controller = new AbortController()
+    dispatch({ type: 'device_changed' })
+    dispatch({ type: 'session_check_started' })
+    getMonitoringSession({ signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return
+      dispatch({ type: 'session_checked', authenticated: result.authenticated })
+      if (result.authenticated) loadAuthorizedDetails()
+    }).catch((failure) => {
+      if (!controller.signal.aborted) dispatch({ type: 'session_check_failed', message: failure.message })
+    })
+    return () => { controller.abort(); requestController.current?.abort() }
+  }, [computerId, loadAuthorizedDetails])
+  useEffect(() => {
+    if (!authenticated || !computer) return undefined
+    const timer = window.setInterval(() => loadAuthorizedDetails({ background: true }), 30000)
+    return () => { window.clearInterval(timer); requestController.current?.abort() }
+  }, [authenticated, computer, loadAuthorizedDetails])
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined
+    const channel = new BroadcastChannel('labnexus-monitoring-session')
+    channel.onmessage = (event) => {
+      if (event.data?.type === 'logged_out') {
+        requestController.current?.abort()
+        dispatch({ type: 'session_expired' })
+      }
+    }
+    return () => channel.close()
+  }, [])
+
+  const verifyAndLoad = async () => {
+    if (!token.trim()) { dispatch({ type: 'configure_failed', message: 'Enter the locally configured monitoring operator token.' }); return }
+    requestController.current?.abort()
+    const controller = new AbortController()
+    requestController.current = controller
+    dispatch({ type: 'configure_started' })
+    try {
+      await createMonitoringSession(token.trim(), { signal: controller.signal })
+      if (!mounted.current || controller.signal.aborted) return
+      dispatch({ type: 'session_authenticated' })
+      await loadAuthorizedDetails()
+    } catch (failure) {
+      if (!mounted.current || controller.signal.aborted) return
+      dispatch({ type: 'configure_failed', message: failure.message, status: failure.status })
+    }
+  }
+
+  const lockMonitoring = async () => {
+    requestController.current?.abort()
+    try {
+      await deleteMonitoringSession()
+      dispatch({ type: 'session_expired' })
+      if (typeof BroadcastChannel !== 'undefined') {
+        const channel = new BroadcastChannel('labnexus-monitoring-session')
+        channel.postMessage({ type: 'logged_out' })
+        channel.close()
+      }
+    } catch (failure) {
+      dispatch({ type: 'refresh_failed', message: failure.message })
+      loadAuthorizedDetails({ background: true })
+    }
+  }
+
+  const backToDevices = () => {
+    requestController.current?.abort(); dispatch({ type: 'device_changed' }); navigate('/monitoring')
+  }
+  return <>
+    <button className="back-link" onClick={backToDevices}><Icon name="arrow-left" size={15} /> Back to devices</button>
+    {directory.error && !selected && <ErrorState error={directory.error} retry={() => directory.refresh()} />}
+    {directory.loading && !selected && <LoadingState label="Loading registered computer…" />}
+    {!directory.loading && !directory.error && !selected && <GlassPanel><EmptyState title="Registered computer not found" detail="This computer is not present in the local monitoring registry. No other device was selected." /></GlassPanel>}
+    {selected && <>
+      <PageHeading eyebrow={selected.lab_name} title={selected.pc_code} description={`${selected.operating_system || 'Operating system not reported'} · ${authenticated ? 'Authorized monitoring session.' : 'Device diagnostics require operator verification.'}`} action={<span className={`monitoring-connection monitoring-connection--${selected.connection_status}`} role="status"><i aria-hidden="true" />{selected.connection_status}</span>} />
+      {authenticated && <><div className="monitoring-detail-actions"><span className="security-note"><Icon name="shield" size={15} /> Persistent operator session · details refresh every 30 seconds</span><button className="button button--quiet" onClick={lockMonitoring}>Lock monitoring</button></div>{error && <p className="helper-note" role="status">{error}</p>}{computer ? <MonitoringComputerPanel computer={computer} /> : loading ? <LoadingState label="Loading authorized computer diagnostics…" /> : null}</>}
+      {!authenticated && !sessionChecked && <LoadingState label="Checking monitoring access…" />}
+      {!authenticated && sessionChecked && <GlassPanel className="monitoring-device-access"><div><p className="panel-kicker">OPERATOR VERIFICATION</p><h2>Configure monitoring access</h2><p>Registration proves that this device is part of the local directory. Enter the installation-level operator token once to create a persistent, expiring browser session. The device agent token is not used here.</p><form onSubmit={(event) => { event.preventDefault(); verifyAndLoad() }} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => dispatch({ type: 'token_changed', token: event.target.value })} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Verifying…' : 'Configure'}</button></form>{error && <ErrorState error={error} retry={() => verifyAndLoad()} />}</div></GlassPanel>}
     </>}
   </>
 }
@@ -572,7 +732,8 @@ export default function App() {
     <Route path="/labs" element={<LaboratoriesPage />} />
     <Route path="/computers" element={<ComputersPage />} />
     <Route path="/computers/:computerId" element={<ComputerDetailsPage />} />
-    <Route path="/monitoring" element={<MonitoringPage />} />
+    <Route path="/monitoring" element={<MonitoringDirectoryPage />} />
+    <Route path="/monitoring/:computerId" element={<MonitoringComputerPage />} />
     <Route path="/faults" element={<FaultsPage actor={actor} />} />
     <Route path="/faults/:faultId" element={<FaultRecordPage />} />
     <Route path="/repairs" element={<RepairsPage actor={actor} />} />

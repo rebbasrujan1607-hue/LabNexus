@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { checkExamReadiness, createVoiceFault, createVoiceRepair, getAnalytics, getComputerQrCode, getHealth, getMonitoringStatus, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './api.js'
+import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './api.js'
 
 function mockFetch(t, implementation) {
   const originalFetch = globalThis.fetch
@@ -97,6 +97,60 @@ test('monitoring status uses only the in-memory operator bearer credential', asy
     return new Response(JSON.stringify({ items: [], total: 0, generated_at: '2026-11-30T00:00:00Z' }), { status: 200 })
   })
   assert.equal((await getMonitoringStatus('operator-test-token')).total, 0)
+})
+
+test('monitoring browser sessions use same-origin cookies without exposing session values to JavaScript', async (t) => {
+  const expected = [
+    ['/api/monitoring/session', 'POST', { operator_token: 'one-time-operator-token' }],
+    ['/api/monitoring/session', 'GET', undefined],
+    ['/api/monitoring/session', 'DELETE', undefined],
+  ]
+  mockFetch(t, async (url, options) => {
+    const [expectedUrl, method, body] = expected.shift()
+    assert.equal(url, expectedUrl)
+    assert.equal(options.method, method)
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(options.headers.Authorization, undefined)
+    if (body) assert.deepEqual(JSON.parse(options.body), body)
+    else assert.equal(options.body, undefined)
+    return new Response(JSON.stringify({ authenticated: method !== 'DELETE', expires_at: method === 'POST' ? '2026-12-08T00:00:00Z' : null }), { status: 200 })
+  })
+  assert.equal((await createMonitoringSession('one-time-operator-token')).authenticated, true)
+  assert.equal((await getMonitoringSession()).authenticated, true)
+  assert.equal((await deleteMonitoringSession()).authenticated, false)
+  assert.equal(expected.length, 0)
+})
+
+test('persistent-session diagnostic request carries no bearer token and includes the selected device id', async (t) => {
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/status?computer_id=44')
+    assert.equal(options.headers.Authorization, undefined)
+    assert.equal(options.credentials, 'same-origin')
+    return new Response(JSON.stringify({ items: [{ computer_id: 44 }], total: 1 }), { status: 200 })
+  })
+  assert.equal((await getMonitoringStatus(undefined, 44)).items[0].computer_id, 44)
+})
+
+test('registered monitoring directory uses its minimal unauthenticated local endpoint', async (t) => {
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/devices')
+    assert.equal(options.method, 'GET')
+    assert.equal(options.headers.Authorization, undefined)
+    return new Response(JSON.stringify({ items: [{ computer_id: 4, pc_code: 'DEV-MAC-01', connection_status: 'offline' }], total: 1 }), { status: 200 })
+  })
+  assert.equal((await getRegisteredMonitoringDevices()).items[0].pc_code, 'DEV-MAC-01')
+})
+
+test('device-specific monitoring request sends the selected internal id and in-memory operator token', async (t) => {
+  const controller = new AbortController()
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/status?computer_id=44')
+    assert.equal(options.headers.Authorization, 'Bearer operator-session-token')
+    assert.equal(options.signal, controller.signal)
+    return new Response(JSON.stringify({ items: [{ computer_id: 44, diagnostics: [] }], total: 1 }), { status: 200 })
+  })
+  const response = await getMonitoringStatus('operator-session-token', 44, { signal: controller.signal })
+  assert.equal(response.items[0].computer_id, 44)
 })
 
 test('readiness wrapper posts only the selected profile and lab', async (t) => {

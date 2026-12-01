@@ -60,6 +60,7 @@
 - Agent credentials are per-computer, random, hashed at rest, and provisioned locally. Never add public self-registration or accept client-selected computer identity, demo flag, or data source.
 - Keep real agent diagnostics (`agent`, non-demo) separate from sample diagnostics (`sample`, demo) and preserve the existing demo-only API boundary. Use the separately protected local pilot view for real records.
 - Missing/stale/unsupported observations are not success. Determine offline from server heartbeats; require fresh CPU, RAM, disk and network results for healthy classification.
+- The local monitoring operator's original token is used to create a persistent browser session; legacy local bearer access remains supported only for compatibility. Never persist the token in browser storage or logs. Browser monitoring access uses a random HttpOnly SameSite cookie backed by a hashed, expiring, revocable database session; keep it separate from per-device agent credentials. Protect cookie mutations with same-origin checks, disable browser sessions in hosted/production environments, preserve no-store diagnostic responses, and invalidate sessions when the operator credential changes.
 - Do not claim physical Windows/Linux testing when only mocked checks exist. State exact actual host testing and Docker limitations.
 
 ## Phase 2.8 readiness, QR and analytics rules

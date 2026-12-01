@@ -1,6 +1,7 @@
 """Vercel entrypoint, build configuration, and instance-local database checks."""
 
 import asyncio
+import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -38,6 +39,10 @@ def test_vercel_config_keeps_frontend_routing_inside_authenticated_fastapi():
     assert pyproject["tool"]["vercel"]["entrypoint"] == "main:app"
     assert pyproject["tool"]["vercel"]["fastapi"]["static"]["cdn"] is False
     assert (ROOT / ".python-version").read_text().strip() == "3.12"
+    ignored = (ROOT / ".vercelignore").read_text()
+    assert ".env.*" in ignored and "backend/data/" in ignored
+    assert "lab-agent/config.json" in ignored and "**/config.local.json" in ignored
+    assert "LabNexus_Video/" in ignored and "VIDEO_CONTEXT.md" in ignored
 
 
 def test_vercel_deployment_url_is_used_for_qr_base_and_explicit_override_wins(monkeypatch):
@@ -91,3 +96,34 @@ def test_vercel_runtime_fails_closed_for_missing_or_unsafe_settings(monkeypatch)
     with pytest.raises(ValueError, match="under /tmp"):
         Settings(_env_file=None, app_env="production", preview_auth_enabled=True,
                  preview_auth_username="preview", preview_auth_password="test-only-password")
+
+
+def test_vercel_preview_auth_gates_monitoring_directory_and_session_endpoints(api, monkeypatch):
+    from app import main as main_module
+    from app.routes import monitoring as monitoring_routes
+    from app.services import monitoring as monitoring_service
+
+    production = Settings(
+        _env_file=None, app_env="production", demo_mode=True,
+        database_url="sqlite:////tmp/labnexus-vercel-preview.db",
+        preview_auth_enabled=True, preview_auth_username="preview",
+        preview_auth_password="test-only-password",
+    )
+    monkeypatch.setattr(main_module, "settings", production)
+    monkeypatch.setattr(monitoring_routes, "get_settings", lambda: production)
+    monkeypatch.setattr(monitoring_service, "get_settings", lambda: production)
+    basic = "Basic " + base64.b64encode(b"preview:test-only-password").decode("ascii")
+    protected_paths = [
+        ("GET", "/api/monitoring/devices", None),
+        ("GET", "/api/monitoring/session", None),
+        ("POST", "/api/monitoring/session", {"operator_token": "not-a-real-credential"}),
+        ("GET", "/api/monitoring/status", None),
+        ("POST", "/api/agent/heartbeat", {}),
+    ]
+
+    for method, path, payload in protected_paths:
+        public = api(method, path, json=payload) if payload is not None else api(method, path)
+        assert public.status_code == 401, (method, path, public.status_code)
+
+        preview = api(method, path, headers={"Authorization": basic}, json=payload) if payload is not None else api(method, path, headers={"Authorization": basic})
+        assert preview.status_code == 503, (method, path, preview.status_code, preview.text)

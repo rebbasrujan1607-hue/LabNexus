@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     ai_timeout_seconds: float = 15.0
     ai_fallback_enabled: bool = True
     monitoring_operator_token: str | None = None
+    monitoring_session_ttl_seconds: int = Field(default=604800, gt=0, le=2592000)
     monitoring_heartbeat_timeout_seconds: int = 180
     monitoring_diagnostic_stale_seconds: int = 900
     preview_auth_enabled: bool = False

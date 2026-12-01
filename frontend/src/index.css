@@ -500,6 +500,36 @@ td strong { color: #46536d; font-size: 10px; font-weight: 620; }.table-panel td 
 .monitoring-device__timestamps { display: flex; flex-wrap: wrap; gap: 10px 26px; margin-top: 17px; color: #8390a4; font-size: 9px; }
 .monitoring-device__timestamps span { display: grid; gap: 4px; }
 .monitoring-device__timestamps strong { color: #53627b; font-size: 10px; font-weight: 550; }
+.monitoring-connection--online { color: #218c74; }
+.monitoring-connection--online i { background: #218c74; }
+.monitoring-directory { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.monitoring-directory-card { display: flex; min-width: 0; align-items: center; gap: 13px; padding: 13px 15px; border: 1px solid rgba(255,255,255,.86); border-radius: 16px; color: var(--navy); text-decoration: none; box-shadow: 0 8px 24px rgba(55,78,128,.07), inset 0 1px 0 rgba(255,255,255,.9); transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease; }
+.monitoring-directory-card:hover { transform: translateY(-2px); border-color: rgba(121,87,232,.36); box-shadow: 0 12px 28px rgba(55,78,128,.11), 0 0 0 2px rgba(121,87,232,.08); }
+.monitoring-directory-card:focus-visible { outline: 3px solid #7957e8; outline-offset: 3px; }
+.monitoring-directory-card__icon { display: grid; flex: 0 0 auto; place-items: center; width: 42px; height: 42px; border-radius: 13px; color: #7957e8; background: #e9e1ff; }
+.monitoring-directory-card__identity { display: grid; flex: 1; min-width: 0; gap: 4px; }
+.monitoring-directory-card__identity strong { overflow: hidden; color: #101b35; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.monitoring-directory-card__identity small { overflow: hidden; color: #6d7890; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.monitoring-directory-card__identity .monitoring-directory-card__note { color: #946b22; }
+.monitoring-directory-card > svg { flex: 0 0 auto; color: #8894aa; }
+.monitoring-directory-card .monitoring-connection { flex: 0 0 auto; font-size: 11px; }
+.monitoring-directory-card .monitoring-connection i { width: 8px; height: 8px; }
+.monitoring-registration-note { margin-top: 14px; padding: 15px 18px; color: #56647d; font-size: 11px; }
+.monitoring-registration-note strong { color: var(--navy); }
+.monitoring-registration-note p { margin: 5px 0 0; line-height: 1.55; }
+.monitoring-device-access { margin: 15px 0; padding: 20px; }
+.monitoring-access-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; padding: 10px 14px; border: 1px solid rgba(255,255,255,.86); border-radius: 15px; background: rgba(255,255,255,.62); color: #53627b; font-size: 11px; }
+.monitoring-access-status > span { display: inline-flex; align-items: center; gap: 7px; }
+.monitoring-access-status strong { color: var(--navy); }
+.monitoring-device-access h2 { margin: 3px 0 8px; color: var(--navy); font-size: 16px; }
+.monitoring-device-access p { max-width: 780px; color: #68768e; font-size: 11px; line-height: 1.55; }
+.monitoring-device-access .monitoring-access__form { max-width: 690px; margin-top: 16px; }
+.monitoring-detail-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; }
+.monitoring-detail-actions .security-note { display: inline-flex; align-items: center; gap: 7px; color: #53627b; font-size: 10px; }
+@media (max-width: 760px) { .monitoring-directory { grid-template-columns: minmax(0,1fr); }.monitoring-directory-card { padding: 12px; }.monitoring-device-access .monitoring-access__form { flex-wrap: wrap; }.monitoring-device-access .monitoring-access__form label { flex-basis: 100%; } }
+@media (max-width: 480px) { .monitoring-directory-card { gap: 9px; }.monitoring-directory-card__icon { width: 36px; height: 36px; }.monitoring-directory-card .monitoring-connection { gap: 6px; font-size: 10px; }.monitoring-detail-actions { align-items: flex-start; flex-direction: column; } }
+@media (max-width: 480px) { .monitoring-access-status { align-items: flex-start; flex-direction: column; } }
+@media (prefers-reduced-motion: reduce) { .monitoring-directory-card { transition: none; }.monitoring-directory-card:hover { transform: none; } }
 @media (max-width: 760px) {
   .monitoring-device__header { align-items: flex-start; }
   .monitoring-device__icon { width: 54px; height: 54px; border-radius: 16px; }

@@ -1,6 +1,6 @@
 # Protected Vercel Preview Guide
 
-This guide prepares the LabNexus monorepo for a protected hackathon preview on Vercel. The `deploy/vercel-preview` branch is based on `deploy/render-preview`; it preserves both existing branches and has not been pushed or deployed by this change. No deployment URL exists until the team imports the branch into Vercel.
+This guide prepares the LabNexus monorepo for a protected hackathon preview on Vercel. The existing `deploy/vercel-preview` branch has been updated by merging the latest published `main` release while preserving its Vercel configuration. This work does not modify `main` or `deploy/render-preview`. The branch has not been pushed or deployed, and no Vercel project or deployment URL exists.
 
 ## Deployment model
 
@@ -112,3 +112,4 @@ Expected: unauthenticated `/`, asset, dashboard, and deep-link requests return `
 - [Vercel monorepos](https://vercel.com/docs/monorepos)
 - [Vercel project configuration](https://vercel.com/docs/project-configuration/vercel-json)
 - [Vercel system environment variables](https://vercel.com/docs/environment-variables/system-environment-variables)
+- [FastAPI frontend/static CDN behavior](https://vercel.com/changelog/fastapi-frontends-and-static-files-served-from-the-cdn) — static promotion bypasses the function; `cdn = false` keeps assets on the authenticated app path.

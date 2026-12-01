@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 *.secret
+*.log
 
 # JavaScript
 node_modules/
@@ -26,6 +27,8 @@ data/
 *.db
 *.sqlite
 *.sqlite3
+lab-agent/config.json
+**/config.local.json
 
 # Local video production workspace and raw media are not application source.
 LabNexus_Video/
@@ -36,6 +39,8 @@ dist/
 build/
 .vite/
 .DS_Store
+LabNexus_Video/
+VIDEO_CONTEXT.md
 .idea/
 .vscode/
 .vercel/

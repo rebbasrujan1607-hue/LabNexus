@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 
 from app.schemas.common import APIModel, reject_inline_credentials
 
@@ -73,7 +73,7 @@ class MonitoringComputer(APIModel):
     lab_name: str
     operating_system: str | None
     status: str
-    connection_status: Literal["connected", "offline", "unchecked"]
+    connection_status: Literal["connected", "offline"]
     last_seen_at: datetime | None
     latest_diagnostic_at: datetime | None
     data_scope: Literal["agent_data"] = "agent_data"
@@ -84,3 +84,29 @@ class MonitoringStatusResponse(APIModel):
     items: list[MonitoringComputer]
     total: int
     generated_at: datetime
+
+
+class RegisteredMonitoringDevice(APIModel):
+    """Minimal directory identity and connection state; never includes diagnostics or credentials."""
+
+    computer_id: int
+    pc_code: str
+    lab_name: str
+    operating_system: str | None
+    connection_status: Literal["online", "offline"]
+    awaiting_first_connection: bool
+
+
+class RegisteredMonitoringDirectory(APIModel):
+    items: list[RegisteredMonitoringDevice]
+    total: int
+    generated_at: datetime
+
+
+class MonitoringSessionCreate(APIModel):
+    operator_token: SecretStr = Field(min_length=1, max_length=4096)
+
+
+class MonitoringSessionStatus(APIModel):
+    authenticated: bool
+    expires_at: datetime | None = None

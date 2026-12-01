@@ -1,6 +1,6 @@
 const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || ''
 
-export async function requestJson(path, { method = 'GET', body, actorId, accessToken } = {}) {
+export async function requestJson(path, { method = 'GET', body, actorId, accessToken, signal } = {}) {
   const headers = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (actorId) headers['X-Demo-Actor-Id'] = String(actorId)
@@ -12,6 +12,8 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+      credentials: 'same-origin',
     })
   } catch (error) {
     throw new Error(error instanceof Error ? error.message : 'Network request failed.')
@@ -72,7 +74,14 @@ export const searchSolutions = (payload) => requestJson('/api/solutions/search',
 export const createVoiceFault = (actorId, payload) => requestJson('/api/faults', { method: 'POST', actorId, body: payload })
 export const createVoiceRepair = (actorId, payload) => requestJson('/api/repairs', { method: 'POST', actorId, body: payload })
 export const verifyVoiceRepair = (actorId, repairId, payload) => requestJson(`/api/repairs/${repairId}/verify`, { method: 'POST', actorId, body: payload })
-export const getMonitoringStatus = (accessToken) => requestJson('/api/monitoring/status', { accessToken })
+export const getRegisteredMonitoringDevices = ({ signal } = {}) => requestJson('/api/monitoring/devices', { signal })
+export const createMonitoringSession = (operatorToken, { signal } = {}) => requestJson('/api/monitoring/session', { method: 'POST', body: { operator_token: operatorToken }, signal })
+export const getMonitoringSession = ({ signal } = {}) => requestJson('/api/monitoring/session', { signal })
+export const deleteMonitoringSession = () => requestJson('/api/monitoring/session', { method: 'DELETE' })
+export const getMonitoringStatus = (accessToken, computerId, { signal } = {}) => {
+  const query = computerId === undefined || computerId === null ? '' : `?computer_id=${encodeURIComponent(computerId)}`
+  return requestJson(`/api/monitoring/status${query}`, { accessToken, signal })
+}
 export const checkExamReadiness = (payload) => requestJson('/api/exam-readiness/check', { method: 'POST', body: payload })
 export const getAnalytics = (params = {}) => {
   const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== null && value !== ''))

@@ -4,7 +4,7 @@
 
 - [x] Protected Vercel preview configuration prepared on local branch `deploy/vercel-preview`, based on `deploy/render-preview`; `main` and Render branch are unchanged. Configuration routes frontend/assets/API through FastAPI authentication and requires production mode, demo data, `/tmp` SQLite and server-side credentials.
 - [ ] Vercel branch publication and deployment are **not done**. No Vercel project/URL exists; live function lifecycle, dashboard settings, hosted auth, and runtime limits still require deployment verification by the project team.
-- [x] Vercel branch Codex regressions: 133 backend, 21 frontend, 7 agent tests passed (161 total), and frontend production build passed. Vercel-specific six tests are included in the backend count.
+- [x] Synchronized Vercel branch Codex regressions: 147 backend, 32 frontend, and 7 agent tests passed (186 total); production build and Python compilation passed. Vercel-specific and Render compatibility tests are included in the backend total.
 - [x] Vercel deployment guide documents preset, root, commands, Python version, environment settings, auth checks, and ephemeral SQLite limitations: [VERCEL_PREVIEW_GUIDE.md](VERCEL_PREVIEW_GUIDE.md).
 - [x] Vercel build configuration excludes local environment/database/agent/video data; `.vercelignore` and Git ignore rules exclude sensitive local files. Final stage-scope scan is recorded with this branch's release commit.
 
@@ -25,10 +25,22 @@
 - [x] Project team reports QR PNG download and independent scan passed; Codex did not independently decode the downloaded file in this pass.
 - [x] Project team reports real MacBook CPU/RAM monitoring, radial gauges, dynamic pastel gradients, root-volume storage bar, and compact dashboard layout passed manual visual verification. Codex verified tests/build but could not inspect a live rendered page.
 - [ ] Prepare pitch deck PDF (maximum 30 pages and 10 MB); verify addressable market, third-party dependencies/costs, availability risks and go-to-market content. Check current vendor pricing before quoting it.
+
+- [x] LabNexus remains in one local Git repository; the existing public remote is the project team's intended destination.
+- [x] Published `main` baseline before this branch update: 134 backend, 32 frontend, and 7 monitoring-agent tests passed (173 total); the merged Vercel branch now passes 147 backend, 32 frontend, and 7 agent tests (186 total).
+- [x] Frontend production build and Python compilation passed.
+- [x] Persistent monitoring directory and authenticated heartbeat-based Online/Offline state are implemented.
+- [x] Operator authentication uses a hashed, revocable server session and a host-only HttpOnly SameSite cookie; default lifetime is seven days and can be configured.
+- [x] Tests cover token rotation/expiry, same-origin session mutations, protected detail access, SQLite compatibility, and agent/browser credential separation.
+- [x] `.env.example` documents `MONITORING_SESSION_TTL_SECONDS`; startup does not require a `.env` file or external AI credentials, based on Compose configuration inspection.
+- [x] Local video directory and `VIDEO_CONTEXT.md` are excluded from Git without deleting their local copies.
+- [ ] Run `docker compose up --build -d` on the project team's Mac and verify the existing volume, cookie session after backend/container restart, and logout. Codex could not run Docker because the executable is unavailable in its environment.
+- [ ] Manually test the new persistent session in the running browser and with the registered MacBook. Codex's session verification is automated API/state testing only.
+- [ ] Review the pending local commit and push it to the existing public GitHub repository using the project team's authorized workflow. Codex will not push.
+- [ ] Prepare pitch deck PDF (maximum 30 pages and 10 MB); verify market, dependencies/costs/risks, and go-to-market. Verify current vendor pricing before quoting it.
 - [ ] Record and review a public or unlisted YouTube demo, maximum three minutes, following [Demo Guide](DEMO_GUIDE.md).
-- [ ] Push the final approved local commit to the existing public GitHub remote using the project team's GitHub Desktop workflow. Codex will not push.
-- [ ] Confirm the video and deck contain no credentials, private institutional data, unverified performance claims or fictional data represented as real incidents.
-- [ ] Optional public deployment is not done. Do not expose demo APIs as production authentication is not implemented.
+- [ ] Check the deck/video for credentials, private institutional data, unsupported impact claims, and sample records presented as real incidents.
+- [ ] Optional public deployment remains separate; demo and monitoring controls are not production authentication.
 
 ## Judge quick start
 
@@ -38,42 +50,21 @@ cd LabNexus
 docker compose up --build -d
 ```
 
-Open <http://localhost:8080>. Fictional demonstration data loads by default. Stop containers while preserving the database with `docker compose down`; do not add `-v`. The project team reports this flow works. Codex could not execute Docker in its current environment.
+Open <http://localhost:8080>. Fictional demo data loads by default. Stop containers without deleting persistent database data with `docker compose down`; do not add `-v`. Compose settings contain safe defaults, but Codex did not run Docker in its current environment.
 
-## Optional isolated Docker recheck
+## Monitoring session recheck
 
-If the project team wants an isolated extra recheck, use a unique Compose project name and do not remove its volume or any existing project volume:
+Use the same Compose project name and named volume as the existing local installation. Do not run `down -v`.
 
-```bash
-docker compose -p labnexus-release-check config
-docker compose -p labnexus-release-check build
-docker compose -p labnexus-release-check up -d
-docker compose -p labnexus-release-check ps
-curl -fsS http://localhost:8080/api/health
-curl -fsS http://localhost:8080/api/dashboard
-```
+1. Open `/monitoring`, select a registered device, enter the installation-level operator token once, and choose **Configure**.
+2. Go Back, select another device, refresh, and reopen the browser; a valid session should remain usable until expiry.
+3. Restart the backend without removing the volume: `docker compose restart backend`.
+4. Reopen a device to confirm the session and registered-device directory remain available.
+5. Choose **Lock monitoring**, then select a computer to confirm operator authentication is requested again.
+6. Confirm that the monitoring agent still uses its own per-device token and its heartbeat updates Online/Offline independently of the browser session.
 
-Open `http://localhost:8080`, exercise voice interpretation and QR generation, then run `docker compose -p labnexus-release-check stop` and `docker compose -p labnexus-release-check up -d`. Confirm a uniquely identified test record persists. When finished, `docker compose -p labnexus-release-check down` removes test containers and network but keeps the named volume. Never use `down -v` against project data.
+The default session lifetime is 604800 seconds and can be changed with `MONITORING_SESSION_TTL_SECONDS` (maximum 2592000). The latest browser and Docker runtime checks remain pending project-team verification.
 
-The backend is internal to Compose. The frontend proxy routes `/api` requests. If verifying demo mutation host restrictions, use a request expected to be rejected and do not use a valid mutation payload:
+## Previous team-reported manual results
 
-```bash
-curl -i -X POST http://localhost:8080/api/faults \
-  -H 'Host: remote.example' \
-  -H 'X-Demo-Actor-Id: 1' \
-  -H 'Content-Type: application/json' \
-  -d '{}'
-```
-
-Expect HTTP 403 with `demo_mutations_local_only`. This is a demo safeguard, not production authentication. The Compose frontend binds to loopback, so other devices cannot access it by using the host's LAN address unless deployment networking is deliberately changed.
-
-## Voice and QR checks
-
-The project team reports actual Wispr Flow dictation/interpretation and QR PNG download/independent scanning are complete. When repeating on the recording machine:
-
-1. Focus the editable assistant field, invoke the configured Wispr Flow shortcut, dictate the PC-23 MySQL example, review/correct the inserted text, then interpret it.
-2. Keep the Wispr Flow input-source label truthful; text typed manually is not a speech test.
-3. Generate and download a QR for a registered computer. Scan it with an independent camera/decoder and compare the decoded URL with the destination shown in LabNexus.
-4. A localhost QR is only reachable on the computer running the app. Cross-device scanning requires an accessible deployment address configured as the public base URL.
-
-The repair scenario is simulated and uses fictional records. Repairs remain unverified until separate evidence-backed confirmation; LabNexus does not execute repair commands.
+The project team previously reported successful Docker startup/API connectivity/database persistence, actual Wispr Flow dictation, QR download/scan, and real MacBook monitoring visuals. Codex did not independently repeat those checks in the latest session update. See [Final Test Report](FINAL_TEST_REPORT.md) for attribution and limitations.

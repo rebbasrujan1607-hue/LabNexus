@@ -10,6 +10,7 @@ from app.models.knowledge import KnowledgeBaseEntry
 from app.models.lab import Laboratory
 from app.models.repair import Repair
 from app.models.user import User
+from app.models.monitoring_session import MonitoringOperatorSession
 
 __all__ = [
     "Base",
@@ -22,4 +23,5 @@ __all__ = [
     "Laboratory",
     "Repair",
     "User",
+    "MonitoringOperatorSession",
 ]

@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 *.secret
+*.log
 
 # JavaScript
 node_modules/
@@ -26,12 +27,16 @@ data/
 *.db
 *.sqlite
 *.sqlite3
+lab-agent/config.json
+**/config.local.json
 
 # Build and tooling
 dist/
 build/
 .vite/
 .DS_Store
+LabNexus_Video/
+VIDEO_CONTEXT.md
 .idea/
 .vscode/
 *.swp

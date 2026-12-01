@@ -1,17 +1,29 @@
 """Authentication and deterministic live pilot status rules."""
 
 from datetime import timedelta
+from collections import defaultdict, deque
 import hashlib
 import hmac
+from ipaddress import AddressValueError, ip_address
 import re
+import secrets
+from threading import Lock
+from time import monotonic
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
-from app.config import Settings
-from app.models import AgentCredential, Computer, Diagnostic
+from app.config import Settings, get_settings
+from app.models import AgentCredential, Computer, Diagnostic, Laboratory, MonitoringOperatorSession
 from app.models.base import utc_now
+
+MONITORING_SESSION_COOKIE = "labnexus_monitoring_session"
+_AUTH_FAILURE_WINDOW_SECONDS = 300
+_AUTH_FAILURE_LIMIT = 5
+_auth_failures: dict[str, deque[float]] = defaultdict(deque)
+_auth_failures_lock = Lock()
 
 
 def token_digest(token: str) -> str:
@@ -19,6 +31,8 @@ def token_digest(token: str) -> str:
 
 
 def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
+    if get_settings().app_env.lower() in {"production", "prod"}:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring ingestion is disabled in hosted preview environments."})
     if not token:
         raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
     credential = db.scalar(select(AgentCredential).where(AgentCredential.token_hash == token_digest(token)))
@@ -28,11 +42,165 @@ def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
 
 
 def require_operator(settings: Settings, token: str | None) -> None:
+    if settings.app_env.lower() in {"production", "prod"}:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring is disabled in hosted preview environments."})
     configured = settings.monitoring_operator_token
     if not configured:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Configure MONITORING_OPERATOR_TOKEN to enable the local monitoring pilot view."})
     if not token or not hmac.compare_digest(token, configured):
         raise HTTPException(status_code=401, detail={"code": "monitoring_unauthorized", "message": "A valid monitoring operator credential is required."})
+
+
+def operator_credential_version(token: str) -> str:
+    """Fingerprint the configured operator credential without persisting the credential itself."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def check_same_origin_request(request, settings: Settings) -> None:
+    """Require a browser same-origin request for cookie-authentication mutations."""
+    origin = request.headers.get("origin")
+    if not origin:
+        raise HTTPException(status_code=403, detail={"code": "monitoring_csrf_rejected", "message": "A same-origin browser request is required."})
+    parsed = urlsplit(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise HTTPException(status_code=403, detail={"code": "monitoring_csrf_rejected", "message": "A same-origin browser request is required."})
+    normalized_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+    request_origin = f"{request.url.scheme}://{request.url.netloc}".lower()
+    allowed = {request_origin, *(value.rstrip("/").lower() for value in settings.allowed_origins)}
+    if normalized_origin not in allowed or request.headers.get("sec-fetch-site", "same-origin").lower() not in {"same-origin", "none"}:
+        raise HTTPException(status_code=403, detail={"code": "monitoring_csrf_rejected", "message": "A same-origin browser request is required."})
+
+
+def _rate_limit_auth_failure(request) -> None:
+    client = request.client.host if request.client else "unknown"
+    now = monotonic()
+    with _auth_failures_lock:
+        failures = _auth_failures[client]
+        while failures and now - failures[0] >= _AUTH_FAILURE_WINDOW_SECONDS:
+            failures.popleft()
+        if len(failures) >= _AUTH_FAILURE_LIMIT:
+            raise HTTPException(status_code=429, detail={"code": "monitoring_auth_rate_limited", "message": "Too many invalid monitoring authentication attempts. Wait before trying again."}, headers={"Retry-After": str(_AUTH_FAILURE_WINDOW_SECONDS)})
+        failures.append(now)
+
+
+def _clear_auth_failures(request) -> None:
+    client = request.client.host if request.client else "unknown"
+    with _auth_failures_lock:
+        _auth_failures.pop(client, None)
+
+
+def create_monitoring_operator_session(db: Session, request, settings: Settings, operator_token: str) -> tuple[str, MonitoringOperatorSession]:
+    """Verify the configured operator secret and persist only a hash of a random session id."""
+    try:
+        require_operator(settings, operator_token)
+    except HTTPException as error:
+        if error.status_code == 401:
+            _rate_limit_auth_failure(request)
+        raise
+    _clear_auth_failures(request)
+    now = utc_now()
+    raw_session_id = secrets.token_urlsafe(32)
+    session = MonitoringOperatorSession(
+        session_id_hash=hashlib.sha256(raw_session_id.encode("utf-8")).hexdigest(),
+        credential_version=operator_credential_version(settings.monitoring_operator_token or ""),
+        created_at=now,
+        expires_at=now + timedelta(seconds=settings.monitoring_session_ttl_seconds),
+        last_activity_at=now,
+    )
+    db.add(session)
+    db.flush()
+    return raw_session_id, session
+
+
+def validate_monitoring_operator_session(db: Session, raw_session_id: str | None, settings: Settings, *, touch: bool = False) -> MonitoringOperatorSession | None:
+    if settings.app_env.lower() in {"production", "prod"} or not settings.monitoring_operator_token or not raw_session_id:
+        return None
+    digest = hashlib.sha256(raw_session_id.encode("utf-8")).hexdigest()
+    session = db.scalar(select(MonitoringOperatorSession).where(MonitoringOperatorSession.session_id_hash == digest))
+    if session is None:
+        return None
+    now = utc_now()
+    if session.revoked_at is not None or session.expires_at <= now or not hmac.compare_digest(session.credential_version, operator_credential_version(settings.monitoring_operator_token)):
+        if session.revoked_at is None:
+            session.revoked_at = now
+        return None
+    if touch:
+        session.last_activity_at = now
+    return session
+
+
+def require_monitoring_session_access(db: Session, request, settings: Settings) -> MonitoringOperatorSession:
+    if settings.app_env.lower() in {"production", "prod"}:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring is disabled in hosted preview environments."})
+    raw_session_id = request.cookies.get(MONITORING_SESSION_COOKIE)
+    if not raw_session_id:
+        raise HTTPException(status_code=401, detail={"code": "monitoring_unauthorized", "message": "A valid monitoring operator session is required."})
+    session = validate_monitoring_operator_session(db, raw_session_id, settings, touch=True)
+    if session is None:
+        raise HTTPException(status_code=401, detail={"code": "monitoring_unauthorized", "message": "The monitoring session is invalid or expired. Authenticate again."})
+    return session
+
+
+def authorize_monitoring_request(db: Session, request, settings: Settings, legacy_bearer_token: str | None) -> None:
+    """Accept a valid persistent browser session, or retain legacy bearer access for local integrations."""
+    if request.cookies.get(MONITORING_SESSION_COOKIE):
+        require_monitoring_session_access(db, request, settings)
+        return
+    require_operator(settings, legacy_bearer_token)
+
+
+def require_local_device_directory(request, settings: Settings) -> None:
+    """Keep the identity-only registry on the local app boundary, separate from operator auth.
+
+    Docker Compose binds the frontend proxy to host loopback and does not publish
+    the backend port. The host check is paired with the actual proxy peer address;
+    it is not treated as authentication for any internet-facing deployment.
+    """
+    if settings.app_env.lower() not in {"development", "dev", "test"}:
+        raise HTTPException(status_code=503, detail={
+            "code": "monitoring_directory_disabled",
+            "message": "The registered-device directory is available only in the local monitoring installation.",
+        })
+    if request.url.hostname not in {"localhost", "127.0.0.1", "::1", "testserver"}:
+        raise HTTPException(status_code=403, detail={
+            "code": "monitoring_directory_local_only",
+            "message": "The registered-device directory is available only through the local LabNexus application.",
+        })
+
+    peer = request.client.host if request.client else ""
+    try:
+        peer_address = ip_address(peer)
+    except (AddressValueError, ValueError):
+        peer_address = None
+    if peer_address and peer_address.is_loopback:
+        return
+
+    # In Compose the request peer is the private frontend proxy container. Nginx
+    # overwrites X-Real-IP with its socket peer; accepting only a private forwarded
+    # client here complements the host-loopback port binding and keeps arbitrary
+    # public proxy clients out. Production/staging environments are disabled above.
+    forwarded = request.headers.get("x-real-ip", "")
+    try:
+        forwarded_address = ip_address(forwarded)
+    except (AddressValueError, ValueError):
+        forwarded_address = None
+    if not (peer_address and peer_address.is_private and forwarded_address and (forwarded_address.is_private or forwarded_address.is_loopback)):
+        raise HTTPException(status_code=403, detail={
+            "code": "monitoring_directory_local_only",
+            "message": "The registered-device directory is available only through the local LabNexus application.",
+        })
+
+
+def registered_monitoring_computers(db: Session) -> list[Computer]:
+    """Return explicitly provisioned non-demo devices, including inactive credentials for registry continuity."""
+    return list(db.scalars(
+        select(Computer)
+        .join(AgentCredential, AgentCredential.computer_id == Computer.id)
+        .join(Laboratory, Laboratory.id == Computer.lab_id)
+        .where(Computer.is_demo.is_(False), Laboratory.is_demo.is_(False))
+        .options(joinedload(Computer.lab))
+        .order_by(Computer.pc_code, Laboratory.name, Computer.id)
+    ).unique().all())
 
 
 def latest_diagnostics(db: Session, computer_id: int, *, max_age_seconds: int | None) -> list[Diagnostic]:

@@ -11,7 +11,7 @@
 - [ ] Push and redeploy `deploy/vercel-preview`; verify unauthenticated homepage/assets/deep links and allowed fictional APIs at `https://labnexus.vercel.app`.
 - [ ] Verify the deployed Vercel Function dependency bundle, runtime initialization, and live production restrictions. Codex has not deployed or verified the hosted site.
 
-Current local regression counts and build/scan outcomes will be filled after validation of this public-demo change. Older Vercel counts and protected-preview status below are historical records.
+The completed local results above supersede older Vercel counts and protected-preview status below; those entries remain historical records.
 
 ## Software and repository
 

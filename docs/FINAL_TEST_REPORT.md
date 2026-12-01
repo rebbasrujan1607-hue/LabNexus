@@ -1,6 +1,6 @@
 # LabNexus Final Validation Report
 
-**Date:** December 1, 2026
+**Date:** December 2, 2026
 
 **Scope:** Release validation records for LabNexus. The latest section documents the public read-only demo mode on `deploy/vercel-preview`.
 

@@ -191,15 +191,13 @@ Voice interpretation does not create faults or repairs. After review, the fronte
 The response contains `items`, `total`, `limit`, `demo_data`, and `no_results_message` when there are no sufficiently relevant matches. Each item includes the original title/symptoms/repair, verification evidence and user/time, source computer/laboratory, associated fault and repair IDs, source location, `match_category`, deterministic explanation, diagnostic compatibility and applicability limitations. Categories are `strong_match`, `related_issue`, and `limited_match`; they are ordinal labels, not probabilities. A selected laboratory filters the candidate scope. A selected computer supplies same-computer ranking and current diagnostic context. Cross-lab matches stay inside the demonstration institution.
 
 Missing, unknown, unsupported or more-than-24-hour-old diagnostic checks are reported as insufficient evidence. A fresh related failed check may be supporting evidence; a fresh passing check may conflict with an assumption behind a historical repair. These are advisory signals, not causal conclusions. See [`KNOWLEDGE_RETRIEVAL_GUIDE.md`](KNOWLEDGE_RETRIEVAL_GUIDE.md) for supported aliases, score weights, thresholds, security boundaries, and limitations. The knowledge base page uses this API for ranked search; voice FIND_SOLUTION and combined REPORT_FAULT requests call the same service.
-# Phase 2.7 local monitoring pilot
-
-## Public Vercel demonstration API boundary
+# Public Vercel demonstration API boundary
 
 When `PUBLIC_DEMO_ENABLED=true` is explicitly enabled on Vercel, a backend middleware allowlist is applied before route handlers. It permits fictional-data `GET` routes for health, users, dashboard, laboratories, computers and their history/diagnostics/QR, faults, repairs, knowledge, diagnostics, examination profiles, voice status, and analytics. It additionally permits only these read-only query POSTs: `/api/voice/interpret`, `/api/solutions/search`, and `/api/exam-readiness/check`. Fault/repair mutations, monitoring directory and sessions, agent ingestion, unknown API routes, and API documentation are unavailable. The app still uses the existing demo-scoped read queries and production mode blocks demo actors and external AI.
 
 The public mode requires `APP_ENV=production`, `DEMO_MODE=true`, `PREVIEW_AUTH_ENABLED=false`, `AI_PROVIDER=disabled`, and SQLite under `/tmp`; otherwise Vercel remains in the protected Basic Auth mode. Query POSTs have a 16 KiB declared-content-length cap, schema-level field and result bounds, and an in-memory limit of 30 requests per minute per client and endpoint. The rate limit is per function instance and is not a distributed abuse-control service. The public API contains fictional records only and `/tmp` data is temporary. This code is not live-verified until deployed and tested.
 
-## Phase 2.7 local monitoring pilot
+# Phase 2.7 local monitoring pilot
 
 `POST /api/agent/heartbeat` accepts optional `operating_system` and `hostname` metadata with a per-computer bearer token. The server sets `last_seen_at`.
 

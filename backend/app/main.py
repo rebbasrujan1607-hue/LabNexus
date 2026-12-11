@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 import logging
+from ipaddress import ip_address, AddressValueError
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -105,6 +106,41 @@ async def protect_preview(request: Request, call_next):
                     "WWW-Authenticate": 'Basic realm="LabNexus preview", charset="UTF-8"',
                     "Cache-Control": "no-store",
                 },
+            )
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def protect_lan_monitoring_boundary(request: Request, call_next):
+    """When the backend listens on a LAN interface, expose only HTTPS agent APIs remotely."""
+    current = get_settings()
+    if not current.monitoring_lan_enabled or current.app_env.lower() == "test":
+        return await call_next(request)
+    peer_text = request.client.host if request.client else ""
+    try:
+        peer = ip_address(peer_text)
+    except (AddressValueError, ValueError):
+        peer = None
+    local_request = bool(peer and peer.is_loopback)
+    if peer and current.monitoring_lan_address:
+        try:
+            local_request = local_request or peer == ip_address(current.monitoring_lan_address)
+        except (AddressValueError, ValueError):
+            pass
+    if not local_request and not current.monitoring_lan_enabled and peer and peer.is_private:
+        # Only a same-machine reverse proxy may assert a loopback browser source.
+        forwarded = request.headers.get("x-real-ip", "")
+        try:
+            local_request = ip_address(forwarded).is_loopback
+        except (AddressValueError, ValueError):
+            pass
+    if not local_request:
+        allowed_agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics"}
+        if request.method != "POST" or request.url.path not in allowed_agent_paths or request.url.scheme != "https":
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"code": "lan_access_restricted", "message": "Remote network access is limited to authenticated monitoring-agent traffic over HTTPS."}},
+                headers={"Cache-Control": "no-store"},
             )
     return await call_next(request)
 

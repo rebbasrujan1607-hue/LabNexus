@@ -3,9 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101b35" />
+    <meta name="theme-color" content="#edf3ff" />
     <meta name="description" content="LabNexus supports uninterrupted practical education through accessible lab health monitoring." />
     <title>LabNexus — Campus Lab Health</title>
+    <script>
+      (() => {
+        let theme = 'light'
+        try {
+          const saved = localStorage.getItem('labnexus-theme')
+          if (saved === 'light' || saved === 'dark') theme = saved
+          else if (window.matchMedia('(prefers-color-scheme: dark)').matches) theme = 'dark'
+        } catch {
+          try { if (window.matchMedia('(prefers-color-scheme: dark)').matches) theme = 'dark' } catch {}
+        }
+        document.documentElement.dataset.theme = theme
+        document.documentElement.style.colorScheme = theme
+        document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#10171f' : '#edf3ff')
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

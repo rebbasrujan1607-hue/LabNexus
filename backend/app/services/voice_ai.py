@@ -1,9 +1,13 @@
 """Optional OpenAI Responses API adapter; provider output is always validated."""
 
+from __future__ import annotations
+
 import json
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from app.config import Settings
 from app.schemas.voice import VoiceExtraction
@@ -65,6 +69,9 @@ class OpenAIResponsesProvider:
         self.transport = transport
 
     async def extract(self, text: str, previous_text: str | None = None) -> VoiceExtraction:
+        # Keep the optional HTTP client out of normal application startup.
+        import httpx
+
         if not provider_is_configured(self.settings):
             raise ProviderFailure("AI provider is not configured.")
         instructions = (

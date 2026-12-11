@@ -12,6 +12,9 @@ class AgentConfig:
     server_url: str
     computer_code: str
     agent_token: str | None = None
+    enrollment_token: str | None = None
+    ca_bundle: str | None = None
+    display_name: str | None = None
     check_interval_seconds: int = 60
     request_timeout_seconds: float = 10
     cpu_warning_percent: float = 85
@@ -48,9 +51,15 @@ def load_config(path: str | Path | None = None) -> AgentConfig:
     for key, env in {
         "server_url": "LABNEXUS_SERVER_URL", "computer_code": "LABNEXUS_COMPUTER_CODE",
         "agent_token": "LABNEXUS_AGENT_TOKEN", "academic_python_executable": "LABNEXUS_ACADEMIC_PYTHON",
+        "ca_bundle": "LABNEXUS_CA_BUNDLE",
     }.items():
         if os.getenv(env):
             values[key] = os.environ[env]
     if "server_url" not in values or "computer_code" not in values:
         raise ValueError("Configure server_url and computer_code in the local JSON file or environment.")
+    if values.get("ca_bundle") and path:
+        ca_path = Path(values["ca_bundle"]).expanduser()
+        if not ca_path.is_absolute():
+            ca_path = Path(path).resolve().parent / ca_path
+        values["ca_bundle"] = str(ca_path)
     return AgentConfig(**values)

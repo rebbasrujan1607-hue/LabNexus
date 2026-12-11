@@ -2,26 +2,98 @@
 
 from datetime import timedelta
 from typing import Annotated
+from hashlib import sha256
+import secrets
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import AgentCredential, Computer, Diagnostic
+from app.models import AgentCredential, AgentEnrollment, Computer, Diagnostic, Laboratory
 from app.models.constants import DIAGNOSTIC_CHECK_NAMES
 from app.models.base import utc_now
-from app.schemas.monitoring import DiagnosticBatchRequest, HeartbeatRequest, MonitoringSessionCreate, MonitoringSessionStatus, MonitoringStatusResponse, RegisteredMonitoringDirectory
-from app.services.monitoring import MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, create_monitoring_operator_session, latest_diagnostics, registered_monitoring_computers, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
+from app.schemas.monitoring import AgentEnrollmentRequest, DiagnosticBatchRequest, DeviceDeletionRequest, DeviceRevocationRequest, EligibleMonitoringComputerPage, HeartbeatRequest, MonitoringDeviceProvisionRequest, MonitoringDeviceUpdateRequest, MonitoringOperatorLabPage, MonitoringSessionCreate, MonitoringSessionStatus, MonitoringStatusResponse, RegisteredMonitoringDirectory
+from app.services.agent_setup import build_agent_setup_package
+from app.services.monitoring import MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
 
 router = APIRouter(tags=["monitoring pilot"])
+
+
+def _agent_server_url(settings) -> str:
+    # Existing manually configured installations may not yet have a DNS SAN;
+    # newly approved profiles always configure the stable local hostname.
+    host = settings.monitoring_lan_server_hostname or settings.monitoring_lan_address
+    return f"https://{host}:8000"
 
 
 def _private_response(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Pragma"] = "no-cache"
     response.headers["Vary"] = "Cookie"
+
+
+def _require_operator(request: Request, db: Session, settings, *, mutation: bool = False) -> None:
+    require_local_device_directory(request, settings)
+    require_monitoring_session_access(db, request, settings)
+    if mutation:
+        check_same_origin_request(request, settings)
+
+
+def _new_setup_archive(db: Session, computer: Computer, check_interval_seconds: int, settings) -> bytes:
+    if not settings.monitoring_lan_enabled or not settings.monitoring_lan_address:
+        raise HTTPException(status_code=409, detail={
+            "code": "secure_lan_not_configured",
+            "message": "Enable secure LAN monitoring with ./configure-labnexus-lan.sh before downloading an agent setup package.",
+        })
+    if computer.is_demo or computer.lab.is_demo:
+        raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "A real registered monitoring device was not found."})
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+    if credential is not None and credential.is_active:
+        raise HTTPException(status_code=409, detail={
+            "code": "agent_credential_active",
+            "message": "This device already has an active agent credential. Revoke it explicitly before reprovisioning.",
+        })
+    now = utc_now()
+    db.execute(update(AgentEnrollment).where(
+        AgentEnrollment.computer_id == computer.id,
+        AgentEnrollment.consumed_at.is_(None), AgentEnrollment.revoked_at.is_(None),
+    ).values(revoked_at=now))
+    raw_token = secrets.token_urlsafe(32)
+    enrollment = AgentEnrollment(
+        computer_id=computer.id,
+        token_hash=sha256(raw_token.encode("utf-8")).hexdigest(),
+        check_interval_seconds=check_interval_seconds,
+        created_at=now,
+        expires_at=now + timedelta(minutes=30),
+    )
+    db.add(enrollment)
+    db.flush()
+    display_name = computer.display_name or computer.pc_code
+    return build_agent_setup_package(
+        pc_code=computer.pc_code,
+        display_name=display_name,
+        operating_system=computer.operating_system or "Unknown",
+        enrollment_token=raw_token,
+        server_url=_agent_server_url(settings),
+        ca_certificate_path=settings.monitoring_lan_ca_certificate_path,
+        check_interval_seconds=check_interval_seconds,
+    )
+
+
+def _setup_download(computer: Computer, content: bytes, response_code: int = 200, server_url: str | None = None) -> Response:
+    response = Response(content=content, status_code=response_code, media_type="application/zip")
+    code = "".join(character for character in computer.pc_code if character.isalnum() or character in "._-")
+    response.headers["Content-Disposition"] = f'attachment; filename="labnexus-agent-{code}.zip"'
+    response.headers["X-LabNexus-Computer-Id"] = str(computer.id)
+    if server_url:
+        response.headers["X-LabNexus-Server-URL"] = server_url
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Vary"] = "Cookie"
+    return response
 
 
 @router.post("/api/monitoring/session", response_model=MonitoringSessionStatus, summary="Authenticate a local monitoring operator")
@@ -73,32 +145,256 @@ def delete_monitoring_session(request: Request, response: Response, db: Session 
 
 
 @router.get("/api/monitoring/devices", response_model=RegisteredMonitoringDirectory, summary="List locally registered monitoring devices")
-def registered_devices(request: Request, db: Session = Depends(get_db)):
+def registered_devices(request: Request, response: Response, db: Session = Depends(get_db)):
     """Expose a minimal real-device directory on the local installation, without diagnostic data."""
     settings = get_settings()
     require_local_device_directory(request, settings)
+    _private_response(response)
     now = utc_now()
     timeout = timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds)
     items = []
     for computer in registered_monitoring_computers(db):
-        connected = computer.last_seen_at is not None and now - computer.last_seen_at <= timeout
+        connected = computer.monitoring_enabled and computer.last_seen_at is not None and now - computer.last_seen_at <= timeout
+        history = latest_diagnostics(db, computer.id, max_age_seconds=None)
+        diagnostic_data_state = (
+            "unavailable" if not history else
+            "stale" if any(now - row.checked_at > timedelta(seconds=settings.monitoring_diagnostic_stale_seconds) for row in history) else
+            "current"
+        )
         items.append({
             "computer_id": computer.id,
             "pc_code": computer.pc_code,
+            "display_name": computer.display_name,
+            "created_at": computer.created_at,
             "lab_name": computer.lab.name,
             "operating_system": computer.operating_system,
             "connection_status": "online" if connected else "offline",
-            "awaiting_first_connection": computer.last_seen_at is None,
+            "awaiting_first_connection": computer.monitoring_enabled and computer.last_seen_at is None,
+            "diagnostic_status": computer.status,
+            "diagnostic_data_state": diagnostic_data_state,
+            "last_seen_at": computer.last_seen_at,
+            "credential_status": device_credential_status(db, computer, now),
+            "monitoring_enabled": computer.monitoring_enabled,
         })
     return {"items": items, "total": len(items), "generated_at": now}
+
+
+@router.get("/api/monitoring/labs", response_model=MonitoringOperatorLabPage, summary="List real laboratories for local device registration")
+def monitoring_labs(request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings)
+    labs = db.scalars(select(Laboratory).where(Laboratory.is_demo.is_(False)).order_by(Laboratory.name, Laboratory.id)).all()
+    return {"items": [{"id": lab.id, "lab_code": lab.lab_code, "name": lab.name, "location": lab.location} for lab in labs]}
+
+
+@router.get("/api/monitoring/eligible-computers", response_model=EligibleMonitoringComputerPage, summary="List existing real computers eligible for agent provisioning")
+def eligible_monitoring_computers(request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings)
+    computers = db.scalars(select(Computer).join(Laboratory).where(
+        Computer.is_demo.is_(False), Laboratory.is_demo.is_(False)
+    ).options(joinedload(Computer.lab)).order_by(Computer.pc_code, Computer.id)).unique().all()
+    items = []
+    for computer in computers:
+        credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+        if credential is not None and credential.is_active:
+            continue
+        items.append({
+            "computer_id": computer.id, "pc_code": computer.pc_code,
+            "display_name": computer.display_name, "lab_id": computer.lab_id,
+            "lab_name": computer.lab.name, "operating_system": computer.operating_system,
+            "credential_status": "deleted" if computer.deleted_at is not None else "deactivated" if not computer.monitoring_enabled else "revoked" if credential is not None else "available",
+        })
+    return {"items": items}
+
+
+@router.post("/api/monitoring/devices", status_code=201, summary="Register a real computer and download its one-use agent setup package")
+def provision_monitoring_device(payload: MonitoringDeviceProvisionRequest, request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings, mutation=True)
+    if not settings.monitoring_lan_enabled:
+        raise HTTPException(status_code=409, detail={"code": "secure_lan_not_configured", "message": "Enable secure LAN monitoring with ./configure-labnexus-lan.sh before registering a device for remote setup."})
+    if payload.existing_computer_id is not None:
+        computer = db.scalar(select(Computer).options(joinedload(Computer.lab)).where(
+            Computer.id == payload.existing_computer_id, Computer.is_demo.is_(False)
+        ))
+        if computer is None or computer.lab.is_demo:
+            raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "The selected real computer was not found."})
+        existing_credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+        if existing_credential is not None and existing_credential.is_active:
+            raise HTTPException(status_code=409, detail={"code": "agent_credential_active", "message": "This computer already has an active agent credential."})
+        if existing_credential is not None and not payload.confirm_reprovision:
+            raise HTTPException(status_code=409, detail={"code": "reprovision_confirmation_required", "message": "Reprovisioning replaces the revoked device credential. Confirm this action explicitly."})
+        if not computer.monitoring_enabled and not payload.confirm_reprovision:
+            raise HTTPException(status_code=409, detail={"code": "reactivation_confirmation_required", "message": "This computer was deactivated. Confirm to reactivate monitoring and issue a new setup package."})
+        interval = payload.check_interval_seconds
+    else:
+        lab = db.scalar(select(Laboratory).where(Laboratory.id == payload.lab_id, Laboratory.is_demo.is_(False)))
+        if lab is None:
+            raise HTTPException(status_code=404, detail={"code": "laboratory_not_found", "message": "Select an existing real laboratory."})
+        duplicate = db.scalar(select(Computer).where(
+            Computer.lab_id == lab.id, Computer.pc_code == payload.pc_code, Computer.is_demo.is_(False)
+        ))
+        if duplicate is not None:
+            raise HTTPException(status_code=409, detail={"code": "computer_code_conflict", "message": "That computer code is already registered in the selected laboratory."})
+        computer = Computer(
+            lab_id=lab.id, pc_code=payload.pc_code, display_name=payload.display_name,
+            operating_system=payload.operating_system, description=payload.description,
+            status="unchecked", is_demo=False,
+        )
+        db.add(computer)
+        try:
+            db.flush()
+        except IntegrityError as error:
+            db.rollback()
+            raise HTTPException(status_code=409, detail={"code": "computer_code_conflict", "message": "That computer code could not be registered because it conflicts with an existing computer in this laboratory."}) from error
+        interval = payload.check_interval_seconds
+    try:
+        archive = _new_setup_archive(db, computer, interval, settings)
+        computer.deleted_at = None
+        computer.monitoring_enabled = True
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return _setup_download(computer, archive, response_code=201, server_url=_agent_server_url(settings))
+
+
+@router.post("/api/monitoring/devices/{computer_id}/setup", summary="Create a fresh one-use setup package for an eligible existing computer")
+def download_monitoring_setup(computer_id: int, payload: DeviceRevocationRequest, request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings, mutation=True)
+    computer = db.scalar(select(Computer).options(joinedload(Computer.lab)).where(
+        Computer.id == computer_id, Computer.is_demo.is_(False)
+    ))
+    if computer is None or computer.lab.is_demo:
+        raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "The selected real computer was not found."})
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+    if credential is not None and credential.is_active:
+        raise HTTPException(status_code=409, detail={"code": "agent_credential_active", "message": "Revoke the active agent credential before reprovisioning this device."})
+    archive = _new_setup_archive(db, computer, 60, settings)
+    computer.deleted_at = None
+    computer.monitoring_enabled = True
+    db.commit()
+    return _setup_download(computer, archive, server_url=_agent_server_url(settings))
+
+
+@router.post("/api/monitoring/devices/{computer_id}/revoke", summary="Revoke an agent credential while preserving device history")
+def revoke_monitoring_device(computer_id: int, payload: DeviceRevocationRequest, request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings, mutation=True)
+    computer = db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(False), Computer.deleted_at.is_(None)))
+    if computer is None:
+        raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "A real registered monitoring device was not found."})
+    now = utc_now()
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+    if credential is not None:
+        credential.is_active = False
+    db.execute(update(AgentEnrollment).where(
+        AgentEnrollment.computer_id == computer.id,
+        AgentEnrollment.consumed_at.is_(None), AgentEnrollment.revoked_at.is_(None),
+    ).values(revoked_at=now))
+    computer.status = "offline"
+    computer.monitoring_enabled = False
+    db.commit()
+    return {"computer_id": computer.id, "credential_status": "deactivated", "revoked_at": now}
+
+
+@router.delete("/api/monitoring/devices/{computer_id}", summary="Remove a real device from the active registry while preserving history")
+def delete_monitoring_device(computer_id: int, payload: DeviceDeletionRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings, mutation=True)
+    computer = db.scalar(select(Computer).join(Laboratory).where(
+        Computer.id == computer_id,
+        Computer.is_demo.is_(False),
+        Computer.deleted_at.is_(None),
+        Laboratory.is_demo.is_(False),
+    ))
+    if computer is None:
+        raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "An active registered monitoring device was not found."})
+    has_credential = db.scalar(select(AgentCredential.id).where(AgentCredential.computer_id == computer.id).limit(1))
+    has_enrollment = db.scalar(select(AgentEnrollment.id).where(AgentEnrollment.computer_id == computer.id).limit(1))
+    if has_credential is None and has_enrollment is None:
+        raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "An active registered monitoring device was not found."})
+    now = utc_now()
+    db.execute(update(AgentCredential).where(AgentCredential.computer_id == computer.id).values(is_active=False))
+    db.execute(update(AgentEnrollment).where(
+        AgentEnrollment.computer_id == computer.id,
+        AgentEnrollment.consumed_at.is_(None),
+        AgentEnrollment.revoked_at.is_(None),
+    ).values(revoked_at=now))
+    computer.deleted_at = now
+    computer.monitoring_enabled = False
+    computer.status = "offline"
+    db.commit()
+    _private_response(response)
+    return {"computer_id": computer.id, "deleted": True, "deleted_at": now}
+
+
+@router.patch("/api/monitoring/devices/{computer_id}", summary="Update permitted metadata for a registered monitoring device")
+def update_monitoring_device(computer_id: int, payload: MonitoringDeviceUpdateRequest, request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    _require_operator(request, db, settings, mutation=True)
+    computer = db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(False), Computer.deleted_at.is_(None)))
+    if computer is None or computer.lab.is_demo:
+        raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "A real registered monitoring device was not found."})
+    if not payload.model_fields_set:
+        raise HTTPException(status_code=422, detail={"code": "empty_device_update", "message": "Provide at least one permitted device field to update."})
+    for field in ("display_name", "operating_system", "description"):
+        if field in payload.model_fields_set:
+            setattr(computer, field, getattr(payload, field))
+    db.flush()
+    return {"computer_id": computer.id, "pc_code": computer.pc_code, "display_name": computer.display_name, "operating_system": computer.operating_system, "description": computer.description}
+
+
+@router.post("/api/agent/enroll", summary="Exchange a one-use enrollment code for a device-specific agent credential")
+def enroll_agent(payload: AgentEnrollmentRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    settings = get_settings()
+    require_agent_transport(request, settings)
+    if settings.app_env.lower() in {"production", "prod"}:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device enrollment is disabled in hosted environments."})
+    now = utc_now()
+    grant_hash = sha256(payload.enrollment_token.get_secret_value().encode("utf-8")).hexdigest()
+    grant = db.scalar(select(AgentEnrollment).where(AgentEnrollment.token_hash == grant_hash))
+    if grant is None or grant.consumed_at is not None or grant.revoked_at is not None or grant.expires_at <= now:
+        raise HTTPException(status_code=401, detail={"code": "enrollment_invalid", "message": "The setup code is invalid, expired, or already used. Request a new setup package from the LabNexus operator."})
+    computer = db.scalar(select(Computer).where(Computer.id == grant.computer_id, Computer.is_demo.is_(False)))
+    if computer is None or computer.lab.is_demo or computer.deleted_at is not None or not computer.monitoring_enabled:
+        raise HTTPException(status_code=401, detail={"code": "enrollment_invalid", "message": "The setup code is invalid, expired, or already used."})
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+    if credential is not None and credential.is_active:
+        raise HTTPException(status_code=409, detail={"code": "agent_credential_active", "message": "This computer already has an active monitoring credential."})
+
+    # A conditional update makes concurrent attempts single-use even on SQLite.
+    consumed = db.execute(update(AgentEnrollment).where(
+        AgentEnrollment.id == grant.id,
+        AgentEnrollment.consumed_at.is_(None),
+        AgentEnrollment.revoked_at.is_(None),
+        AgentEnrollment.expires_at > now,
+    ).values(consumed_at=now))
+    if consumed.rowcount != 1:
+        raise HTTPException(status_code=401, detail={"code": "enrollment_invalid", "message": "The setup code is invalid, expired, or already used. Request a new setup package from the LabNexus operator."})
+    raw_agent_token = secrets.token_urlsafe(32)
+    token_hash = sha256(raw_agent_token.encode("utf-8")).hexdigest()
+    if credential is None:
+        db.add(AgentCredential(computer_id=computer.id, token_hash=token_hash, is_active=True))
+    else:
+        credential.token_hash = token_hash
+        credential.is_active = True
+        credential.last_used_at = None
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return {"computer_id": computer.id, "pc_code": computer.pc_code, "agent_token": raw_agent_token}
 
 
 @router.post("/api/agent/heartbeat", summary="Record an authenticated computer heartbeat")
 def heartbeat(
     payload: HeartbeatRequest,
+    request: Request,
     authorization: Annotated[str | None, Header()] = None,
     db: Session = Depends(get_db),
 ):
+    require_agent_transport(request, get_settings())
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
     credential = authenticate_agent(db, token)
     now = utc_now()
@@ -116,9 +412,11 @@ def heartbeat(
 @router.post("/api/agent/diagnostics", summary="Ingest an authenticated batch of append-only diagnostic observations")
 def ingest_diagnostics(
     payload: DiagnosticBatchRequest,
+    request: Request,
     authorization: Annotated[str | None, Header()] = None,
     db: Session = Depends(get_db),
 ):
+    require_agent_transport(request, get_settings())
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
     credential = authenticate_agent(db, token)
     now = utc_now()
@@ -160,13 +458,14 @@ def monitoring_status(
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
+    require_local_device_directory(request, settings)
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
     authorize_monitoring_request(db, request, settings, token)
     _private_response(response)
-    if request.url.hostname not in {"localhost", "127.0.0.1", "::1", "testserver"}:
-        raise HTTPException(status_code=403, detail={"code": "monitoring_pilot_local_only", "message": "The monitoring pilot view is available only from a local browser."})
-    scope = select(Computer).join(AgentCredential).where(
-        Computer.is_demo.is_(False), AgentCredential.is_active.is_(True)
+    has_credential = select(AgentCredential.id).where(AgentCredential.computer_id == Computer.id).exists()
+    has_enrollment = select(AgentEnrollment.id).where(AgentEnrollment.computer_id == Computer.id).exists()
+    scope = select(Computer).join(Laboratory, Laboratory.id == Computer.lab_id).where(
+        Computer.is_demo.is_(False), Computer.deleted_at.is_(None), Laboratory.is_demo.is_(False), (has_credential | has_enrollment)
     )
     if computer_id is not None:
         scope = scope.where(Computer.id == computer_id)
@@ -187,6 +486,7 @@ def monitoring_status(
         now = utc_now()
         heartbeat_age = now - computer.last_seen_at if computer.last_seen_at else None
         connection_status = (
+            "offline" if not computer.monitoring_enabled else
             "offline" if heartbeat_age is None else
             "offline" if heartbeat_age > timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds) else
             "connected"
@@ -194,6 +494,9 @@ def monitoring_status(
         output.append({
             "computer_id": computer.id,
             "pc_code": computer.pc_code,
+            "display_name": computer.display_name,
+            "description": computer.description,
+            "monitoring_enabled": computer.monitoring_enabled,
             "lab_name": computer.lab.name,
             "operating_system": computer.operating_system,
             "status": status,

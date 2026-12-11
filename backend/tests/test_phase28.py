@@ -132,7 +132,7 @@ def test_qr_endpoint_generates_real_image_with_expected_destination(api, monkeyp
     else:
         assert response.status_code == 200
         body = response.json()
-        expected_url = f"http://localhost:5173/computers/{computers[0]['id']}"
+        expected_url = f"http://127.0.0.1:5173/computers/{computers[0]['id']}"
         assert body["destination_url"] == expected_url
         assert body["is_demo"] is True
         png = b64decode(body["qr_code_data_url"].removeprefix("data:image/png;base64,"))

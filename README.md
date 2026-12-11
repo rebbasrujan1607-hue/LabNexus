@@ -4,7 +4,7 @@
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.
 
-> **Current status (December 2, 2026):** The six core modules and persistent local monitoring authentication flow are implemented. On `deploy/vercel-preview`, the public read-only hackathon demo mode has been added; this latest change passed 162 backend, 34 frontend, and 7 monitoring-agent tests (203 total), plus frontend production build and Python compilation. It has not been pushed or deployed, so the production URL is not yet verified for no-login access. The project team previously reported real MacBook resource visualization, Docker startup/connectivity/persistence, actual Wispr Flow dictation, simulated repair/verification, and QR download/scanning; Codex did not independently repeat those manual checks in this release pass. Live OpenAI requests and physical Windows/Linux monitoring remain unverified. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
+> **Current status (December 11, 2026):** On `deploy/vercel-preview`, this release checkpoint passed 182 backend, 46 frontend, and 11 monitoring-agent tests (239 total), 19 focused network-profile tests, shell startup/LAN/readiness regression suites, Python compilation, shell syntax checks, `git diff --check`, and the frontend production build. The branch changes are being prepared for publication; the public Vercel URL has not been re-verified. The team has reported an intermittent frontend proxy HTTP 502 after network changes. Restarting LabNexus with `./stop-labnexus.sh` then `./start-labnexus.sh` is the documented recovery path, but this specific incident was not reproduced in this verification. For Windows, use the installed `Start-LabNexus.ps1` directly if the optional login-start shortcut fails; this fallback has not been physically tested in this pass. Remote reconnection tests for existing Windows laptops after server-address migration remain pending. The project team's earlier real MacBook monitoring and Wi-Fi testing are team-reported; this pass did not perform a physical network switch or remote-device test. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
 
 ## Product vision
 
@@ -77,7 +77,7 @@ The simplest launch requires no `.env` file and no external API keys:
 docker compose up --build -d
 ```
 
-Open the frontend at <http://localhost:8080>. The Compose frontend is bound to loopback for local evaluation; the backend is only available inside the Compose network and is reached through the same-origin `/api` proxy. FastAPI interactive documentation at `/docs` is available when running the backend locally at <http://localhost:8000/docs>; the Docker Nginx proxy does not expose it. SQLite is stored in the Compose project's named `labnexus_data` volume at `/app/data/labnexus.db`. The project team reports successful Compose build/start, API connectivity, and persistence after container recreation; Codex could not independently rerun Docker because its current environment has no `docker` executable.
+Open the frontend at <http://127.0.0.1:8080>. The Compose frontend is bound to loopback for local evaluation; the backend is only available inside the Compose network and is reached through the same-origin `/api` proxy. FastAPI interactive documentation at `/docs` is available when running the backend locally at <http://127.0.0.1:8000/docs>; the Docker Nginx proxy does not expose it. SQLite is stored in the Compose project's named `labnexus_data` volume at `/app/data/labnexus.db`. The project team reports successful Compose build/start, API connectivity, and persistence after container recreation; Codex could not independently rerun Docker because its current environment has no `docker` executable.
 
 Stop containers while preserving the database volume with Ctrl+C or:
 
@@ -89,6 +89,33 @@ Do not use `docker compose down -v` if you want to keep persisted data.
 
 ## Local development
 
+### One-command macOS startup
+
+From the project root, run:
+
+```bash
+./start-labnexus.sh
+```
+
+The same executable can be invoked by its full path from another working directory. Lightweight preflight checks confirm the backend interpreter, virtual environment and application entry point without importing FastAPI, SQLAlchemy or Uvicorn a second time; the actual Uvicorn launch validates those runtime dependencies. The launcher starts FastAPI with the repository `.venv/bin/python` from the project root (equivalent to the documented `python -m uvicorn app.main:app --app-dir backend` command), waits for `/api/health`, then starts Vite on the fixed `127.0.0.1:5173` and the already registered `DEV-MAC-01` agent. Local health and frontend probes explicitly bypass system HTTP proxies. Backend readiness defaults to 180 seconds to tolerate the observed variable import latency; it probes health immediately and continues as soon as it receives a healthy response. Set `LABNEXUS_BACKEND_READY_TIMEOUT_SECONDS` to a value from 30 through 600 to override the deadline (for example, `LABNEXUS_BACKEND_READY_TIMEOUT_SECONDS=240 ./start-labnexus.sh`). While waiting, the launcher reports progress every 10 seconds, detects process exit, and captures a private macOS stack sample before rolling back a still-running unhealthy backend when sampling is permitted. Only after backend health succeeds does startup proceed to the frontend and agent. It opens separate Terminal log windows/tabs and opens <http://127.0.0.1:5173> after the page responds. If Terminal automation is unavailable, separate logs remain under `~/Library/Logs/LabNexus/`.
+
+Frontend readiness verifies the proxied `http://127.0.0.1:5173/api/health` response (healthy LabNexus application and connected database), retrying within a 30-second window with at most 3 seconds per request. After launching DEV-MAC-01, the startup check requires its authenticated heartbeat timestamp to be newer than that process start; an earlier Online heartbeat is not sufficient. Managed Terminal log tabs are labeled and reused on later startups where macOS Terminal exposes their custom titles.
+
+Verified-TLS LAN startup uses the same configured backend readiness deadline as local-only startup. Connection refusal and other non-TLS transport failures are retried while Uvicorn initializes; explicit TLS verification/handshake failures and denied requests still trigger secure local-only fallback, and an unhealthy HTTP response remains a hard failure.
+
+On first use, the launcher securely prompts for the **existing** monitoring operator and `DEV-MAC-01` agent tokens if they are not already available from environment variables, a private (`600`/`400`) root `.env`, the private agent configuration, or `.labnexus.secret`. Prompted values are saved in the Git-ignored root file `.labnexus.secret` with owner-only permissions. It is never sourced as shell code or printed. If the already-issued agent token is unavailable, retrieve it from the authorized agent host's private setup; the launcher does not re-register the computer or generate a replacement token.
+
+Check service/heartbeat status and stop only processes started and tracked by this launcher:
+
+```bash
+./status-labnexus.sh
+./stop-labnexus.sh
+```
+
+Stopping does not signal unrelated or manually started processes, delete database records, or remove the SQLite database. Restart with `./start-labnexus.sh`. Use `./start-labnexus.sh --headless` to keep output in separate service log files without opening Terminal or the browser. Vite uses strict port 5173; if another application owns 5173 or 8000, the launcher reports how to inspect the listener and exits without terminating it. See [the monitoring guide](docs/MONITORING_AGENT_GUIDE.md) for credential and agent details.
+
+The launcher supports macOS's system Bash 3.2. Startup output includes timestamped stage durations without shell tracing or secret values. A failed launch rolls back only services started by that attempt. Run the shell regressions with `/bin/bash scripts/tests/test_macos_bash_compat.sh`, `/bin/bash scripts/tests/test_lan_startup.sh`, and `/bin/bash scripts/tests/test_backend_readiness.sh`; these are logic checks, not proof of live service startup. For live diagnosis, `./diagnose-labnexus-startup.sh` makes one headless start attempt and observes it until the launcher itself exits, capturing PID, process-group, socket, optional macOS stack sample and direct health evidence. It redacts credential-like lines. To run three sequential local start/health/agent/stop cycles, use `./verify-labnexus-local.sh`; it refuses to terminate unmanaged port listeners and reuses the existing database and credentials.
+
 ### Backend
 
 From the repository root:
@@ -97,10 +124,10 @@ From the repository root:
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r backend/requirements.txt
-uvicorn app.main:app --app-dir backend --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
 ```
 
-The local database defaults to `backend/data/labnexus.db`. At application startup SQLAlchemy creates missing tables; when `DEMO_MODE=true`, the clearly labelled demonstration set is inserted once if its reserved demo marker is absent. API docs are at <http://localhost:8000/docs>.
+The local database defaults to `backend/data/labnexus.db`. At application startup SQLAlchemy creates missing tables; when `DEMO_MODE=true`, the clearly labelled demonstration set is inserted once if its reserved demo marker is absent. API docs are at <http://127.0.0.1:8000/docs>.
 
 Run the backend test suite (database, API and business logic):
 
@@ -128,10 +155,17 @@ The command creates missing tables, inserts the demo set transactionally once, a
 
 The monitoring pilot uses separate real, non-demo records. Never attach a real agent to fictional PC-23.
 
-1. In the backend shell, set a locally chosen operator token (`export MONITORING_OPERATOR_TOKEN='replace-with-a-local-random-secret'`) and start FastAPI as above. Keep this local; the token is not production authentication.
-2. From the repository root, explicitly provision a device: `PYTHONPATH=backend python -m app.register_agent --computer-code DEV-MAC-01 --lab-code LOCAL-PILOT --lab-name 'Local Monitoring Pilot'`. This creates a separate real lab if needed and prints the per-agent token once.
-3. Install the agent as documented in [lab-agent/README.md](lab-agent/README.md). From `lab-agent/`, set `LABNEXUS_AGENT_TOKEN`; first run `python agent.py --dry-run`, then `python agent.py --once` for one real submission or `python agent.py` for periodic monitoring.
-4. Open <http://localhost:5173/monitoring>. The local registered-device directory appears without diagnostic access. Select a computer and enter the installation-level operator token once, then choose **Configure**. The backend issues a seven-day default persistent session through a host-only, `HttpOnly`, `SameSite=Strict` cookie. The original operator token is not stored in the browser or database. Use **Lock monitoring** to revoke the current session.
+For the central macOS installation, keep the normal commands: `./start-labnexus.sh`, `./status-labnexus.sh`, and `./stop-labnexus.sh`. The launcher starts the backend, local dashboard, and the already registered DEV-MAC-01 agent. Its behavior does not change when more remote computers are registered.
+
+Remote computers require a one-time local LAN opt-in before setup packages can be issued. Run `./configure-labnexus-lan.sh --diagnose` for a read-only, stage-by-stage check of the Wi-Fi interface, default route, private IPv4, gateway, ARP parsing, SSID/BSSID availability, Bonjour, and approval eligibility; it suppresses raw network names and does not change configuration. The wizard first identifies the Wi-Fi interface, route, private IPv4, gateway and gateway MAC. It tries `networksetup` and falls back to `ipconfig getsummary` for the SSID. macOS ARP output may use one-digit hexadecimal octets (for example `bc:7:1d:99:1f:fe`); LabNexus normalizes them and verifies the requested gateway/interface before use, with bounded retries for incomplete cache entries. When macOS exposes a real SSID, the operator can save a persistent profile selected by SSID plus gateway MAC; DHCP addresses are rediscovered at startup. If privacy restrictions redact SSID/BSSID, a permanent profile is refused. Instead the operator may explicitly approve a temporary lease for the exact current interface/address/gateway, expiring on stop, network change, or after 12 hours. A runtime guard monitors both persistent and temporary LAN sessions and closes the verified listener when the bound connection changes. Temporary fingerprints are not authentication. The Mac's Bonjour identity is used when it resolves back to the Mac; otherwise the wizard requires explicit current-IP selection. The dashboard remains local at <http://127.0.0.1:5173>; do not forward the backend port or expose it publicly. TLS verification, the existing CA and remote non-agent route restrictions remain in place. Unknown networks and security failures fall back to loopback. See [the monitoring agent guide](docs/MONITORING_AGENT_GUIDE.md) for profile approval, temporary approval, Windows migration, and DHCP recovery.
+
+An authorized operator opens `/monitoring`, authenticates with the installation-level monitoring session, chooses **Add device**, selects an existing real lab or eligible computer, and downloads a device-specific ZIP. New computer codes are unique within a laboratory. A setup ZIP contains a 30-minute single-use enrollment code and the public TLS CA certificate; it never contains the operator token or server/database/API secrets. Treat the ZIP as a secret, transfer it only to the intended computer, and delete it after setup. The agent exchanges the one-use code over verified HTTPS and saves its own device credential locally; the server stores only the credential hash. Existing DEV-MAC-01 credentials are not replaced by startup or by adding another computer.
+
+On the target computer, use the package's operating-system installer. It displays what the read-only agent collects and requires explicit authorization before installation; starting the agent and optional current-user auto-start are separately confirmed. The package does **not** bundle Python: install Python 3.10+ first and allow access to the configured Python package index. This is a guided per-user installer, not a signed/self-contained application. Do not bypass macOS Gatekeeper, Windows execution policy, antivirus, or administrator prompts. Reopen `/monitoring` to see **Awaiting first heartbeat**, then **Online** only after authenticated agent contact. It becomes **Offline** after the configured heartbeat timeout. The page shows credential/deactivation and diagnostic freshness separately from connection state.
+
+Windows and macOS are the initial pilot targets. Linux receives a per-user shell/systemd setup package where user systemd is available. Physical installers and remote TLS/LAN connections have not been validated on Windows/Linux in this environment. For step-by-step central, Windows, macOS, Linux, reconnection, uninstall and network guidance, see [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md) and [lab-agent/README.md](lab-agent/README.md).
+
+The local registered-device directory is backend/database-backed, persists across frontend navigation and refresh, and lists offline and deactivated computers without exposing diagnostic measurements. Detail, registration, metadata edits, re-provisioning and revocation require the local operator session and same-origin requests. Public/hosted preview mode keeps monitoring disabled. A deactivated device's computer, fault, repair, and diagnostic history stays in SQLite; a fresh enrollment is required to restore reporting.
 
 The API computes offline and unchecked status from server heartbeat and diagnostic freshness. Demo dashboard, demo computer pages, demo diagnostic history and voice assistant remain unable to read real pilot records. See [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).
 
@@ -147,7 +181,7 @@ npm ci
 npm run dev
 ```
 
-Open <http://localhost:5173>. Vite proxies `/api` to `http://localhost:8000` by default. To use a different backend for local development, set `VITE_BACKEND_TARGET` before starting Vite. Browser requests use relative `/api` URLs and do not target Docker-only service hostnames.
+Open <http://127.0.0.1:5173>. Vite is configured with `host: 127.0.0.1`, `port: 5173`, and `strictPort: true`; it proxies `/api` to `http://127.0.0.1:8000` by default. To use a different backend for local development, set `VITE_BACKEND_TARGET` before starting Vite. Browser requests use relative `/api` URLs and do not target Docker-only service hostnames.
 
 `frontend/package-lock.json` pins the frontend dependency graph; use `npm ci` for reproducible installation and commit lockfile updates with dependency changes.
 
@@ -183,7 +217,9 @@ Configuration is centralized in backend settings. Copy `.env.example` to `.env` 
 
 The optional monitoring pilot uses `MONITORING_OPERATOR_TOKEN` (blank disables diagnostic access), `MONITORING_SESSION_TTL_SECONDS` (604800 by default; maximum 2592000), `MONITORING_HEARTBEAT_TIMEOUT_SECONDS` (180 by default), and `MONITORING_DIAGNOSTIC_STALE_SECONDS` (900 by default). Do not set the operator token in a frontend build variable. Agent tokens are created only by the backend's explicit local registration command and are hashed at rest. Browser operator access uses a separate random session cookie; the local identity-only directory does not accept the operator token but returns a minimal allowlist and is disabled in production. See [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).
 
-Phase 2.8 adds `APP_PUBLIC_BASE_URL` for the demo computer QR destination (local default `http://localhost:5173`; Docker uses port 8080) and `DEMO_READINESS_STALE_SECONDS` (86400 by default for sample evidence). Install backend dependencies with `python -m pip install -r backend/requirements.txt`; QR generation requires `qrcode[pil]`. The Docker frontend currently binds only to host loopback, so a phone cannot open that QR destination over the LAN; changing the encoded base URL alone does not expose the app. See [readiness](docs/EXAM_READINESS_GUIDE.md), [QR](docs/QR_IDENTIFICATION_GUIDE.md), and [analytics](docs/ANALYTICS_GUIDE.md) guides for semantics and limitations.
+Optional secure LAN agent access supports multiple operator-approved Wi-Fi profiles. The wizard identifies a network by the active Wi-Fi name plus gateway hardware address, then follows DHCP address changes and renews only the server certificate leaf under the existing trusted CA. Agents use the Mac's verified Bonjour name when available, with an explicit current-IP fallback for networks where mDNS is unavailable. Their per-device credentials and CA validation are preserved during migration. The network identity is only a profile selector, never authentication; the dashboard remains localhost-only and remote non-agent routes remain blocked. See the LAN setup, Windows migration, and network-switching instructions in [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).
+
+Phase 2.8 adds `APP_PUBLIC_BASE_URL` for the demo computer QR destination (local default `http://127.0.0.1:5173`; Docker uses port 8080) and `DEMO_READINESS_STALE_SECONDS` (86400 by default for sample evidence). Install backend dependencies with `python -m pip install -r backend/requirements.txt`; QR generation requires `qrcode[pil]`. The Docker frontend currently binds only to host loopback, so a phone cannot open that QR destination over the LAN; changing the encoded base URL alone does not expose the app. See [readiness](docs/EXAM_READINESS_GUIDE.md), [QR](docs/QR_IDENTIFICATION_GUIDE.md), and [analytics](docs/ANALYTICS_GUIDE.md) guides for semantics and limitations.
 
 ### Current database models
 
@@ -206,7 +242,7 @@ In Docker, inspect the persistent volume through the backend container, for exam
 - 2.1 Project foundation and environment setup — implemented; local frontend-backend communication was browser-verified, and the project team reports Docker/runtime and container persistence passed.
 - 2.2 Database models and clearly labeled seed data — implemented and tested locally.
 - 2.3 Backend APIs and business logic — implemented and tested locally with isolated SQLite databases.
-- 2.4 Frontend navigation, API-backed product views and glassmorphism design — implemented; API client tests/build pass. See [frontend/README.md](frontend/README.md).
+- 2.4 Frontend navigation, API-backed product views and glassmorphism design — implemented; includes an accessible light/dark theme toggle with system-preference first visit and saved preference. See [frontend/README.md](frontend/README.md).
 - 2.5 Wispr Flow-compatible input and AI text processing — implemented; project team reports actual Wispr Flow dictation and interpretation passed. Live provider calls remain unverified.
 - 2.6 Verified institutional knowledge and deterministic solution retrieval — implemented with explainable ranking, source attribution, diagnostic compatibility, natural-language search UI, and voice assistant integration; see [docs/KNOWLEDGE_RETRIEVAL_GUIDE.md](docs/KNOWLEDGE_RETRIEVAL_GUIDE.md).
 - 2.7 Read-only PC monitoring agent, hashed per-device credentials, authenticated heartbeat and diagnostic ingestion, and a separately protected local pilot view. See [docs/MONITORING_AGENT_GUIDE.md](docs/MONITORING_AGENT_GUIDE.md).

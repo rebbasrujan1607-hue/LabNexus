@@ -1,6 +1,7 @@
 """Central application configuration."""
 
 from functools import lru_cache
+from ipaddress import ip_address, AddressValueError
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -15,7 +16,7 @@ def _default_public_base_url() -> str:
     vercel_host = os.environ.get("VERCEL_URL")
     if vercel_host:
         return f"https://{vercel_host}"
-    return os.environ.get("RENDER_EXTERNAL_URL") or "http://localhost:5173"
+    return os.environ.get("RENDER_EXTERNAL_URL") or "http://127.0.0.1:5173"
 
 
 class Settings(BaseSettings):
@@ -35,6 +36,12 @@ class Settings(BaseSettings):
     monitoring_session_ttl_seconds: int = Field(default=604800, gt=0, le=2592000)
     monitoring_heartbeat_timeout_seconds: int = 180
     monitoring_diagnostic_stale_seconds: int = 900
+    monitoring_lan_enabled: bool = False
+    monitoring_lan_address: str | None = None
+    monitoring_lan_server_hostname: str | None = None
+    monitoring_lan_certificate_path: str | None = None
+    monitoring_lan_private_key_path: str | None = None
+    monitoring_lan_ca_certificate_path: str | None = None
     preview_auth_enabled: bool = False
     preview_auth_username: str | None = None
     preview_auth_password: SecretStr | None = None
@@ -59,6 +66,31 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def require_preview_credentials(self):
+        if self.monitoring_lan_enabled:
+            if self.app_env.lower() not in {"development", "dev", "test"}:
+                raise ValueError("LAN agent monitoring is available only in local development and test environments.")
+            if not all((self.monitoring_lan_address, self.monitoring_lan_certificate_path, self.monitoring_lan_private_key_path, self.monitoring_lan_ca_certificate_path)):
+                raise ValueError("LAN monitoring requires a selected interface address and TLS certificate, key, and CA paths.")
+            try:
+                lan_ip = ip_address(self.monitoring_lan_address)
+            except (AddressValueError, ValueError) as error:
+                raise ValueError("MONITORING_LAN_ADDRESS must be the selected private IPv4 interface address.") from error
+            if lan_ip.version != 4 or not lan_ip.is_private or lan_ip.is_loopback or lan_ip.is_link_local:
+                raise ValueError("MONITORING_LAN_ADDRESS must be one selected private IPv4 interface address.")
+            if self.monitoring_lan_server_hostname:
+                hostname = self.monitoring_lan_server_hostname.strip().rstrip(".").lower()
+                try:
+                    endpoint_ip = ip_address(hostname)
+                except ValueError:
+                    labels = hostname.split(".")
+                    if (len(labels) < 2 or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") or not label.replace("-", "").isalnum() for label in labels)):
+                        raise ValueError("MONITORING_LAN_SERVER_HOSTNAME must be a valid DNS name or current private IPv4 fallback used by verified agent TLS.")
+                else:
+                    if endpoint_ip.version != 4 or not endpoint_ip.is_private or endpoint_ip.is_loopback or endpoint_ip.is_link_local:
+                        raise ValueError("MONITORING_LAN_SERVER_HOSTNAME IP fallback must be a private IPv4 address.")
+            for certificate_path in (self.monitoring_lan_certificate_path, self.monitoring_lan_private_key_path, self.monitoring_lan_ca_certificate_path):
+                if not Path(certificate_path).is_file():
+                    raise ValueError("LAN monitoring TLS files are missing; run ./configure-labnexus-lan.sh again.")
         is_vercel = os.environ.get("VERCEL", "").lower() not in {"", "0", "false"} or bool(os.environ.get("VERCEL_URL"))
         if self.public_demo_enabled and not is_vercel:
             raise ValueError("PUBLIC_DEMO_ENABLED=true is allowed only on Vercel.")

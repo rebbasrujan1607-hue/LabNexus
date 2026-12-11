@@ -6,6 +6,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checks import _check_executable, collect_diagnostics
 from config import AgentConfig
+from agent import connection_failure_category, retry_delay
 
 
 def test_config_validation():
@@ -15,6 +16,27 @@ def test_config_validation():
         AgentConfig(server_url="http://labnexus.example", computer_code="DEV-1")
     with pytest.raises(ValueError):
         AgentConfig(server_url="http://localhost", computer_code="DEV-1", check_interval_seconds=1)
+
+
+def test_agent_reconnect_backoff_is_bounded_and_recovers_to_normal_interval():
+    assert [retry_delay(attempt, 60) for attempt in range(1, 7)] == [2, 4, 8, 16, 32, 32]
+    assert retry_delay(5, 10) == 10
+
+
+def test_agent_reports_network_tls_authorization_and_server_failures_without_details():
+    import httpx
+    import ssl
+
+    assert "network/server is unavailable" in connection_failure_category(httpx.ConnectError("secret-url-token"))
+    assert "timed out" in connection_failure_category(httpx.ConnectTimeout("hidden"))
+    certificate_error = httpx.ConnectError("private path")
+    certificate_error.__cause__ = ssl.SSLCertVerificationError("certificate detail")
+    message = connection_failure_category(certificate_error)
+    assert "TLS identity or trust" in message
+    assert "private path" not in message and "certificate detail" not in message
+    response = httpx.Response(401, request=httpx.Request("POST", "https://lab-mac.local"))
+    unauthorized = httpx.HTTPStatusError("bearer token text", request=response.request, response=response)
+    assert "rejected the saved device credential" in connection_failure_category(unauthorized)
 
 
 def test_missing_executable_is_unknown(monkeypatch):
@@ -81,3 +103,63 @@ def test_subprocess_timeout_is_contained(monkeypatch):
         raise subprocess.TimeoutExpired(cmd="fixed-check", timeout=4)
     monkeypatch.setattr(checks.subprocess, "run", timeout)
     assert checks._run(["fixed-check"], timeout=4) is None
+
+
+def test_one_use_enrollment_exchange_replaces_code_with_private_device_credential(monkeypatch, tmp_path):
+    import json
+    import os
+    import client as agent_client
+    from client import LabNexusClient
+    from config import load_config
+
+    ca = tmp_path / "labnexus-ca.pem"
+    ca.write_text("test ca")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({
+        "server_url": "https://192.168.1.20:8000", "computer_code": "PILOT-02",
+        "display_name": "Pilot two", "enrollment_token": "single-use-enrollment-token",
+        "ca_bundle": "labnexus-ca.pem", "check_interval_seconds": 60,
+    }))
+
+    class Response:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"agent_token": "device-token-created-only-for-this-agent"}
+
+    class HttpClient:
+        def __init__(self, **kwargs):
+            assert kwargs["verify"] == str(ca.resolve())
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def post(self, url, **kwargs):
+            assert url == "https://192.168.1.20:8000/api/agent/enroll"
+            assert kwargs["json"] == {"enrollment_token": "single-use-enrollment-token"}
+            return Response()
+
+    monkeypatch.setattr(agent_client.httpx, "Client", HttpClient)
+    config = load_config(config_path)
+    enrolled = LabNexusClient(config).ensure_enrolled(config_path)
+    saved = json.loads(config_path.read_text())
+    assert enrolled.agent_token == "device-token-created-only-for-this-agent"
+    assert enrolled.enrollment_token is None
+    assert "enrollment_token" not in saved
+    assert saved["agent_token"] == enrolled.agent_token
+    assert saved["ca_bundle"] == str(ca.resolve())
+    if os.name != "nt":
+        assert config_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_agent_configuration_allows_only_one_concurrent_process(tmp_path):
+    import agent
+
+    config_path = tmp_path / "config.json"
+    assert agent._acquire_instance_lock(config_path) is True
+    held = agent._AGENT_LOCK_HANDLE
+    try:
+        assert agent._acquire_instance_lock(config_path) is False
+    finally:
+        held.close()
+        agent._AGENT_LOCK_HANDLE = None

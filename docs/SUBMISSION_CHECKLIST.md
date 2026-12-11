@@ -1,5 +1,16 @@
 # LabNexus Hackathon Submission Checklist
 
+## Latest release checkpoint (December 11, 2026)
+
+- [x] Codex-run verification: backend 182, frontend 46, monitoring agent 11 (239 total); focused network-profile tests 19; shell regression suites; production build; Python compilation; shell syntax; `git diff --check`.
+- [x] Publication candidate scan: no recognized credential/private-key patterns found; 10 reachable commits checked for sensitive/generated file paths. Local `.env`, database, agent config, credentials, and runtime files remain ignored and preserved.
+- [ ] Reproduce and resolve the team-reported frontend proxy HTTP 502 after switching networks. Recommended current recovery is `./stop-labnexus.sh` then `./start-labnexus.sh`; the incident was not reproduced by Codex.
+- [ ] Physically test Windows startup using the direct `Start-LabNexus.ps1` fallback if the optional login-start shortcut fails.
+- [ ] Verify remote reconnection for existing enrolled Windows laptops after server-address migration and test actual Wi-Fi/hotspot switching.
+- [ ] Verify the actual hosted Vercel deployment and determine its branch auto-deployment behavior before pushing this checkpoint.
+
+The checks above are Codex-executed except where explicitly labeled team-reported/pending. See [Final Test Report](FINAL_TEST_REPORT.md).
+
 ## Latest public Vercel demo status (December 2, 2026)
 
 - [x] Public access is explicit and defaults off; configuration requires Vercel, production, fictional demo data, `PREVIEW_AUTH_ENABLED=false`, disabled external AI, and `/tmp` SQLite.

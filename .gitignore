@@ -45,3 +45,8 @@ VIDEO_CONTEXT.md
 .vscode/
 .vercel/
 *.swp
+.vercel
+.env*
+
+# Local monitoring process state
+lab-agent/.labnexus-agent.lock

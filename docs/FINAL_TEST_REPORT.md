@@ -1,5 +1,15 @@
 # LabNexus Final Validation Report
 
+## Final monitoring and network release checkpoint (December 11, 2026)
+
+This checkpoint was run on `deploy/vercel-preview` without stopping or restarting the running LabNexus services. Codex independently ran the backend suite (**182 passed**), frontend suite (**46 passed**), monitoring-agent suite (**11 passed**), focused network-profile tests (**19 passed**), the Bash startup/readiness/LAN regression scripts (**passed**), Python compilation, shell syntax checks, `git diff --check`, and the frontend production build (**passed**). The 19 network tests are an additional focused suite and may overlap coverage in the backend/shell suites; they are not added to the 239-test total.
+
+The secret-pattern scan found no recognized credential, API-key, or private-key patterns in publication candidates. A history path audit scanned 10 reachable commits and found no committed environment files, local databases, credentials, generated archives, keys, or runtime logs (the safe `.env.example` is retained). Local credentials, databases, agent configuration, virtual environments, and runtime files remain ignored and were not deleted. The scan is pattern-based and is not a substitute for credential rotation if a secret is suspected to have been exposed.
+
+**Outstanding verification:** the team-reported intermittent frontend proxy HTTP 502 after a network change was not reproduced by Codex. `./stop-labnexus.sh` followed by `./start-labnexus.sh` is the recommended recovery path. The direct Windows `Start-LabNexus.ps1` launcher is a documented fallback if the optional login-start shortcut fails; it was not physically tested here. Remote reconnection of the already enrolled Windows laptops after server-address migration, actual network switching, Windows installer behavior, live Vercel behavior, and physical device connectivity remain pending. No services were restarted during this checkpoint.
+
+**Publication status:** no changes have been pushed or deployed as part of this checkpoint. Vercel Git auto-deployment could not be ruled out: the linked project settings were unavailable to the current CLI session and the dashboard required sign-in. A push is therefore held until the deployment trigger is confirmed or explicitly accepted.
+
 **Date:** December 2, 2026
 
 **Scope:** Release validation records for LabNexus. The latest section documents the public read-only demo mode on `deploy/vercel-preview`.

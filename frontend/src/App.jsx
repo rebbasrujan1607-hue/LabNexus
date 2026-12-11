@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './services/api.js'
+import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './services/api.js'
 import { isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoiceInformationalResponse } from './services/voicePresentation.js'
 import frontendPackage from '../package.json'
 import { GlassPanel } from './components/GlassPanel.jsx'
 import { Icon } from './components/Icon.jsx'
 import { MonitoringResourceVisuals } from './components/MonitoringResourceVisuals.jsx'
+import { downloadExistingAgentSetup, MonitoringDeviceOnboarding } from './components/MonitoringDeviceOnboarding.jsx'
 import { connectionState } from './services/monitoringMetrics.js'
 import { initialMonitoringSession, monitoringSessionReducer } from './services/monitoringSession.js'
-import { initialMonitoringDirectory, monitoringDirectoryReducer } from './services/monitoringDirectory.js'
+import { initialMonitoringDirectory, monitoringDirectoryReducer, sortMonitoringDevices } from './services/monitoringDirectory.js'
 import { LOCAL_MONITORING_NOTICE, PUBLIC_DEMO_NOTICE, resolvePreviewMode } from './services/previewMode.js'
+import { applyTheme, getInitialTheme } from './services/theme.js'
 
 const { publicDemo: isPublicDemo, hostedPreview: isHostedPreview } = resolvePreviewMode(import.meta.env)
 
@@ -49,12 +51,43 @@ function ErrorState({ error, retry }) {
   return <div className="inline-error" role="alert"><Icon name="alert" size={17} /><span>{error}</span>{retry && <button className="text-button" onClick={retry}>Try again</button>}</div>
 }
 
+function announceMonitoringDeviceDeletion(device, message) {
+  if (typeof BroadcastChannel === 'undefined') return
+  const channel = new BroadcastChannel('labnexus-monitoring-session')
+  channel.postMessage({ type: 'device_deleted', computer_id: device.computer_id, message })
+  channel.close()
+}
+
 function LoadingState({ label = 'Loading live LabNexus data…' }) {
   return <div className="loading-state" role="status"><span className="loading-spinner" />{label}</div>
 }
 
 function EmptyState({ title, detail }) {
   return <div className="empty-state"><span className="empty-state__icon"><Icon name="inbox" size={21} /></span><strong>{title}</strong><span>{detail}</span></div>
+}
+
+function DeleteMonitoringDeviceButton({ device, onDeleted }) {
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const dialogId = useId()
+  const deviceName = device.display_name || device.pc_code
+  const confirmDelete = async () => {
+    setBusy(true); setError('')
+    try {
+      await deleteMonitoringDevice(device.computer_id)
+      setOpen(false)
+      await onDeleted?.(device)
+    } catch (failure) { setError(failure.message) } finally { setBusy(false) }
+  }
+  return <>
+    <button type="button" className="monitoring-delete-button" aria-label={`Delete device ${deviceName}`} title={`Delete ${deviceName}`} onClick={(event) => { event.stopPropagation(); setError(''); setOpen(true) }}><Icon name="trash" size={17} />Delete Device</button>
+    {open && <div className="modal-backdrop monitoring-delete-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setOpen(false) }}><section className="detail-modal monitoring-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby={`${dialogId}-title`} aria-describedby={`${dialogId}-description`}>
+      <span className="monitoring-delete-dialog__icon"><Icon name="trash" size={20} /></span><h2 id={`${dialogId}-title`}>Delete device?</h2><p id={`${dialogId}-description`}>Remove <strong>{deviceName}</strong> from the active monitoring registry? Its agent credentials and unused setup codes will be revoked. Historical faults and repairs will be retained.</p>
+      {error && <p className="monitoring-delete-dialog__error" role="alert">{error}</p>}
+      <div className="monitoring-delete-dialog__actions"><button type="button" className="button button--quiet" onClick={() => setOpen(false)} disabled={busy}>Cancel</button><button type="button" className="button button--danger" onClick={confirmDelete} disabled={busy}>{busy ? 'Deleting…' : 'Delete Device'}</button></div>
+    </section></div>}
+  </>
 }
 
 function SolutionMatchCard({ match, compact = false }) {
@@ -80,7 +113,7 @@ function SolutionMatchCard({ match, compact = false }) {
   </article>
 }
 
-function AppShell({ health, actor, users, setActor, children }) {
+function AppShell({ health, actor, users, setActor, theme, onThemeToggle, children }) {
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const location = useLocation()
@@ -101,7 +134,18 @@ function AppShell({ health, actor, users, setActor, children }) {
       <div className="sidebar-bottom"><div className="education-note"><span className="education-note__icon"><Icon name="heart" size={16} /></span><div><strong>Learning without barriers</strong><span>Inclusive Education</span></div></div><div className="sidebar-version">LABNEXUS · v{frontendPackage.version}</div></div>
     </aside>
     <div className="main-column">
-      <header className="topbar glass"><div className="breadcrumbs"><span>LabNexus</span><Icon name="chevron-right" size={14} /><strong>{pageTitle}</strong></div><div className="topbar-actions"><span className="data-scope-badge" title={isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span><div className="connection-indicator" role="status"><span className={`connection-dot connection-dot--${health.state}`} /><span>{health.label}</span></div>{!isMonitoringPilot && !isHostedPreview && <><label className="actor-select"><span className="actor-select__label">Demo role</span><select aria-label="Select demo role" value={actor ? actor.id : ''} onChange={chooseActor}><option value="">Choose role</option>{users.map((user) => <option value={user.id} key={user.id}>{user.name} · {user.role.replaceAll('_', ' ')}</option>)}</select></label><div className="user-avatar" aria-label={actor ? `Selected demo role: ${actor.name}` : 'No demo role selected'}>{actor ? actor.name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase() : <Icon name="user" size={17} />}</div></>}</div></header>
+      <header className="topbar glass">
+        <div className="breadcrumbs"><span>LabNexus</span><Icon name="chevron-right" size={14} /><strong>{pageTitle}</strong></div>
+        <div className="topbar-actions">
+          <span className="data-scope-badge" title={isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span>
+          <div className="connection-indicator" role="status"><span className={`connection-dot connection-dot--${health.state}`} /><span>{health.label}</span></div>
+          {!isMonitoringPilot && !isHostedPreview && <><label className="actor-select"><span className="actor-select__label">Demo role</span><select aria-label="Select demo role" value={actor ? actor.id : ''} onChange={chooseActor}><option value="">Choose role</option>{users.map((user) => <option value={user.id} key={user.id}>{user.name} · {user.role.replaceAll('_', ' ')}</option>)}</select></label><div className="user-avatar" aria-label={actor ? `Selected demo role: ${actor.name}` : 'No demo role selected'}>{actor ? actor.name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase() : <Icon name="user" size={17} />}</div></>}
+          <button className="theme-toggle" type="button" onClick={onThemeToggle} aria-pressed={theme === 'dark'} aria-label={`${theme === 'dark' ? 'Dark' : 'Light'} mode is active. Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} title={`${theme === 'dark' ? 'Dark' : 'Light'} mode · switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>
+            <Icon name={theme === 'dark' ? 'moon' : 'sun'} size={16} />
+            <span>{theme === 'dark' ? 'Dark' : 'Light'}</span>
+          </button>
+        </div>
+      </header>
       {isPublicDemo && <div className="preview-notice" role="note"><Icon name="info" size={16} /><span>{PUBLIC_DEMO_NOTICE}</span></div>}
       {!isPublicDemo && isHostedPreview && <div className="preview-notice" role="note"><Icon name="shield" size={16} /><span><strong>Protected demonstration preview.</strong> This instance uses fictional sample records. Database-changing actions, AI provider requests, and real-device monitoring are disabled.</span></div>}
       <main className="main-content">{children}</main>
@@ -145,7 +189,7 @@ function DashboardPage() {
   const total = data?.total_computers || 0
   let accumulated = 0
   const ringSegments = distribution.map(([, value, tone]) => {
-    const colors = { healthy: '#55ac86', attention: '#e4ad4a', critical: '#d35d72', offline: '#8998ad', unchecked: '#ced8e7' }
+    const colors = { healthy: 'var(--chart-healthy)', attention: 'var(--chart-attention)', critical: 'var(--chart-critical)', offline: 'var(--chart-offline)', unchecked: 'var(--chart-unchecked)' }
     const start = total ? accumulated / total * 100 : 0
     accumulated += value
     const end = total ? accumulated / total * 100 : 100
@@ -544,7 +588,29 @@ function MonitoringLocalOnlyNotice() {
 
 function LocalMonitoringDirectoryPage() {
   const { devices, loading, error, refresh } = useMonitoringDirectory()
+  const location = useLocation()
   const [access, setAccess] = useState({ loading: true, authenticated: false, error: '' })
+  const [deviceSearch, setDeviceSearch] = useState('')
+  const [deviceLab, setDeviceLab] = useState('')
+  const [deviceOs, setDeviceOs] = useState('')
+  const [deviceConnection, setDeviceConnection] = useState('')
+  const [deviceOrder, setDeviceOrder] = useState('date-newest')
+  const [deleteNotice, setDeleteNotice] = useState('')
+  const labOptions = [...new Set(devices.map((device) => device.lab_name))].sort()
+  const osOptions = [...new Set(devices.map((device) => device.operating_system).filter(Boolean))].sort()
+  const filteredDevices = sortMonitoringDevices(devices.filter((device) => {
+    const query = deviceSearch.trim().toLowerCase()
+    return (!query || `${device.pc_code} ${device.display_name || ''} ${device.lab_name}`.toLowerCase().includes(query))
+      && (!deviceLab || device.lab_name === deviceLab)
+      && (!deviceOs || device.operating_system === deviceOs)
+      && (!deviceConnection || device.connection_status === deviceConnection)
+  }), deviceOrder)
+  const deviceStats = {
+    online: devices.filter((device) => device.connection_status === 'online').length,
+    offline: devices.filter((device) => device.connection_status === 'offline').length,
+    awaiting: devices.filter((device) => device.awaiting_first_connection).length,
+    attention: devices.filter((device) => ['attention', 'critical'].includes(device.diagnostic_status)).length,
+  }
   const checkAccess = useCallback(async ({ quiet = false } = {}) => {
     if (!quiet) setAccess((current) => ({ ...current, loading: true, error: '' }))
     try {
@@ -559,6 +625,17 @@ function LocalMonitoringDirectoryPage() {
     const timer = window.setInterval(() => checkAccess({ quiet: true }), 30000)
     return () => window.clearInterval(timer)
   }, [checkAccess])
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined
+    const channel = new BroadcastChannel('labnexus-monitoring-session')
+    channel.onmessage = (event) => {
+      if (event.data?.type === 'device_deleted') {
+        setDeleteNotice(event.data.message || 'A device was removed from the active registry. Historical records were kept.')
+        refresh({ quiet: true })
+      }
+    }
+    return () => channel.close()
+  }, [refresh])
   const logout = async () => {
     try {
       await deleteMonitoringSession()
@@ -573,21 +650,41 @@ function LocalMonitoringDirectoryPage() {
     }
   }
   return <>
-    <PageHeading eyebrow="AUTHORIZED LOCAL PILOT" title="Computer monitoring" description="Registered real devices remain listed whether their agents are online or offline. Authenticate once to access device diagnostics across this browser session." />
+    <PageHeading eyebrow="AUTHORIZED LOCAL PILOT" title="Computer monitoring" description="Registered real devices remain listed whether their agents are online or offline. Authenticate once to access device diagnostics across this browser session." action={access.authenticated ? <MonitoringDeviceOnboarding refresh={refresh} /> : <span className="monitoring-auth-hint">Verify monitoring access to register devices</span>} />
+    {deleteNotice && <p className="monitoring-delete-success" role="status">{deleteNotice}</p>}
+    {location.state?.monitoringNotice && <p className="monitoring-delete-success" role="status">{location.state.monitoringNotice}</p>}
     <div className="monitoring-access-status" aria-live="polite"><span><Icon name="shield" size={16} /> Monitoring access: <strong>{access.loading ? 'Checking…' : access.authenticated ? 'Configured' : 'Not configured'}</strong></span>{access.authenticated && <button className="button button--quiet" onClick={logout}>Lock monitoring</button>}</div>
     {access.error && <ErrorState error={access.error} retry={() => checkAccess()} />}
     {error && <ErrorState error={devices.length ? `${error} Previously loaded registrations are still shown.` : error} retry={() => refresh()} />}
     {loading && devices.length === 0 && <LoadingState label="Loading registered monitoring devices…" />}
-    {!loading && !error && devices.length === 0 && <GlassPanel><EmptyState title="No monitoring devices registered" detail="Provision a real computer with the authorized backend registration command. An agent cannot register itself." /></GlassPanel>}
-    {devices.length > 0 && <div className="monitoring-directory" aria-label="Registered monitoring devices">
-      {devices.map((device) => <Link className="monitoring-directory-card glass" to={`/monitoring/${device.computer_id}`} key={device.computer_id}>
-        <span className="monitoring-directory-card__icon"><Icon name="laptop" size={22} /></span>
-        <span className="monitoring-directory-card__identity"><strong>{device.pc_code}</strong><small>{device.lab_name}{device.operating_system ? ` · ${device.operating_system}` : ''}</small>{device.awaiting_first_connection && <small className="monitoring-directory-card__note">Awaiting first connection</small>}</span>
-        <span className={`monitoring-connection monitoring-connection--${device.connection_status}`} role="status"><i aria-hidden="true" />{device.connection_status}</span>
-        <Icon name="chevron-right" size={18} />
-      </Link>)}
-    </div>}
-    <GlassPanel className="monitoring-registration-note"><strong>Adding a device</strong><p>Registration and agent credentials are provisioned by an authorized administrator from the backend. The directory never displays agent credentials. See the Monitoring Agent Guide for the registration command.</p></GlassPanel>
+    {devices.length > 0 && <>
+      <div className="monitoring-device-stats" aria-label="Monitoring device summary">
+        <div><strong>{devices.length}</strong><span>Registered</span></div><div><strong>{deviceStats.online}</strong><span>Online</span></div><div><strong>{deviceStats.offline}</strong><span>Offline</span></div><div><strong>{deviceStats.awaiting}</strong><span>Awaiting first heartbeat</span></div><div><strong>{deviceStats.attention}</strong><span>Attention or critical health</span></div>
+      </div>
+      <div className="monitoring-device-filters" aria-label="Filter registered devices">
+        <label className="monitoring-device-search"><span className="sr-only">Search devices</span><Icon name="search" size={16} /><input value={deviceSearch} onChange={(event) => setDeviceSearch(event.target.value)} placeholder="Search devices or laboratories" /></label>
+        <label><span className="sr-only">Filter by laboratory</span><select value={deviceLab} onChange={(event) => setDeviceLab(event.target.value)}><option value="">All laboratories</option>{labOptions.map((lab) => <option key={lab}>{lab}</option>)}</select></label>
+        <label><span className="sr-only">Filter by operating system</span><select value={deviceOs} onChange={(event) => setDeviceOs(event.target.value)}><option value="">All operating systems</option>{osOptions.map((os) => <option key={os}>{os}</option>)}</select></label>
+        <label><span className="sr-only">Filter by connection status</span><select value={deviceConnection} onChange={(event) => setDeviceConnection(event.target.value)}><option value="">All connection states</option><option value="online">Online</option><option value="offline">Offline</option></select></label>
+        <label className="monitoring-sort-filter"><span className="sr-only">Filter / Sort registered devices</span><select value={deviceOrder} onChange={(event) => setDeviceOrder(event.target.value)} aria-label="Filter / Sort registered devices"><option value="date-newest">Date Added – Newest First</option><option value="date-oldest">Date Added – Oldest First</option><option value="name-az">Alphabetical Order – A to Z</option><option value="name-za">Alphabetical Order – Z to A</option></select></label>
+      </div>
+      <div className="monitoring-directory" aria-label="Registered monitoring devices">
+        {filteredDevices.map((device) => <div className="monitoring-directory-card glass" key={device.computer_id}>
+          <span className="monitoring-directory-card__icon"><Icon name="laptop" size={22} /></span>
+          <div className="monitoring-directory-card__content">
+            <Link className="monitoring-directory-card__name" to={`/monitoring/${device.computer_id}`}><strong>{device.display_name || device.pc_code}</strong></Link>
+            <Link className="monitoring-directory-card__link" to={`/monitoring/${device.computer_id}`}>
+              <span className="monitoring-directory-card__identity"><small>{device.pc_code} · {device.lab_name}{device.operating_system ? ` · ${device.operating_system}` : ''}</small>{device.credential_status === 'deactivated' ? <small className="monitoring-directory-card__note">Monitoring deactivated</small> : device.awaiting_first_connection ? <small className="monitoring-directory-card__note">Awaiting first heartbeat</small> : <small>Last heartbeat: {device.last_seen_at ? new Date(device.last_seen_at).toLocaleString() : 'Never reported'}</small>}<small>Agent: {device.credential_status === 'active' ? 'Credential active' : device.credential_status === 'awaiting_enrollment' ? 'Setup awaiting first connection' : device.credential_status === 'enrollment_expired' ? 'Setup package expired' : device.credential_status === 'deactivated' ? 'Device deactivated' : 'Credential revoked'}</small></span>
+              <span className={`monitoring-connection monitoring-connection--${device.connection_status}`} role="status"><i aria-hidden="true" />{device.connection_status}</span>
+              <span className="monitoring-directory-card__health"><small>Recorded health</small><StatusPill value={device.diagnostic_status} /><small>{device.diagnostic_data_state === 'stale' ? 'Diagnostics stale' : device.diagnostic_data_state === 'unavailable' ? 'No diagnostics received' : 'Recent diagnostics'}</small></span><Icon name="chevron-right" size={18} />
+            </Link>
+          </div>
+        </div>)}
+        {filteredDevices.length === 0 && <GlassPanel><EmptyState title="No matching devices" detail="Adjust the search or filters to view registered computers." /></GlassPanel>}
+      </div>
+    </>}
+    {!loading && !error && devices.length === 0 && <GlassPanel><EmptyState title="No monitoring devices registered" detail="Use Add device to register an existing real computer or prepare a new device. Secure LAN monitoring must be enabled before a setup package can be issued." /></GlassPanel>}
+    <GlassPanel className="monitoring-registration-note"><strong>Guided setup</strong><p>Register a computer, download its short-lived private setup package, install the read-only agent on that computer, and wait for its authenticated heartbeat. Real device records are separate from fictional demo data.</p></GlassPanel>
     <p className="monitoring-updated">Registry and connection status refresh every 30 seconds. Connection status uses the configured authenticated heartbeat timeout; it is separate from diagnostic health.</p>
   </>
 }
@@ -596,7 +693,7 @@ function MonitoringComputerPanel({ computer }) {
   const online = connectionState(computer) === 'connected'
   return <GlassPanel className="monitoring-device">
     <header className="monitoring-device__header">
-      <div className="monitoring-device__identity"><span className="monitoring-device__icon"><Icon name="laptop" size={25} /></span><div><p className="panel-kicker">REGISTERED COMPUTER</p><h2>{computer.pc_code}</h2><p>{computer.lab_name} · {computer.operating_system || 'Operating system not reported'}</p></div></div>
+      <div className="monitoring-device__identity"><span className="monitoring-device__icon"><Icon name="laptop" size={25} /></span><div><p className="panel-kicker">REGISTERED COMPUTER</p><h2>{computer.display_name || computer.pc_code}</h2><p>{computer.pc_code} · {computer.lab_name} · {computer.operating_system || 'Operating system not reported'}</p>{computer.description && <p>{computer.description}</p>}</div></div>
       <div className="monitoring-device__states"><span className={`monitoring-connection monitoring-connection--${online ? 'online' : 'offline'}`} role="status"><i aria-hidden="true" />{online ? 'Online' : 'Offline'}</span><span className="monitoring-device__health"><small>Recorded health</small><StatusPill value={computer.status} /></span></div>
     </header>
     <MonitoringResourceVisuals computer={computer} />
@@ -610,6 +707,39 @@ function MonitoringComputerPanel({ computer }) {
     <div className="monitoring-device__timestamps"><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never reported'}</strong></span><span><small>Latest diagnostic received</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div>
     <p className="monitoring-updated">{online ? 'Current readings refresh every 30 seconds.' : 'Device is offline; any previous readings are historical.'} Status retrieved {new Date(computer.generated_at || Date.now()).toLocaleString()}.</p>
   </GlassPanel>
+}
+
+function MonitoringCredentialManagement({ device, refresh, onRevoked, onDeleted }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [form, setForm] = useState({ display_name: device.display_name || '', operating_system: device.operating_system || '', description: device.description || '' })
+  useEffect(() => setForm({ display_name: device.display_name || '', operating_system: device.operating_system || '', description: device.description || '' }), [device.computer_id, device.display_name, device.operating_system, device.description])
+  const saveMetadata = async (event) => {
+    event.preventDefault(); setError(''); setMessage(''); setBusy(true)
+    try {
+      await updateMonitoringDevice(device.computer_id, { display_name: form.display_name || null, operating_system: form.operating_system || null, description: form.description || null })
+      await refresh(); setMessage('Device details saved.')
+    } catch (failure) { setError(failure.message) } finally { setBusy(false) }
+  }
+  const manage = async () => {
+    setError(''); setMessage(''); setBusy(true)
+    try {
+      if (device.credential_status === 'active') {
+        if (!window.confirm(`Revoke this agent credential for ${device.pc_code}? Its history will remain in LabNexus, but the device will stop sending observations.`)) return
+        await revokeMonitoringDevice(device.computer_id)
+        await refresh()
+        onRevoked()
+      } else {
+        if (device.credential_status === 'awaiting_enrollment' && !window.confirm(`Create a fresh one-use setup package for ${device.pc_code}? Any previous package will stop working.`)) return
+        if (['revoked', 'deactivated'].includes(device.credential_status) && !window.confirm(`Reprovision ${device.pc_code} with a new device credential? This does not affect its stored history.`)) return
+        await downloadExistingAgentSetup(device.computer_id, device.pc_code)
+        await refresh()
+        setMessage('The private one-use setup package was downloaded. Move it only to this registered computer.')
+      }
+    } catch (failure) { setError(failure.message) } finally { setBusy(false) }
+  }
+  return <GlassPanel className="monitoring-credential-management"><div><p className="panel-kicker">DEVICE MANAGEMENT</p><strong>{device.credential_status === 'active' ? 'Agent credential active' : device.credential_status === 'awaiting_enrollment' ? 'Awaiting agent enrollment' : device.credential_status === 'enrollment_expired' ? 'Setup package expired' : device.credential_status === 'deactivated' ? 'Device deactivated' : 'Agent credential revoked or unavailable'}</strong><p>Deactivation revokes agent access and stops new reports. Existing diagnostics, faults, repairs and knowledge provenance remain stored.</p></div><form className="monitoring-device-edit" onSubmit={saveMetadata}><label>Display name<input maxLength={120} value={form.display_name} onChange={(event) => setForm({ ...form, display_name: event.target.value })} /></label><label>Operating system<input maxLength={160} value={form.operating_system} onChange={(event) => setForm({ ...form, operating_system: event.target.value })} placeholder="e.g. macOS 15" /></label><label>Description<textarea maxLength={1000} rows={2} value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><button className="button button--quiet" disabled={busy}>Save device details</button></form><div className="monitoring-credential-management__actions"><button className={device.credential_status === 'active' ? 'button button--danger' : 'button button--primary'} onClick={manage} disabled={busy}>{busy ? 'Working…' : device.credential_status === 'active' ? 'Deactivate device and revoke agent' : 'Download Agent Setup'}</button><DeleteMonitoringDeviceButton device={device} onDeleted={onDeleted} /></div>{error && <p role="alert" className="monitoring-onboarding__error">{error}</p>}{message && <p role="status" className="monitoring-credential-management__message">{message}</p>}</GlassPanel>
 }
 
 function MonitoringComputerPage() {
@@ -665,7 +795,7 @@ function LocalMonitoringComputerPage() {
     return () => { controller.abort(); requestController.current?.abort() }
   }, [computerId, loadAuthorizedDetails])
   useEffect(() => {
-    if (!authenticated || !computer) return undefined
+    if (!authenticated || !computer || computer.monitoring_enabled === false) return undefined
     const timer = window.setInterval(() => loadAuthorizedDetails({ background: true }), 30000)
     return () => { window.clearInterval(timer); requestController.current?.abort() }
   }, [authenticated, computer, loadAuthorizedDetails])
@@ -677,10 +807,14 @@ function LocalMonitoringComputerPage() {
       if (event.data?.type === 'logged_out') {
         requestController.current?.abort()
         dispatch({ type: 'session_expired' })
+      } else if (event.data?.type === 'device_deleted' && String(event.data.computer_id) === String(computerId)) {
+        requestController.current?.abort()
+        dispatch({ type: 'device_changed' })
+        navigate('/monitoring', { state: { monitoringNotice: event.data.message || 'This device was removed from the active registry. Historical records were kept.' } })
       }
     }
     return () => channel.close()
-  }, [])
+  }, [computerId, navigate])
 
   const verifyAndLoad = async () => {
     if (!token.trim()) { dispatch({ type: 'configure_failed', message: 'Enter the locally configured monitoring operator token.' }); return }
@@ -724,8 +858,9 @@ function LocalMonitoringComputerPage() {
     {directory.loading && !selected && <LoadingState label="Loading registered computer…" />}
     {!directory.loading && !directory.error && !selected && <GlassPanel><EmptyState title="Registered computer not found" detail="This computer is not present in the local monitoring registry. No other device was selected." /></GlassPanel>}
     {selected && <>
-      <PageHeading eyebrow={selected.lab_name} title={selected.pc_code} description={`${selected.operating_system || 'Operating system not reported'} · ${authenticated ? 'Authorized monitoring session.' : 'Device diagnostics require operator verification.'}`} action={<span className={`monitoring-connection monitoring-connection--${selected.connection_status}`} role="status"><i aria-hidden="true" />{selected.connection_status}</span>} />
+      <PageHeading eyebrow={selected.lab_name} title={selected.display_name || selected.pc_code} description={`${selected.pc_code} · ${selected.operating_system || 'Operating system not reported'} · ${authenticated ? 'Authorized monitoring session.' : 'Device diagnostics require operator verification.'}`} action={<span className={`monitoring-connection monitoring-connection--${selected.connection_status}`} role="status"><i aria-hidden="true" />{selected.connection_status}</span>} />
       {authenticated && <><div className="monitoring-detail-actions"><span className="security-note"><Icon name="shield" size={15} /> Persistent operator session · details refresh every 30 seconds</span><button className="button button--quiet" onClick={lockMonitoring}>Lock monitoring</button></div>{error && <p className="helper-note" role="status">{error}</p>}{computer ? <MonitoringComputerPanel computer={computer} /> : loading ? <LoadingState label="Loading authorized computer diagnostics…" /> : null}</>}
+      {authenticated && computer && <MonitoringCredentialManagement device={{ ...selected, ...computer }} refresh={directory.refresh} onRevoked={backToDevices} onDeleted={async (deleted) => { const message = `${deleted.display_name || deleted.pc_code} was removed from the active device registry. Historical records were kept.`; requestController.current?.abort(); dispatch({ type: 'device_changed' }); announceMonitoringDeviceDeletion(deleted, message); await directory.refresh(); navigate('/monitoring', { state: { monitoringNotice: message } }) }} />}
       {!authenticated && !sessionChecked && <LoadingState label="Checking monitoring access…" />}
       {!authenticated && sessionChecked && <GlassPanel className="monitoring-device-access"><div><p className="panel-kicker">OPERATOR VERIFICATION</p><h2>Configure monitoring access</h2><p>Registration proves that this device is part of the local directory. Enter the installation-level operator token once to create a persistent, expiring browser session. The device agent token is not used here.</p><form onSubmit={(event) => { event.preventDefault(); verifyAndLoad() }} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => dispatch({ type: 'token_changed', token: event.target.value })} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Verifying…' : 'Configure'}</button></form>{error && <ErrorState error={error} retry={() => verifyAndLoad()} />}</div></GlassPanel>}
     </>}
@@ -736,16 +871,18 @@ function NotFoundPage() { return <GlassPanel className="not-found"><span classNa
 
 export default function App() {
   const [health, setHealth] = useState({ state: 'connecting', label: 'Connecting', detail: 'Checking the LabNexus API…' })
+  const [theme, setTheme] = useState(getInitialTheme)
   const [users, setUsers] = useState([])
   const [actor, setActorState] = useState(() => {
     if (isPublicDemo) return null
     try { return JSON.parse(localStorage.getItem('labnexus-demo-actor') || 'null') } catch { return null }
   })
   const setActor = (nextActor) => { if (isPublicDemo) return; setActorState(nextActor); if (nextActor) localStorage.setItem('labnexus-demo-actor', JSON.stringify(nextActor)); else localStorage.removeItem('labnexus-demo-actor') }
+  useLayoutEffect(() => { applyTheme(theme) }, [theme])
   const refreshHealth = useCallback(() => getHealth().then(setHealth), [])
   useEffect(() => { refreshHealth(); const timer = window.setInterval(refreshHealth, 60000); return () => window.clearInterval(timer) }, [refreshHealth])
   useEffect(() => { requestJson('/api/users?limit=100').then((data) => { setUsers(data.items); if (actor && !data.items.some((user) => user.id === actor.id)) setActorState(null) }).catch(() => setUsers([])) }, [])
-  return <AppShell health={health} actor={actor} users={users} setActor={setActor}><Routes>
+  return <AppShell health={health} actor={actor} users={users} setActor={setActor} theme={theme} onThemeToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}><Routes>
     <Route path="/" element={<DashboardPage />} />
     <Route path="/assistant" element={<AssistantPage actor={actor} />} />
     <Route path="/labs" element={<LaboratoriesPage />} />

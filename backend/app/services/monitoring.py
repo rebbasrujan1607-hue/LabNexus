@@ -12,11 +12,11 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings, get_settings
-from app.models import AgentCredential, Computer, Diagnostic, Laboratory, MonitoringOperatorSession
+from app.models import AgentCredential, AgentEnrollment, Computer, Diagnostic, Laboratory, MonitoringOperatorSession
 from app.models.base import utc_now
 
 MONITORING_SESSION_COOKIE = "labnexus_monitoring_session"
@@ -36,7 +36,7 @@ def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
     if not token:
         raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
     credential = db.scalar(select(AgentCredential).where(AgentCredential.token_hash == token_digest(token)))
-    if credential is None or not credential.is_active or credential.computer.is_demo:
+    if credential is None or not credential.is_active or credential.computer.is_demo or credential.computer.deleted_at is not None or not credential.computer.monitoring_enabled:
         raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
     return credential
 
@@ -161,7 +161,12 @@ def require_local_device_directory(request, settings: Settings) -> None:
             "code": "monitoring_directory_disabled",
             "message": "The registered-device directory is available only in the local monitoring installation.",
         })
-    if request.url.hostname not in {"localhost", "127.0.0.1", "::1", "testserver"}:
+    allowed_hosts = {"localhost", "127.0.0.1", "::1", "testserver"}
+    if settings.monitoring_lan_enabled and settings.monitoring_lan_address:
+        allowed_hosts.add(settings.monitoring_lan_address)
+    if settings.monitoring_lan_enabled and settings.monitoring_lan_server_hostname:
+        allowed_hosts.add(settings.monitoring_lan_server_hostname.lower().rstrip("."))
+    if request.url.hostname not in allowed_hosts:
         raise HTTPException(status_code=403, detail={
             "code": "monitoring_directory_local_only",
             "message": "The registered-device directory is available only through the local LabNexus application.",
@@ -174,6 +179,12 @@ def require_local_device_directory(request, settings: Settings) -> None:
         peer_address = None
     if peer_address and peer_address.is_loopback:
         return
+    try:
+        selected_interface = ip_address(settings.monitoring_lan_address) if settings.monitoring_lan_enabled and settings.monitoring_lan_address else None
+    except (AddressValueError, ValueError):
+        selected_interface = None
+    if peer_address and selected_interface and peer_address == selected_interface:
+        return
 
     # In Compose the request peer is the private frontend proxy container. Nginx
     # overwrites X-Real-IP with its socket peer; accepting only a private forwarded
@@ -184,23 +195,70 @@ def require_local_device_directory(request, settings: Settings) -> None:
         forwarded_address = ip_address(forwarded)
     except (AddressValueError, ValueError):
         forwarded_address = None
-    if not (peer_address and peer_address.is_private and forwarded_address and (forwarded_address.is_private or forwarded_address.is_loopback)):
+    # Only the existing local reverse proxy path may assert loopback when the
+    # backend is not exposed on a selected LAN interface. In LAN mode an
+    # arbitrary peer can supply X-Real-IP, so only socket-level loopback or the
+    # configured central interface is trusted above.
+    trusted_forwarded_client = bool(
+        not settings.monitoring_lan_enabled and peer_address and peer_address.is_private
+        and forwarded_address and (forwarded_address.is_private or forwarded_address.is_loopback)
+    )
+    if not trusted_forwarded_client:
         raise HTTPException(status_code=403, detail={
             "code": "monitoring_directory_local_only",
             "message": "The registered-device directory is available only through the local LabNexus application.",
         })
 
 
+def require_agent_transport(request, settings: Settings) -> None:
+    """Permit loopback agent calls or verified HTTPS via the configured LAN listener."""
+    peer = request.client.host if request.client else ""
+    try:
+        peer_address = ip_address(peer)
+    except (AddressValueError, ValueError):
+        peer_address = None
+    if peer_address and peer_address.is_loopback:
+        return
+    try:
+        selected_interface = ip_address(settings.monitoring_lan_address) if settings.monitoring_lan_enabled and settings.monitoring_lan_address else None
+    except (AddressValueError, ValueError):
+        selected_interface = None
+    if peer_address and selected_interface and peer_address == selected_interface:
+        return
+    if not settings.monitoring_lan_enabled or request.url.scheme != "https":
+        raise HTTPException(status_code=403, detail={"code": "agent_transport_denied", "message": "Remote monitoring agents require explicitly enabled LAN monitoring and verified HTTPS."})
+
+
 def registered_monitoring_computers(db: Session) -> list[Computer]:
-    """Return explicitly provisioned non-demo devices, including inactive credentials for registry continuity."""
+    """Return provisioned non-demo devices, including pending enrollment and revoked credentials."""
+    has_credential = select(AgentCredential.id).where(AgentCredential.computer_id == Computer.id).exists()
+    has_enrollment = select(AgentEnrollment.id).where(AgentEnrollment.computer_id == Computer.id).exists()
     return list(db.scalars(
         select(Computer)
-        .join(AgentCredential, AgentCredential.computer_id == Computer.id)
         .join(Laboratory, Laboratory.id == Computer.lab_id)
-        .where(Computer.is_demo.is_(False), Laboratory.is_demo.is_(False))
+        .where(Computer.is_demo.is_(False), Computer.deleted_at.is_(None), Laboratory.is_demo.is_(False), or_(has_credential, has_enrollment))
         .options(joinedload(Computer.lab))
         .order_by(Computer.pc_code, Laboratory.name, Computer.id)
     ).unique().all())
+
+
+def device_credential_status(db: Session, computer: Computer, now=None) -> str:
+    now = now or utc_now()
+    if computer.deleted_at is not None:
+        return "deleted"
+    if not computer.monitoring_enabled:
+        return "deactivated"
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
+    if credential is not None:
+        return "active" if credential.is_active else "revoked"
+    enrollment = db.scalar(
+        select(AgentEnrollment).where(
+            AgentEnrollment.computer_id == computer.id,
+        ).order_by(AgentEnrollment.created_at.desc())
+    )
+    if enrollment is None or enrollment.consumed_at is not None or enrollment.revoked_at is not None:
+        return "revoked"
+    return "awaiting_enrollment" if enrollment.expires_at > now else "enrollment_expired"
 
 
 def latest_diagnostics(db: Session, computer_id: int, *, max_age_seconds: int | None) -> list[Diagnostic]:

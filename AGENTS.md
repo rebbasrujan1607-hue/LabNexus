@@ -20,7 +20,7 @@
 ## Coding and architecture conventions
 
 - Frontend: React with JavaScript, Vite, Tailwind CSS and React Router. Use reusable components and a centralized API service; never put backend secrets in browser code.
-- Frontend design: use the LabNexus glassmorphism tokens in `frontend/src/index.css` (Deep Navy `#101B35`, Nexus Purple `#7957E8`, Electric Blue `#528DFF`, Soft Lavender `#E8E0FF`, Ice Blue `#DDEEFF`, Frosted White `#F8FAFF`). Keep glass surfaces readable, provide a non-backdrop-filter fallback, honor reduced motion, and preserve keyboard focus indicators. Dashboard data must come from APIs; never hardcode live-looking figures.
+- Frontend design: preserve the approved light glassmorphism design using the LabNexus tokens in `frontend/src/index.css` (Deep Navy `#101B35`, Nexus Purple `#7957E8`, Electric Blue `#528DFF`, Soft Lavender `#E8E0FF`, Ice Blue `#DDEEFF`, Frosted White `#F8FAFF`), and keep the accessible charcoal-and-teal dark theme consistent across pages. Theme preference is controlled by the header toggle and `html[data-theme]`; retain the original light appearance, persistent preference, system-preference first visit, readable glass surfaces, non-backdrop-filter fallbacks, reduced-motion support and keyboard focus indicators. Dashboard data must come from APIs; never hardcode live-looking figures.
 - Backend: FastAPI with Pydantic schemas/settings and SQLAlchemy. Keep configuration, database lifecycle, routes and business services separated as the codebase grows.
 - Database: persistent SQLite for the MVP, with portable SQLAlchemy models. Enable SQLite foreign-key enforcement and use managed sessions/connections.
 - Use REST APIs with request validation, meaningful HTTP status codes, and consistent, non-sensitive error responses.

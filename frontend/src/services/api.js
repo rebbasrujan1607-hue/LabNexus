@@ -75,6 +75,34 @@ export const createVoiceFault = (actorId, payload) => requestJson('/api/faults',
 export const createVoiceRepair = (actorId, payload) => requestJson('/api/repairs', { method: 'POST', actorId, body: payload })
 export const verifyVoiceRepair = (actorId, repairId, payload) => requestJson(`/api/repairs/${repairId}/verify`, { method: 'POST', actorId, body: payload })
 export const getRegisteredMonitoringDevices = ({ signal } = {}) => requestJson('/api/monitoring/devices', { signal })
+export const getMonitoringLabs = ({ signal } = {}) => requestJson('/api/monitoring/labs', { signal })
+export const getEligibleMonitoringComputers = ({ signal } = {}) => requestJson('/api/monitoring/eligible-computers', { signal })
+async function requestMonitoringPackage(path, body) {
+  let response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: 'POST',
+      headers: { Accept: 'application/zip', 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    })
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : 'Could not connect to the local monitoring service.')
+  }
+  if (!response.ok) {
+    let payload = {}
+    try { payload = await response.json() } catch { /* retain safe generic response */ }
+    const failure = new Error(String(payload?.detail?.message || payload?.error?.message || payload?.detail || `The API returned HTTP ${response.status}.`))
+    failure.status = response.status
+    throw failure
+  }
+  return { blob: await response.blob(), computerId: response.headers.get('X-LabNexus-Computer-Id'), serverUrl: response.headers.get('X-LabNexus-Server-URL') }
+}
+export const provisionMonitoringDevice = (payload) => requestMonitoringPackage('/api/monitoring/devices', payload)
+export const downloadMonitoringSetup = (computerId, confirm = true) => requestMonitoringPackage(`/api/monitoring/devices/${computerId}/setup`, { confirm })
+export const revokeMonitoringDevice = (computerId) => requestJson(`/api/monitoring/devices/${computerId}/revoke`, { method: 'POST', body: { confirm: true } })
+export const deleteMonitoringDevice = (computerId) => requestJson(`/api/monitoring/devices/${computerId}`, { method: 'DELETE', body: { confirm: true } })
+export const updateMonitoringDevice = (computerId, body) => requestJson(`/api/monitoring/devices/${computerId}`, { method: 'PATCH', body })
 export const createMonitoringSession = (operatorToken, { signal } = {}) => requestJson('/api/monitoring/session', { method: 'POST', body: { operator_token: operatorToken }, signal })
 export const getMonitoringSession = ({ signal } = {}) => requestJson('/api/monitoring/session', { signal })
 export const deleteMonitoringSession = () => requestJson('/api/monitoring/session', { method: 'DELETE' })

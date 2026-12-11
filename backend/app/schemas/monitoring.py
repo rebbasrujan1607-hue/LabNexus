@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Literal
+import re
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 
@@ -70,6 +71,9 @@ class MonitoringDiagnostic(APIModel):
 class MonitoringComputer(APIModel):
     computer_id: int
     pc_code: str
+    display_name: str | None = None
+    description: str | None = None
+    monitoring_enabled: bool = True
     lab_name: str
     operating_system: str | None
     status: str
@@ -93,8 +97,15 @@ class RegisteredMonitoringDevice(APIModel):
     pc_code: str
     lab_name: str
     operating_system: str | None
+    display_name: str | None = None
+    created_at: datetime
     connection_status: Literal["online", "offline"]
     awaiting_first_connection: bool
+    diagnostic_status: Literal["healthy", "attention", "critical", "offline", "unchecked"]
+    diagnostic_data_state: Literal["current", "stale", "unavailable"] = "unavailable"
+    last_seen_at: datetime | None = None
+    credential_status: Literal["active", "awaiting_enrollment", "enrollment_expired", "revoked", "deactivated"]
+    monitoring_enabled: bool = True
 
 
 class RegisteredMonitoringDirectory(APIModel):
@@ -110,3 +121,92 @@ class MonitoringSessionCreate(APIModel):
 class MonitoringSessionStatus(APIModel):
     authenticated: bool
     expires_at: datetime | None = None
+
+
+class MonitoringOperatorLab(APIModel):
+    id: int
+    lab_code: str
+    name: str
+    location: str
+
+
+class MonitoringOperatorLabPage(APIModel):
+    items: list[MonitoringOperatorLab]
+
+
+class EligibleMonitoringComputer(APIModel):
+    computer_id: int
+    pc_code: str
+    display_name: str | None
+    lab_id: int
+    lab_name: str
+    operating_system: str | None
+    credential_status: Literal["available", "revoked", "deactivated", "deleted"]
+
+
+class EligibleMonitoringComputerPage(APIModel):
+    items: list[EligibleMonitoringComputer]
+
+
+class MonitoringDeviceProvisionRequest(APIModel):
+    existing_computer_id: int | None = Field(default=None, gt=0)
+    lab_id: int | None = Field(default=None, gt=0)
+    pc_code: str | None = Field(default=None, min_length=1, max_length=32)
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    operating_system: Literal["Windows", "macOS", "Linux"] | None = None
+    description: str | None = Field(default=None, max_length=1000)
+    check_interval_seconds: int = Field(default=60, ge=10, le=3600)
+    confirm_reprovision: bool = False
+
+    @field_validator("pc_code")
+    @classmethod
+    def validate_pc_code(cls, value):
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", value.strip()):
+            raise ValueError("Computer code must use letters, numbers, dots, underscores, or hyphens.")
+        return value.strip() if value else value
+
+    @field_validator("display_name", "description")
+    @classmethod
+    def clean_metadata(cls, value):
+        if value is None:
+            return value
+        value = value.strip()
+        if not value:
+            return None
+        return reject_inline_credentials(value)
+
+    @model_validator(mode="after")
+    def validate_mode(self):
+        if self.existing_computer_id is None and (self.lab_id is None or not self.pc_code or not self.display_name or self.operating_system is None):
+            raise ValueError("New device registration requires laboratory, computer code, display name, and operating system.")
+        if self.existing_computer_id is not None and any((self.lab_id is not None, self.pc_code is not None, self.display_name is not None)):
+            raise ValueError("Existing-device provisioning must use existing_computer_id without new-computer fields.")
+        if self.confirm_reprovision and self.existing_computer_id is None:
+            raise ValueError("Reprovision confirmation applies only to an existing device.")
+        return self
+
+
+class AgentEnrollmentRequest(APIModel):
+    enrollment_token: SecretStr = Field(min_length=32, max_length=512)
+
+
+class DeviceRevocationRequest(APIModel):
+    confirm: Literal[True]
+
+
+class DeviceDeletionRequest(APIModel):
+    confirm: Literal[True]
+
+
+class MonitoringDeviceUpdateRequest(APIModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    operating_system: str | None = Field(default=None, max_length=160)
+    description: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("display_name", "operating_system", "description")
+    @classmethod
+    def clean_metadata(cls, value):
+        if value is None:
+            return value
+        value = value.strip()
+        return reject_inline_credentials(value) if value else None

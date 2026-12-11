@@ -15,6 +15,12 @@ def post_voice(api, text, **extra):
     return api("POST", "/api/voice/interpret", json={"text": text, **extra})
 
 
+def test_optional_ai_http_client_is_not_imported_with_voice_adapter():
+    from app.services import voice_ai
+
+    assert "httpx" not in voice_ai.__dict__
+
+
 def test_voice_status_labels_external_wispr_and_local_fallback(api):
     response = api("GET", "/api/voice/status")
     assert response.status_code == 200

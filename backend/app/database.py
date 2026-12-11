@@ -73,6 +73,9 @@ def initialize_database(database_engine: Engine = engine, *, demo_mode: bool = F
 
     with _DATABASE_INITIALIZATION_LOCK:
         Base.metadata.create_all(bind=database_engine)
+        _add_computer_metadata_columns(database_engine)
+        _add_computer_monitoring_enabled_column(database_engine)
+        _add_computer_deleted_at_column(database_engine)
         _add_monitoring_metric_data_column(database_engine)
         _install_sqlite_integrity_triggers(database_engine)
 
@@ -82,6 +85,22 @@ def initialize_database(database_engine: Engine = engine, *, demo_mode: bool = F
             session_factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
             with session_factory() as session:
                 seed_demo_data(session)
+
+
+def _add_computer_metadata_columns(database_engine: Engine) -> None:
+    """Add optional onboarding metadata to existing populated computer tables."""
+    if "computers" not in inspect(database_engine).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(database_engine).get_columns("computers")}
+    additions = []
+    if "display_name" not in columns:
+        additions.append("ALTER TABLE computers ADD COLUMN display_name VARCHAR(120) NULL")
+    if "description" not in columns:
+        additions.append("ALTER TABLE computers ADD COLUMN description TEXT NULL")
+    if additions:
+        with database_engine.begin() as connection:
+            for statement in additions:
+                connection.exec_driver_sql(statement)
 
 
 def _add_monitoring_metric_data_column(database_engine: Engine) -> None:
@@ -296,3 +315,23 @@ def _install_sqlite_integrity_triggers(database_engine: Engine) -> None:
             connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {trigger_name}")
         for statement in statements:
             connection.exec_driver_sql(statement)
+
+
+def _add_computer_monitoring_enabled_column(database_engine: Engine) -> None:
+    """Add an operational enable flag without rebuilding or deleting existing computers."""
+    if "computers" not in inspect(database_engine).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(database_engine).get_columns("computers")}
+    if "monitoring_enabled" not in columns:
+        with database_engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE computers ADD COLUMN monitoring_enabled BOOLEAN NOT NULL DEFAULT 1")
+
+
+def _add_computer_deleted_at_column(database_engine: Engine) -> None:
+    """Add a soft-deletion timestamp while preserving historical foreign-key records."""
+    if "computers" not in inspect(database_engine).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(database_engine).get_columns("computers")}
+    if "deleted_at" not in columns:
+        with database_engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE computers ADD COLUMN deleted_at DATETIME NULL")

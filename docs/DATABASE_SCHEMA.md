@@ -4,7 +4,7 @@
 
 LabNexus uses SQLAlchemy ORM models with SQLite in the MVP. A shared declarative base applies deterministic constraint/index naming. The existing configured engine is reused, SQLite foreign keys are enabled on every connection, and `SessionLocal` provides managed ORM sessions.
 
-At application lifespan startup, `initialize_database` imports all model classes and runs `Base.metadata.create_all`. It creates missing tables and does not delete records. `create_all` is **not a schema migration mechanism**: it does not change existing table definitions. A migration tool and explicit migration scripts are required before applying future schema changes to populated databases.
+At application lifespan startup, `initialize_database` imports all model classes and runs `Base.metadata.create_all`. It creates missing tables and does not delete records. `create_all` is **not a general schema migration mechanism**: it does not change existing table definitions. Small idempotent SQLite upgrades explicitly add the nullable `computers.display_name`, `computers.description`, `computers.monitoring_enabled` (with existing rows defaulted active), `computers.deleted_at`, and nullable `diagnostics.metric_data` columns when absent. Existing records are preserved; future structural changes still need reviewed migrations.
 
 `DEMO_MODE=true` (the local evaluation default) runs the transactional seed once when the reserved demo lab marker is absent. Set `DEMO_MODE=false` before starting a fresh institutional database to disable automatic sample loading. The setting never deletes sample rows already in an existing database. The explicit `python -m app.seed` command is idempotent and can be used in either mode.
 
@@ -50,12 +50,16 @@ Relationships: one lab contains multiple computers. A lab's demo label must matc
 | `lab_id` | integer | Required FK to `labs.id`, delete restricted, indexed |
 | `pc_code` | varchar(32) | Required; unique together with `lab_id` |
 | `hostname`, `operating_system` | varchar | Optional |
+| `display_name` | varchar(120) | Optional operator-facing label |
+| `description` | text | Optional, sanitized context; no secrets or personal data |
+| `monitoring_enabled` | boolean | Required, defaults true; set false to deactivate reporting without deleting history |
+| `deleted_at` | UTC datetime | Nullable operator retirement marker; retired devices leave the active monitoring registry while the computer row and all maintenance history remain |
 | `status` | varchar(24) | Required; `healthy`, `attention`, `critical`, `offline`, `unchecked`; defaults `unchecked` |
 | `last_seen_at` | UTC datetime | Nullable |
 | `is_demo` | boolean | Required, defaults false |
 | `created_at`, `updated_at` | UTC datetime | Required |
 
-Relationships: belongs to one lab; has many faults and diagnostics. The composite unique key allows `PC-01` in different labs, so callers must supply laboratory context when a code is ambiguous.
+Relationships: belongs to one lab; has many faults and diagnostics, and optionally one `agent_credentials` row plus multiple `agent_enrollments`. The composite unique key allows `PC-01` in different labs, so callers must supply laboratory context when a code is ambiguous. Deactivation revokes the credential and blocks ingestion while retaining computer, diagnostic, fault, repair, and knowledge provenance. Deletion from the active monitoring registry is a soft retirement: it sets `deleted_at`, disables monitoring, revokes the device credential and pending enrollment codes, and leaves every historical row intact. An authorized operator can intentionally reprovision the existing computer through the confirmed setup flow, which clears the marker and issues a new one-use enrollment code.
 
 ### `faults`
 
@@ -154,6 +158,8 @@ erDiagram
     LABS ||--o{ COMPUTERS : contains
     COMPUTERS ||--o{ FAULTS : experiences
     COMPUTERS ||--o{ DIAGNOSTICS : has
+    COMPUTERS ||--o| AGENT_CREDENTIALS : authenticates
+    COMPUTERS ||--o{ AGENT_ENROLLMENTS : enrolls
     FAULTS ||--o{ REPAIRS : records
     REPAIRS ||--o| KNOWLEDGE_BASE : supports
     EXAM_PROFILES {
@@ -162,6 +168,20 @@ erDiagram
         string subject
         json required_checks
         boolean is_demo
+    }
+    AGENT_CREDENTIALS {
+        int id PK
+        int computer_id FK UK
+        string token_hash UK
+        boolean is_active
+    }
+    AGENT_ENROLLMENTS {
+        int id PK
+        int computer_id FK
+        string token_hash UK
+        datetime expires_at
+        datetime consumed_at
+        datetime revoked_at
     }
 ```
 
@@ -174,7 +194,9 @@ The data includes four demo users (one admin, one lab assistant, two faculty), t
 Computer statuses and corresponding illustrative records are generated together: healthy examples have passed checks; attention examples have warnings; critical examples have a failed check; offline examples have stale unknown observations; unchecked examples have only old unknown/unsupported sample observations and no heartbeat. None of these records are physical monitoring results.
 # Agent credentials (Phase 2.7)
 
-`agent_credentials` stores one credential per registered real computer. Fields: integer primary key, unique `computer_id` foreign key to `computers` (`RESTRICT`), unique SHA-256 `token_hash`, `is_active`, `created_at`, and nullable `last_used_at`. Raw credentials are displayed once at explicit local provisioning and are never stored. SQLite insert/update triggers reject binding credentials to demo computers. The table is additive; `create_all` creates it on startup but does not migrate existing table definitions.
+`agent_credentials` stores at most one credential per registered real computer. Fields: integer primary key, unique `computer_id` foreign key to `computers` (`RESTRICT`), unique SHA-256 `token_hash`, `is_active`, `created_at`, and nullable `last_used_at`. The agent credential is returned once by a verified single-use enrollment exchange and saved only on the target computer; it is never returned in directory or ordinary management responses. SQLite insert/update triggers reject binding credentials to demo computers.
+
+`agent_enrollments` stores hashed, short-lived setup grants: integer primary key; `computer_id` foreign key (`RESTRICT`); unique indexed SHA-256 `token_hash`; `check_interval_seconds`; UTC `created_at`/`expires_at`; nullable `consumed_at`/`revoked_at`. Grants expire after 30 minutes, are consumed atomically once, and can be revoked/replaced. Only the no-store setup ZIP contains the raw grant; it contains no central operator/database/AI credential or private server key. The table is created without altering existing diagnostic records.
 
 # Monitoring operator sessions
 

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, searchSolutions, verifyVoiceRepair } from './api.js'
+import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, downloadMonitoringSetup, getAnalytics, getComputerQrCode, getEligibleMonitoringComputers, getHealth, getMonitoringLabs, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, provisionMonitoringDevice, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './api.js'
 
 function mockFetch(t, implementation) {
   const originalFetch = globalThis.fetch
@@ -139,6 +139,81 @@ test('registered monitoring directory uses its minimal unauthenticated local end
     return new Response(JSON.stringify({ items: [{ computer_id: 4, pc_code: 'DEV-MAC-01', connection_status: 'offline' }], total: 1 }), { status: 200 })
   })
   assert.equal((await getRegisteredMonitoringDevices()).items[0].pc_code, 'DEV-MAC-01')
+})
+
+test('device management reads real registration choices with same-origin cookies', async (t) => {
+  const expected = ['/api/monitoring/labs', '/api/monitoring/eligible-computers']
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, expected.shift())
+    assert.equal(options.method, 'GET')
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(options.headers.Authorization, undefined)
+    return new Response(JSON.stringify({ items: [] }), { status: 200 })
+  })
+  await getMonitoringLabs()
+  await getEligibleMonitoringComputers()
+  assert.equal(expected.length, 0)
+})
+
+test('registration and setup use same-origin session cookies and return an opaque archive', async (t) => {
+  const payload = { lab_id: 8, pc_code: 'PILOT-02', display_name: 'Pilot two', operating_system: 'macOS' }
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/devices')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(options.headers.Accept, 'application/zip')
+    assert.equal(options.headers.Authorization, undefined)
+    assert.deepEqual(JSON.parse(options.body), payload)
+    return new Response(new Blob(['private-setup-archive']), { status: 201, headers: { 'X-LabNexus-Computer-Id': '71', 'X-LabNexus-Server-URL': 'https://192.168.1.20:8000' } })
+  })
+  const result = await provisionMonitoringDevice(payload)
+  assert.equal(result.computerId, '71')
+  assert.equal(result.serverUrl, 'https://192.168.1.20:8000')
+  assert.equal(await result.blob.text(), 'private-setup-archive')
+})
+
+test('device revocation is an explicit same-origin confirmation request', async (t) => {
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/devices/71/revoke')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.credentials, 'same-origin')
+    assert.deepEqual(JSON.parse(options.body), { confirm: true })
+    return new Response(JSON.stringify({ credential_status: 'deactivated' }), { status: 200 })
+  })
+  assert.equal((await revokeMonitoringDevice(71)).credential_status, 'deactivated')
+})
+
+test('device deletion uses the authenticated same-origin DELETE endpoint', async (t) => {
+  mockFetch(t, async (url, options) => {
+    assert.equal(url, '/api/monitoring/devices/71')
+    assert.equal(options.method, 'DELETE')
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(options.headers.Authorization, undefined)
+    assert.deepEqual(JSON.parse(options.body), { confirm: true })
+    return new Response(JSON.stringify({ computer_id: 71, deleted: true }), { status: 200 })
+  })
+  assert.deepEqual(await deleteMonitoringDevice(71), { computer_id: 71, deleted: true })
+})
+
+test('replacement setup and metadata edits use protected same-origin endpoints', async (t) => {
+  const expected = [
+    ['/api/monitoring/devices/71/setup', 'POST', { confirm: true }],
+    ['/api/monitoring/devices/71', 'PATCH', { display_name: 'Bench 2', operating_system: 'macOS 15', description: 'Room 2' }],
+  ]
+  mockFetch(t, async (url, options) => {
+    const [expectedUrl, method, body] = expected.shift()
+    assert.equal(url, expectedUrl)
+    assert.equal(options.method, method)
+    assert.equal(options.credentials, 'same-origin')
+    assert.deepEqual(JSON.parse(options.body), body)
+    return method === 'POST'
+      ? new Response(new Blob(['replacement-package']), { status: 200 })
+      : new Response(JSON.stringify({ computer_id: 71, display_name: 'Bench 2' }), { status: 200 })
+  })
+  const setup = await downloadMonitoringSetup(71, true)
+  assert.equal(await setup.blob.text(), 'replacement-package')
+  assert.equal((await updateMonitoringDevice(71, { display_name: 'Bench 2', operating_system: 'macOS 15', description: 'Room 2' })).display_name, 'Bench 2')
+  assert.equal(expected.length, 0)
 })
 
 test('device-specific monitoring request sends the selected internal id and in-memory operator token', async (t) => {

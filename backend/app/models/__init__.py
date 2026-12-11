@@ -11,6 +11,7 @@ from app.models.lab import Laboratory
 from app.models.repair import Repair
 from app.models.user import User
 from app.models.monitoring_session import MonitoringOperatorSession
+from app.models.agent_enrollment import AgentEnrollment
 
 __all__ = [
     "Base",
@@ -24,4 +25,5 @@ __all__ = [
     "Repair",
     "User",
     "MonitoringOperatorSession",
+    "AgentEnrollment",
 ]

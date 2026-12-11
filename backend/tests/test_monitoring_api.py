@@ -153,11 +153,21 @@ def test_registered_directory_is_local_minimal_and_does_not_need_operator_token(
         "pc_code": computer.pc_code,
         "lab_name": computer.lab.name,
         "operating_system": None,
+        "display_name": None,
+        "created_at": computer.created_at.isoformat().replace("+00:00", "Z"),
         "connection_status": "offline",
         "awaiting_first_connection": True,
+        "diagnostic_status": "unchecked",
+        "diagnostic_data_state": "unavailable",
+        "last_seen_at": None,
+        "credential_status": "active",
+        "monitoring_enabled": True,
     }
     assert set(result["items"][0]) == {
-        "computer_id", "pc_code", "lab_name", "operating_system", "connection_status", "awaiting_first_connection"
+        "computer_id", "pc_code", "lab_name", "operating_system", "display_name",
+        "created_at",
+        "connection_status", "awaiting_first_connection", "diagnostic_status",
+        "diagnostic_data_state", "last_seen_at", "credential_status", "monitoring_enabled",
     }
     assert "diagnostics" not in result["items"][0]
     assert "hostname" not in result["items"][0]

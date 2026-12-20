@@ -345,6 +345,11 @@ def test_setup_archive_shell_scripts_parse_and_never_include_operator_secrets(tm
     with zipfile.ZipFile(BytesIO(package_bytes)) as archive:
         names = set(archive.namelist())
         assert {"Start-LabNexus.ps1", "Stop-LabNexus.ps1", "Status-LabNexus.ps1", "Uninstall-LabNexus.ps1", "Update-LabNexus-Server.ps1"} <= names
+        assert {"windows_activity.py", "Find-LabNexusProcess.ps1"} <= names
+        installer = archive.read("Install-LabNexus.ps1").decode()
+        assert "Enable extended monitoring" in installer
+        assert "Separately authorize native application icon collection" in installer
+        assert "$Config.application_icons_enabled = $true" in installer
         migration = archive.read("Update-LabNexus-Server.ps1").decode()
         assert "agent_token" in migration and "ca_bundle" in migration
         assert "$Config.server_url =" in migration

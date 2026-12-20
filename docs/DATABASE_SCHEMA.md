@@ -201,3 +201,22 @@ Computer statuses and corresponding illustrative records are generated together:
 # Monitoring operator sessions
 
 `monitoring_operator_sessions` stores persistent local browser authorization independently of agent credentials. Fields: integer primary key; unique indexed `session_id_hash` (SHA-256 of a random 256-bit session identifier); `credential_version` (fingerprint of the configured operator token); UTC `created_at`, `expires_at`, and `last_activity_at`; nullable `revoked_at`. The raw session identifier exists only in a host-only HttpOnly cookie, and the operator token is never stored. Sessions are bounded by `MONITORING_SESSION_TTL_SECONDS` (default 604800 seconds, maximum 30 days), rejected after expiration/revocation, and invalidated when the configured operator token changes or is removed. Explicit logout sets `revoked_at`. The table has no relationship to `computers`; sessions grant installation-level access, while selected computer filtering remains enforced by the monitoring route. Startup `create_all` adds this new table to existing SQLite databases without rebuilding or deleting existing rows. It is not a general schema migration framework.
+
+## Local staff and student complaints
+
+Additive tables: `staff_accounts` (password hashes and staff role),
+`staff_labs` (lab assignments), `staff_sessions` (hashed session identifiers and
+expiry), and `student_complaints` (lab/computer references, category, description,
+normalized text, status and timestamps). A partial unique index protects pending
+normalized duplicates. Students have no account or identity column in complaints.
+Existing maintenance users and records remain in place.
+
+## Advanced monitoring storage
+
+The additive `monitoring_snapshots` table stores the latest opt-in inventory and activity payload per real enrolled computer. `resource_samples` stores bounded, timestamped CPU and RAM observations with a unique computer/timestamp pair. Both reference `computers`; neither replaces the append-only `diagnostics` history. Resource samples older than 24 hours or beyond the latest 1,440 per device are pruned on ingestion. The monitoring API returns at most 120 recorded samples for a selected device.
+
+`monitoring_icons` stores validated, metadata-free 64×64 PNGs keyed by
+SHA-256. `computer_icons` grants access through a composite computer/hash
+primary key and foreign keys to the computer and icon. The tables are added
+at startup without altering existing records. Snapshots reference only hashes
+owned by the reporting device.

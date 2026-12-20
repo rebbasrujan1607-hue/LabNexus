@@ -47,6 +47,29 @@ VIDEO_CONTEXT.md
 *.swp
 .vercel
 .env*
+!.env.example
+
+# Private TLS material and developer-only Gemini replay artifacts
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.cer
+*.p12
+*.zip
+*.dump
+*.bak
+session-network.json
+network.json.invalidated
+session-network.json.invalidated
+labnexus-gemini-replay-*/
+labnexus-groq-replay-*/
+*.gemini-replay.*
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.pid
 
 # Local monitoring process state
 lab-agent/.labnexus-agent.lock

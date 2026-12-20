@@ -112,7 +112,7 @@ def create_monitoring_operator_session(db: Session, request, settings: Settings,
     return raw_session_id, session
 
 
-def validate_monitoring_operator_session(db: Session, raw_session_id: str | None, settings: Settings, *, touch: bool = False) -> MonitoringOperatorSession | None:
+def validate_monitoring_operator_session(db: Session, raw_session_id: str | None, settings: Settings, *, touch: bool = False, mark_revoked: bool = True) -> MonitoringOperatorSession | None:
     if settings.app_env.lower() in {"production", "prod"} or not settings.monitoring_operator_token or not raw_session_id:
         return None
     digest = hashlib.sha256(raw_session_id.encode("utf-8")).hexdigest()
@@ -121,7 +121,7 @@ def validate_monitoring_operator_session(db: Session, raw_session_id: str | None
         return None
     now = utc_now()
     if session.revoked_at is not None or session.expires_at <= now or not hmac.compare_digest(session.credential_version, operator_credential_version(settings.monitoring_operator_token)):
-        if session.revoked_at is None:
+        if mark_revoked and session.revoked_at is None:
             session.revoked_at = now
         return None
     if touch:

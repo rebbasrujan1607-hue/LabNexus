@@ -13,9 +13,10 @@ from app.schemas.voice import VoiceExtraction, VoiceInterpretRequest, VoiceInter
 from app.services.voice_ai import OpenAIResponsesProvider, ProviderFailure, provider_is_configured
 from app.schemas.solutions import SolutionSearchRequest
 from app.services.solution_retrieval import search_solutions, symptom_concepts, tokenize
+from app.services.voice_problem_language import informational_question, problem_text
 from app.services.exam_readiness import assess_laboratory
 
-_CODE = re.compile(r"\b(?:pc|computer|system)\s*[-#]?\s*(\d{1,3})\b", re.IGNORECASE)
+_CODE = re.compile(r"\b(?:pc|computer|system|machine)\s*[-#]?\s*(\d{1,3})\b", re.IGNORECASE)
 _GREETING_PREFIX = re.compile(r"^(?:(?:hello|hi|hey)(?:\s+labnexus)?|good\s+(?:morning|afternoon|evening))(?:[\s,!.:;-]+|$)", re.IGNORECASE)
 _HELP_ONLY = re.compile(r"^(?:what\s+can\s+you\s+do|help|help\s+me|show\s+capabilities|what\s+can\s+labnexus\s+do)[?.!\s]*$", re.IGNORECASE)
 _UNSAFE_COMMAND = re.compile(
@@ -34,32 +35,14 @@ def _strip_greeting(text: str) -> str:
 
 
 def _application_from_text(text: str) -> str | None:
-    normalized = text.casefold()
-    if re.search(r"\bmy\s*sql\b", normalized):
-        return "MySQL"
-    if re.search(r"\b(?:jdk|java)\b", normalized):
-        return "Java"
-    if re.search(r"\bjupyter(?:\s+notebook)?\b", normalized):
-        return "Jupyter"
-    if re.search(r"\bpython\b", normalized):
-        return "Python"
-    if re.search(r"\bnumpy\b", normalized):
-        return "NumPy"
-    if re.search(r"\bpandas\b", normalized):
-        return "Pandas"
-    if re.search(r"\b(?:scikit[- ]?learn|sklearn)\b", normalized):
-        return "Scikit-learn"
-    if re.search(r"\bnode(?:\.js|js)\b", normalized):
-        return "Node.js"
-    if re.search(r"\b(?:network|wi-?fi|internet)\b", normalized):
-        return "Network"
-    return None
+    from app.services.troubleshooting_scenarios import detect_application
+    return detect_application(text)
 
 
 def _has_fault_symptom(text: str) -> bool:
     symptom_patterns = (
-        r"\bnot\s+opening\b", r"\bnot\s+open(?:ing)?\b", r"\b(?:does not|doesn't|won't|cannot|can't|will not)\s+(?:open|start|launch|work|connect|respond)\b",
-        r"\bfail(?:s|ed|ing)?\s+to\s+(?:open|start|launch|connect|respond)\b", r"\bnot\s+working\b", r"\bnot\s+responding\b",
+        r"\bnot\s+opening\b", r"\bnot\s+open(?:ing)?\b", r"\b(?:does not|doesn't|won't|cannot|can't|will not)\s+(?:open|start|launch|work|connect|respond|recogni[sz]e|detect)\b",
+        r"\bfail(?:s|ed|ing)?\s+to\s+(?:open|start|launch|run|connect|respond)\b", r"\bnot\s+(?:working|responding|starting|launching|detected)\b",
         r"\b(?:crash(?:es|ed|ing)?|closes? unexpectedly|keeps? closing|service stopped|connection refused|authentication failure|module not found|package missing|not installed|missing|command not (?:found|recognized|recognised))\b",
         r"\b(?:restarts?|shuts? down|powers? off|deletes? files?)\s+automatically\b", r"\b(?:avvatledu|avvatle|dorakatledu|panicheyatledu)\b",
         r"\b(?:issue|problem|fault|error)\s+(?:with|on|in)\b", r"\b(?:report|log)\s+(?:a\s+)?(?:fault|issue|problem)\b",
@@ -118,9 +101,10 @@ def local_extract(text: str) -> VoiceExtraction:
 
     if repair_action:
         intents.append("LOG_REPAIR")
-    explicit_fault_report = re.search(r"\b(?:report|log|having|have|has|experiencing|seeing|get(?:ting)?)\s+(?:a\s+)?(?:fault|issue|problem|error)\b", normalized)
-    technical_error = bool(re.search(r"\b(?:error|fault|issue|problem)\b", normalized) and (application or computer_code or re.search(r"\b(?:computer|pc|system|lab|laboratory)\b", normalized)))
-    if _has_fault_symptom(cleaned) or any(word in normalized for word in report_words) or explicit_fault_report or technical_error:
+    symptom_text = problem_text(cleaned).casefold()
+    explicit_fault_report = re.search(r"\b(?:report|log|having|have|has|experiencing|seeing|get(?:ting)?)\s+(?:an?\s+)?(?:fault|issue|problem|error)\b", symptom_text)
+    technical_error = bool(re.search(r"\b(?:error|fault|issue|problem)\b", symptom_text) and (application or computer_code or re.search(r"\b(?:computer|pc|system|lab|laboratory)\b", symptom_text)))
+    if not informational_question(cleaned) and (_has_fault_symptom(symptom_text) or any(word in symptom_text for word in report_words) or explicit_fault_report or technical_error):
         intents.append("REPORT_FAULT")
     if any(word in normalized for word in solution_words):
         intents.append("FIND_SOLUTION")
@@ -140,7 +124,7 @@ def local_extract(text: str) -> VoiceExtraction:
         return VoiceExtraction(intents=[], response_kind="unsupported", response_message=_supported_actions_message())
 
     title = f"{application} issue reported" if application and "REPORT_FAULT" in intents else ("Computer issue reported" if computer_code and "REPORT_FAULT" in intents else None)
-    symptoms = cleaned if "REPORT_FAULT" in intents and _has_fault_symptom(cleaned) else None
+    symptoms = cleaned if "REPORT_FAULT" in intents and _has_fault_symptom(symptom_text) else None
     repair_description = cleaned if "LOG_REPAIR" in intents else None
     clarification = None
     if "CHECK_EXAM_READINESS" in intents and not subject:
@@ -168,22 +152,152 @@ def _fault_summary(fault: Fault) -> dict:
     return {"id": fault.id, "computer_id": fault.computer_id, "pc_code": fault.computer.pc_code, "lab_name": fault.computer.lab.name, "title": fault.title, "application": fault.application, "status": fault.status, "reported_symptoms": fault.reported_symptoms}
 
 
+def apply_open_groq_guidance(guidance, answer):
+    """Keep display-only provider text separate from application evidence."""
+    guidance.update(answer_source="groq", assistant_answer=answer, troubleshooting_notice=None,
+                    steps=[], possible_causes=[], diagnostic_findings=[], record_action_requested=False)
+
+
 async def interpret_utterance(
     db: Session,
     request: VoiceInterpretRequest,
     settings: Settings,
     *,
     provider=None,
+    allow_real=False,
+    gemini_authorized=False,
+    troubleshooting_provider=None,
+    groq_authorized=False,
+    groq_provider=None,
+    developer_groq_provider=None,
 ) -> VoiceInterpretation:
-    """Interpret and retrieve context only. This function never writes to the DB."""
+    """Interpret and retrieve authorized context without mutating records."""
+    from app.services.voice_guidance import build_guidance
+    from app.services.groq_open_troubleshooting import GroqUnavailable, OpenGroqTroubleshooter
+    from app.schemas.voice_guidance import VoiceGuidance
+
+    # Consent and provider authorization govern sending. Local intent, topic,
+    # record lookup, and scenario recognition never determine AI eligibility.
+    answer = None
+    groq_failed = False
+    open_provider = developer_groq_provider
+    if request.external_ai_consent and open_provider is None and groq_authorized:
+        from app.services.groq_troubleshooting import configured
+        from app.services.local_development_groq import local_development_configured, LocalDevelopmentGroq
+        if configured(settings) or local_development_configured(settings):
+            open_provider = groq_provider or (LocalDevelopmentGroq(settings) if local_development_configured(settings)
+                                              else OpenGroqTroubleshooter(settings))
+    if request.external_ai_consent and open_provider is not None:
+        try:
+            answer = await open_provider.generate(request.text)
+        except (GroqUnavailable, ValueError):
+            groq_failed = True
+
     source = "local_rules"
     deterministic = local_extract(request.text)
+    guidance = (None if deterministic.response_kind in {"unsafe_action", "greeting", "help"} else
+                build_guidance(db, request, settings, allow_real=allow_real))
+    if answer is not None:
+        if guidance is None:
+            guidance = VoiceGuidance(request_types=[]).model_dump()
+        # Local retrieval is shown only for explicit record requests. These
+        # checks do not affect whether the question reaches Groq.
+        similar = bool(re.search(r"\b(?:similar|same|related)\s+(?:[\w-]+\s+){0,4}(?:faults?|issues?|problems?|complaints?|reports?)\b|"
+                                 r"\bother (?:computers?|pcs?|machines?)\b.*\b(?:faults?|issues?|problems?|facing)\b",
+                                 request.text, re.I))
+        history = bool(re.search(r"\b(?:previous|historical|past|prior|verified)\s+"
+                                 r"(?:[\w-]+\s+){0,4}(?:faults?|repairs?|solutions?|issues?|complaints?|reports?|fixes?)\b|"
+                                 r"\b(?:fault|repair|complaint) history\b|\b(?:occurred|happened) (?:before|previously)\b",
+                                 request.text, re.I))
+        from app.services.voice_guidance import NAMED_CODE
+        status = bool(guidance.get("status_scope") and (
+            request.computer_id or request.laboratory_id or
+            NAMED_CODE.search(request.text) or
+            re.search(r"\b(?:pc|computer|system|machine)\s*[-#]?\s*\d+\b|\b(?:this|that|my) (?:pc|computer|machine)\b",
+                      request.text, re.I)))
+        guidance["request_types"] = (
+            (["Computer status"] if status else []) +
+            (["Similar problems"] if similar else []) +
+            (["Historical solutions"] if history else []))
+        if not similar:
+            guidance.update(current=[], current_computers=0, similar_search_available=False)
+        if not history:
+            guidance.update(historical=[], historical_computers=0, solutions=[])
+        if not status:
+            guidance.update(status=None, status_scope=None, requested_checks=[])
+        if not (status or similar or history or guidance.get("readiness")):
+            guidance.update(computer=None, candidates=[], limitations=[])
+        apply_open_groq_guidance(guidance, answer)
+    elif groq_failed and guidance:
+        guidance["troubleshooting_notice"] = "Groq was unavailable or the question could not be sent safely. Local rules are shown."
+    if (not settings.groq_troubleshooting_enabled and guidance and guidance["steps"]
+            and not guidance["record_action_requested"] and guidance.get("answer_source") != "groq"):
+        from app.services.gemini_troubleshooting import (
+            GeminiTroubleshooter, GeminiUnavailable, configured, technical_summary,
+        )
+        if configured(settings) and gemini_authorized:
+            # Only a fixed technical vocabulary and normalized OS family leave
+            # the server. Never send records, identifiers or raw utterances.
+            computer = guidance.get("computer")
+            os_name = None
+            if computer:
+                os_name = db.scalar(select(Computer.operating_system).where(Computer.id == computer["id"]))
+            summary = technical_summary(request.text, os_name)
+            try:
+                if not summary:
+                    raise GeminiUnavailable("More technical detail is needed.")
+                adapter = troubleshooting_provider or GeminiTroubleshooter(settings)
+                response = await adapter.generate(summary)
+                from app.services.gemini_troubleshooting import validate_safety
+                response = validate_safety(response)
+                guidance["steps"] = [
+                    dict(title=s.title, instructions=s.instruction, command=s.command,
+                         environment=s.command_environment, admin_required=s.requires_admin,
+                         expected=s.expected_result, otherwise=s.conditional_action or "")
+                    for s in response.steps
+                ]
+                guidance["troubleshooting_source"] = "gemini"
+                guidance["troubleshooting_notice"] = response.clarification
+            except (GeminiUnavailable, ValueError):
+                guidance["troubleshooting_notice"] = "Gemini was unavailable or its instructions could not be validated. Local rules are shown."
     extraction = deterministic
-    message = "Local rule-based interpretation is in use; this is not a live AI response."
+    message = ("Groq was unavailable or the question could not be sent safely. Local rules are shown."
+               if groq_failed else "Local rule-based interpretation is in use; this is not a live AI response.")
 
-    # Deterministic safety classes are resolved before an external provider is
-    # called. A model cannot turn a greeting, unrelated request, or execution
-    # command into a fault/repair mutation form.
+    # Read-only enquiries can be answered even without a mutation intent or a PC.
+    # Never expose real records through the legacy demo mutation workflow.
+    from app.services.local_development_groq import local_development_configured
+    local_staff_query = groq_authorized and local_development_configured(settings)
+    if not settings.demo_mode and ((not guidance and not local_staff_query) or
+                                   (guidance and guidance["record_action_requested"])):
+        raise HTTPException(403, "Only read-only authorized monitoring enquiries are available.")
+    if guidance and not guidance["record_action_requested"] and (
+        not settings.demo_mode or
+        settings.groq_troubleshooting_enabled or
+        (guidance["computer"] and not guidance["computer"]["is_demo"]) or
+        guidance.get("answer_source") == "groq" or
+        (deterministic.response_kind == "unsupported" and bool(guidance["steps"])) or
+        (deterministic.response_kind != "action" and
+         "CHECK_EXAM_READINESS" not in deterministic.intents and
+         (guidance["computer"] or ("Similar problems" in guidance["request_types"] and not guidance["steps"])))
+    ):
+        computer = guidance["computer"]
+        status = guidance["status"]
+        return VoiceInterpretation(
+            source="live_ai" if (guidance.get("answer_source") == "groq" or guidance.get("troubleshooting_source") == "gemini") else "local_rules", input_method=request.input_method,
+            intents=deterministic.intents if deterministic.response_kind == "action" else [],
+            response_kind="action", requested_computer_code=deterministic.computer_code,
+            computer=({"id": computer["id"], "pc_code": computer["pc_code"],
+                       "lab_name": computer["lab_name"], "is_demo": computer["is_demo"]} if computer else None),
+            computer_candidates=guidance["candidates"], application=guidance["application"],
+            guidance=guidance, confirmation_required=False,
+            provider_message=("Groq generated this response. Authorized LabNexus records remain separate."
+                              if guidance.get("answer_source") == "groq"
+                              else "Local rules and authorized stored records; no commands were executed."),
+        )
+
+    # The legacy extraction provider may refine only locally supported record
+    # actions. General Groq answers never create a mutation form.
     no_action_kinds = {"greeting", "help", "unsupported", "unsafe_action"}
     if deterministic.response_kind not in no_action_kinds | {"clarification"}:
         if provider is None and provider_is_configured(settings):
@@ -351,7 +465,7 @@ async def interpret_utterance(
         recurring_candidates = recurring_candidates[:5]
 
     status_payload = None
-    if selected_computer and "CHECK_PC_STATUS" in intents:
+    if selected_computer and "CHECK_PC_STATUS" in intents and (not guidance or guidance["status_scope"] == "full"):
         latest = db.scalars(select(Diagnostic).where(Diagnostic.computer_id == selected_computer.id, Diagnostic.is_demo.is_(True)).order_by(Diagnostic.checked_at.desc(), Diagnostic.id.desc())).all()
         seen = set()
         checks = []
@@ -426,5 +540,6 @@ async def interpret_utterance(
         readiness_assessment=readiness_assessment,
         readiness_available=readiness_assessment is not None,
         confirmation_required=response_kind == "action" and bool(intents.intersection({"REPORT_FAULT", "LOG_REPAIR"})),
+        guidance=guidance,
         provider_message=message,
     )

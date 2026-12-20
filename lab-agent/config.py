@@ -24,8 +24,15 @@ class AgentConfig:
     network_test_host: str = "1.1.1.1"
     network_test_port: int = 53
     report_hostname: bool = False
+    # Extended inventory and activity require explicit authorization on the device.
+    extended_monitoring_enabled: bool = False
+    application_icons_enabled: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.extended_monitoring_enabled, bool):
+            raise ValueError("extended_monitoring_enabled must be an explicit boolean.")
+        if not isinstance(self.application_icons_enabled, bool):
+            raise ValueError("application_icons_enabled must be an explicit boolean.")
         parsed = urlsplit(self.server_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("server_url must be an absolute http(s) URL")

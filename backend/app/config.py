@@ -32,10 +32,39 @@ class Settings(BaseSettings):
     ai_base_url: str = "https://api.openai.com/v1"
     ai_timeout_seconds: float = 15.0
     ai_fallback_enabled: bool = True
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-3.6-flash"
+    ai_troubleshooting_enabled: bool = False
+    gemini_free_tier_confirmed: bool = False
+    gemini_staff_eligibility_confirmed: bool = False
+    gemini_timeout_seconds: float = Field(default=20, gt=0, le=60)
+    gemini_max_output_tokens: int = Field(default=2048, ge=256, le=8192)
+    gemini_requests_per_minute: int = Field(default=6, ge=1, le=60)
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_troubleshooting_enabled: bool = False
+    groq_free_tier_confirmed: bool = False
+    groq_staff_eligibility_confirmed: bool = False
+    groq_institutional_approval_confirmed: bool = False
+    groq_developer_demo_enabled: bool = False
+    groq_developer_eligibility_confirmed: bool = False
+    groq_local_development_enabled: bool = False
+    groq_local_development_authorized: bool = False
+    groq_timeout_seconds: float = Field(default=20, gt=0, le=60)
+    groq_max_output_tokens: int = Field(default=8192, ge=256, le=32768)
+    groq_requests_per_minute: int = Field(default=6, ge=1, le=60)
     monitoring_operator_token: str | None = None
     monitoring_session_ttl_seconds: int = Field(default=604800, gt=0, le=2592000)
     monitoring_heartbeat_timeout_seconds: int = 180
     monitoring_diagnostic_stale_seconds: int = 900
+    common_fault_cpu_percent: float = Field(default=90, gt=0, le=100)
+    common_fault_ram_percent: float = Field(default=90, gt=0, le=100)
+    common_fault_storage_free_gib: float = Field(default=2, gt=0, le=1024)
+    common_fault_sustain_seconds: int = Field(default=300, ge=60, le=3600)
+    common_fault_recovery_seconds: int = Field(default=120, ge=60, le=3600)
+    common_fault_sample_gap_seconds: int = Field(default=180, ge=30, le=900)
+    common_fault_startup_grace_seconds: int = Field(default=300, ge=60, le=3600)
+    local_trusted_proxy: str | None = None
     monitoring_lan_enabled: bool = False
     monitoring_lan_address: str | None = None
     monitoring_lan_server_hostname: str | None = None

@@ -231,3 +231,67 @@ A new-device request contains `lab_id`, unique-per-lab `pc_code`, `display_name`
 The ZIP carries allowlisted agent source/requirements, a 30-minute one-use grant, and the public TLS CA certificate. It does not contain the operator token, API key, database credential, CA private key, or a long-lived agent token. Responses use `Cache-Control: no-store, private`; grant exchange stores only a SHA-256 hash in `agent_enrollments`, creates/rotates the credential hash in `agent_credentials`, and returns the device token only once to the agent. Reissued grants revoke earlier unused grants; credentials for active devices cannot be silently replaced.
 
 LAN is off by default. The explicit macOS wizard selects one private IPv4 interface and creates local TLS certificate material. `./start-labnexus.sh` then binds port 8000 to that selected interface while retaining the dashboard on loopback port 5173. A request-boundary middleware restricts remote peers to exact HTTPS agent enrollment/heartbeat/diagnostic POST paths. No automatic firewall rules, router forwarding, broad CORS, remote dashboard access, TLS verification bypass, or local credential exposure is added.
+
+## Local staff and student complaints
+
+- `POST /api/staff/session`, `GET /api/staff/session`, `DELETE /api/staff/session`:
+  provisioned staff login, session check and logout. Mutations require a trusted Origin.
+- `GET/POST /api/staff/accounts`, `PATCH /api/staff/accounts/{id}`: administrator
+  staff provisioning and access changes.
+- `GET/POST /api/staff/labs`, `PATCH /api/staff/labs/{id}`,
+  `POST /api/staff/labs/{id}/computers`, `PATCH /api/staff/computers/{id}`:
+  scoped lab management; creating labs requires an administrator.
+- `GET /api/complaints/labs`, `GET /api/complaints/labs/{id}/computers`:
+  minimal local selection data.
+- `GET/POST /api/complaints`: shared anonymous list or submission. List accepts
+  `category`, `status` and `lab_id`. A duplicate returns 409 with
+  `duplicate_complaint` and “This complaint already exists.”
+- `GET /api/complaints/staff`: staff list, restricted to assigned labs.
+- `POST /api/complaints/{id}/solve`: assigned lab assistant only; idempotent.
+
+These routes are local only. See [the guide](STUDENT_COMPLAINTS_GUIDE.md) for
+session setup and limitations.
+
+### Voice assistant source
+
+`POST /api/voice/interpret` remains read-only. For Groq, set
+`external_ai_consent: true` and include `consent_session_id` from the
+authenticated staff session response. The browser remembers consent for that
+login until it is withdrawn, expires or the user signs out. A reference from
+another session is rejected. Review each question for sensitive information
+before sending it. With the
+provider authorized and enabled, ordinary questions of any subject can produce
+`guidance.assistant_answer` (display-only Markdown) with
+`guidance.answer_source: "groq"` and `source: "live_ai"`. No local intent
+or scenario match is required. Local fallback uses `steps` and
+`troubleshooting_source: "local_rules"`; Groq failure does not invoke Gemini.
+Explicit status, similar-fault and history requests use separate authorized
+local records, not provider-generated records.
+See [Groq guide](GROQ_TROUBLESHOOTING_GUIDE.md) for activation gates.
+
+### Common faults (local staff)
+
+- `GET /api/monitoring/common-faults`: read-only scoped summary and groups.
+  Optional `lab_id`, `search`, `category`, `record_scope=all|real|sample`,
+  `page` and `limit` (1–100). Summary covers the selected lab and record
+  scope before search/category filters. Real monitoring evidence also requires
+  a valid monitoring operator session.
+- `GET /api/monitoring/common-faults/{id}`: group evidence and recent matching
+  resolved history, within the caller's assigned labs. A disappeared group
+  returns 404. Individual complaint resolution continues to use the existing
+  `POST /api/complaints/{id}/solve` endpoint and its authorization checks.
+
+See [Common faults](COMMON_FAULT_GUIDE.md) for rules and limitations.
+
+### Optional application icons
+
+- `POST /api/agent/icons/check` checks up to 500 hashes against the
+  authenticated device's cache.
+- `POST /api/agent/icons` accepts up to 16 `{sha256, png_base64}` entries.
+  Only metadata-free 64×64 PNGs of at most 32 KiB each are accepted.
+- `GET /api/monitoring/icons/{computer_id}/{sha256}` requires local monitoring
+  authorization and respects staff laboratory scope. It revalidates private
+  cached responses after authorization.
+- Diagnostics may set `icon_references_unchanged: true` with no explicit
+  hashes. The server restores matching, device-owned references from the
+  previous snapshot. Older agents may omit all icon fields.

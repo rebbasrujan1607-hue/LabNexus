@@ -1,67 +1,100 @@
-import { useId } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon.jsx'
-import { arcDashArray, formatBytes, formatPercent, gradientIdFor, makeResourceModel, storageFillPercent } from '../services/monitoringMetrics.js'
+import { formatBytes, formatPercent, isPercent, makeResourceModel } from '../services/monitoringMetrics.js'
 
-const ARC_PATH = 'M24.54 73.46 A36 36 0 1 1 75.46 73.46'
-
-function stateName(state) {
-  return ({ normal: 'Normal', elevated: 'Elevated', high: 'High', unavailable: 'Unavailable' })[state] || 'Unavailable'
+function MetricCard({ title, icon, metric, value, state, detail, shortDetail, status }) {
+  return <section className={`monitoring-metric monitoring-metric--${metric} monitoring-metric--${state}`} aria-label={title}>
+    <div className="monitoring-metric__top"><span><Icon name={icon} size={18} />{title}</span><strong>{formatPercent(value)}</strong></div>
+    <div className="monitoring-metric__track" role={value === null ? undefined : 'meter'}
+      aria-label={value === null ? undefined : title} aria-valuemin={0} aria-valuemax={100}
+      aria-valuenow={value ?? undefined}>
+      {value !== null && <span style={{ width: `${value}%` }} />}
+    </div>
+    {shortDetail && shortDetail !== detail
+      ? <details className="monitoring-metric__details"><summary>{shortDetail}</summary><p>{detail}</p></details>
+      : <p>{detail}</p>}
+    <small className={state === 'normal' ? 'sr-only' : undefined}>{status}</small>
+  </section>
 }
 
-function RadialGauge({ computerId, diagnostic, checkName, title, icon, forceHistorical }) {
-  const reactId = useId()
-  const model = makeResourceModel(diagnostic, checkName, forceHistorical)
-  const id = gradientIdFor(`${computerId}-${reactId}`, checkName)
-  const thresholdLabel = model.thresholdIsCustom ? 'agent threshold' : 'visualization default'
-  const ariaDescription = `${title}: ${formatPercent(model.value)}, ${stateName(model.state)}. Warning threshold ${model.threshold} percent${model.thresholdIsCustom ? '' : ', visualization default'}.`
-
-  return <section className={`resource-gauge resource-gauge--${model.state}`} aria-label={title}>
-    <div className="resource-gauge__heading"><span className="resource-gauge__icon"><Icon name={icon} size={23} /></span><h3>{title}</h3></div>
-    <div className="resource-gauge__meter" role="meter" aria-label={title} aria-valuemin="0" aria-valuemax="100" aria-valuenow={model.value ?? undefined} aria-valuetext={ariaDescription}>
-      <svg className="resource-gauge__svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
-        <defs><linearGradient id={id} x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor={model.gradient[0]} /><stop offset="100%" stopColor={model.gradient[1]} /></linearGradient></defs>
-        <path className="resource-gauge__track" d={ARC_PATH} pathLength="1000" />
-        {model.value !== null && model.value > 0 && <path className="resource-gauge__arc" d={ARC_PATH} pathLength="1000" stroke={`url(#${id})`} strokeDasharray={arcDashArray(model.value)} />}
-      </svg>
-      <div className="resource-gauge__value"><strong>{formatPercent(model.value)}</strong><span>{stateName(model.state)}</span></div>
-      <span className="resource-gauge__endpoint resource-gauge__endpoint--start">0%</span>
-      <span className="resource-gauge__endpoint resource-gauge__endpoint--end">100%</span>
-    </div>
-    <p className="resource-gauge__threshold">Warning threshold: {model.threshold}% <span>· {thresholdLabel}</span></p>
-    {model.value === null && <p className="resource-gauge__unavailable">{model.unavailableReason}{model.lastValue !== null && <> · Last recorded {formatPercent(model.lastValue)}{model.checkedAt && ` at ${new Date(model.checkedAt).toLocaleString()}`}</>}</p>}
+function ResourceHistory({ samples }) {
+  const chart = useRef(null)
+  const [width, setWidth] = useState(580)
+  const hasSamples = Boolean(samples?.length)
+  useEffect(() => {
+    if (!chart.current || !hasSamples || typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(260, Math.round(entry.contentRect.width))))
+    observer.observe(chart.current)
+    return () => observer.disconnect()
+  }, [hasSamples])
+  const points = (samples || []).map(row => ({ ...row, time: Date.parse(row.checked_at) }))
+    .filter(row => Number.isFinite(row.time)).sort((a, b) => a.time - b.time)
+  if (!points.length) return null
+  const start = points[0].time, end = points[points.length - 1].time
+  const intervals = points.slice(1).map((row, i) => row.time - points[i].time).filter(n => n > 0).sort((a, b) => a - b)
+  const maxGap = Math.max(180000, (intervals[Math.floor(intervals.length / 2)] || 0) * 3)
+  const x = time => 36 + (end === start ? .5 : (time - start) / (end - start)) * (width - 52)
+  const y = value => 112 - value * .9
+  const segments = key => {
+    const groups = []
+    let current = []
+    points.forEach((row, i) => {
+      if (!isPercent(row[key]) || (i && row.time - points[i - 1].time > maxGap)) {
+        if (current.length) groups.push(current)
+        current = []
+      }
+      if (isPercent(row[key])) current.push([x(row.time), y(row[key])])
+    })
+    if (current.length) groups.push(current)
+    return groups
+  }
+  return <section className="monitoring-history" aria-label="Resource utilization history">
+    <div className="monitoring-history__heading"><h3>Resource utilization history</h3><span>Recorded observations · up to 24 hours</span></div>
+    <svg ref={chart} viewBox={`0 0 ${width} 137`} role="img" aria-label="CPU and RAM utilization over time, from recorded agent observations">
+      {[0, 50, 100].map(n => <g key={n}><line x1="36" x2={width - 16} y1={y(n)} y2={y(n)} className="monitoring-history__grid" /><text x="30" y={y(n) + 4} textAnchor="end">{n}%</text></g>)}
+      {['cpu_percent', 'ram_percent'].map(key => segments(key).map((segment, i) => segment.length === 1
+        ? <circle key={key + i} cx={segment[0][0]} cy={segment[0][1]} r="3" className={`monitoring-history__${key}`} />
+        : <polyline key={key + i} points={segment.map(pair => pair.join(',')).join(' ')} className={`monitoring-history__${key}`} />))}
+      <text x="36" y="132">{new Date(start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</text>
+      {end !== start && <text x={width - 16} y="132" textAnchor="end">{new Date(end).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</text>}
+    </svg>
+    <div className="monitoring-history__legend"><span>CPU</span><span>RAM</span></div>
+    <details><summary>View recorded values</summary><div className="monitoring-history__table"><table><thead><tr><th>Recorded</th><th>CPU</th><th>RAM</th></tr></thead>
+      <tbody>{points.map((row, i) => <tr key={row.checked_at + i}><td>{new Date(row.time).toLocaleString()}</td><td>{formatPercent(row.cpu_percent)}</td><td>{formatPercent(row.ram_percent)}</td></tr>)}</tbody>
+    </table></div></details>
   </section>
 }
 
 export function MonitoringResourceVisuals({ computer }) {
-  const forceHistorical = computer.connection_status === 'offline' || computer.status === 'offline'
-  const ramDiagnostic = computer.diagnostics.find((item) => item.check_name === 'ram_usage')
-  const ram = makeResourceModel(ramDiagnostic, 'ram_usage', forceHistorical)
-  const diskDiagnostic = computer.diagnostics.find((item) => item.check_name === 'disk_space')
-  const storage = makeResourceModel(diskDiagnostic, 'disk_space', forceHistorical)
-  const fill = storageFillPercent(storage)
-  const capacityStatus = stateName(storage.state)
-  const diskUnit = storage.totalBytes !== null ? formatBytes(storage.totalBytes).split(' ').pop() : 'GiB'
-
+  const offline = computer.connection_status === 'offline' || computer.status === 'offline'
+  const advanced = computer.advanced && !computer.advanced.is_stale && !offline ? computer.advanced.data : null
+  const model = name => makeResourceModel(computer.diagnostics.find(item => item.check_name === name), name, offline)
+  const cpu = model('cpu_usage'), ram = model('ram_usage'), disk = model('disk_space')
+  const battery = advanced?.battery
+  const description = (item, available) => item.value === null ? item.unavailableReason : available
+  const metricStatus = item => item.value === null ? 'Unavailable' :
+    `${item.state} · ${item.threshold}% ${item.thresholdIsCustom ? 'agent warning' : 'default warning'}`
   return <div className="monitoring-resources">
-    <div className="monitoring-resource-pair">
-      <RadialGauge computerId={computer.computer_id} diagnostic={computer.diagnostics.find((item) => item.check_name === 'cpu_usage')} checkName="cpu_usage" title="CPU utilization" icon="cpu" forceHistorical={forceHistorical} />
-      <RadialGauge computerId={computer.computer_id} diagnostic={ramDiagnostic} checkName="ram_usage" title="RAM utilization" icon="memory" forceHistorical={forceHistorical} />
-    </div>
-    <section className={`resource-storage resource-storage--${storage.state}`} aria-label="Root volume storage utilization">
-      <div className="resource-storage__top"><div className="resource-storage__title"><span className="resource-gauge__icon"><Icon name="drive" size={23} /></span><div><h3>Storage utilization</h3><small>Root volume · /</small></div></div><strong className="resource-storage__percent">{formatPercent(storage.value)}</strong></div>
-      <div className="resource-storage__capacities">
-        <div><strong>{formatBytes(storage.usedBytes)}</strong><span>Used storage</span></div>
-        <div className="resource-storage__capacity-total"><strong>{formatBytes(storage.totalBytes)} total</strong><span>{formatBytes(storage.freeBytes)} free</span></div>
-      </div>
-      <div className="resource-storage__meter" role="meter" aria-label="Root volume storage utilization" aria-valuemin="0" aria-valuemax="100" aria-valuenow={storage.value ?? undefined} aria-valuetext={`Root volume: ${formatPercent(storage.value)}, ${capacityStatus}`}>
-        <div className="resource-storage__track"><div className="resource-storage__fill" style={fill === null ? undefined : { width: `${fill}%`, backgroundImage: `linear-gradient(90deg, ${storage.gradient[0]}, ${storage.gradient[1]})` }} /></div>
-      </div>
-      <div className="resource-storage__scale"><span>0 {diskUnit}</span><strong>{capacityStatus}</strong><span>{formatBytes(storage.totalBytes)}</span></div>
-      <p className="resource-storage__note">{storage.value === null ? storage.unavailableReason : `Measured by the authorized agent · ${storage.thresholdIsCustom ? `agent warning threshold ${storage.threshold}%` : `visualization default warning threshold ${storage.threshold}%`}`}{storage.checkedAt && ` · ${storage.isStale ? 'Last recorded' : 'Measured'} ${new Date(storage.checkedAt).toLocaleString()}`}</p>
-    </section>
-    <div className="resource-capacity-note">
-      <span>{ram.isStale ? 'RAM capacity · last recorded: ' : 'RAM capacity: '}{formatBytes(ram.usedBytes)} used · {formatBytes(ram.availableBytes)} available · {formatBytes(ram.totalBytes)} total</span>
-      <span>Storage units use binary bytes (KiB/GiB) as reported by the agent.</span>
+    <div className="monitoring-metric-grid">
+      <MetricCard title="CPU Usage" metric="cpu" icon="cpu" value={cpu.value} state={cpu.state}
+        detail={description(cpu, [advanced?.cpu_model, advanced?.logical_cores && `${advanced.logical_cores} logical cores`].filter(Boolean).join(' · ') || 'Hardware details not reported')} status={metricStatus(cpu)} />
+      <MetricCard title="RAM Usage" metric="ram" icon="memory" value={ram.value} state={ram.state}
+        shortDetail={ram.value !== null && ram.usedBytes !== null && ram.totalBytes !== null ? formatBytes(ram.usedBytes) + ' / ' + formatBytes(ram.totalBytes) : null}
+        detail={description(ram, ram.totalBytes !== null ? `${formatBytes(ram.usedBytes)} used · ${formatBytes(ram.availableBytes)} available · ${formatBytes(ram.totalBytes)} total` : 'Capacity not reported')} status={metricStatus(ram)} />
+      <MetricCard title="Storage" metric="storage" icon="drive" value={disk.value} state={disk.state}
+        shortDetail={disk.value !== null && disk.usedBytes !== null && disk.totalBytes !== null ? formatBytes(disk.usedBytes) + ' / ' + formatBytes(disk.totalBytes) : null}
+        detail={description(disk, disk.totalBytes !== null ? `${formatBytes(disk.usedBytes)} used · ${formatBytes(disk.freeBytes)} free · ${formatBytes(disk.totalBytes)} total` : 'Root volume · capacity not reported')} status={metricStatus(disk)} />
+      <MetricCard title="Battery" metric="battery" icon="battery" value={battery?.state === 'available' && isPercent(battery.percent) ? battery.percent : null}
+        state={battery?.state === 'available' ? 'normal' : 'unavailable'}
+        detail={battery?.state === 'not_applicable' ? 'Not applicable · no battery reported' : battery?.state === 'available' ? battery.charging === true ? 'Charging' : battery.plugged === false ? 'On battery power' : battery.plugged === true ? `Power connected${battery.charging === false ? ' · not charging' : ''}` : 'Charging status unavailable' : battery?.state === 'unsupported' ? 'Unsupported on this device' : 'Battery information unavailable'}
+        status={battery?.state === 'available' ? 'Reported' : battery?.state === 'not_applicable' ? 'Not applicable' : battery?.state === 'unsupported' ? 'Unsupported' : 'Unavailable'} />
     </div>
   </div>
+}
+
+export function MonitoringResourceHistory({ computer }) {
+  return Boolean(computer.resource_history?.length) && <details className="monitoring-history-toggle">
+      <summary><Icon name="chart" size={16} /> Resource utilization history</summary>
+      <ResourceHistory samples={computer.resource_history} />
+    </details>
 }

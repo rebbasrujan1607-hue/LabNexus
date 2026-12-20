@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './services/api.js'
-import { isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoiceInformationalResponse } from './services/voicePresentation.js'
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './services/api.js'
+import { hasReadOnlyGuidance, isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoiceInformationalResponse } from './services/voicePresentation.js'
 import frontendPackage from '../package.json'
+import { VoiceGuidance } from './components/VoiceGuidance.jsx'
+import { CommonFaults } from './components/CommonFaults.jsx'
 import { GlassPanel } from './components/GlassPanel.jsx'
 import { Icon } from './components/Icon.jsx'
-import { MonitoringResourceVisuals } from './components/MonitoringResourceVisuals.jsx'
+import { MonitoringDevicePanel } from './components/MonitoringDevicePanel.jsx'
 import { downloadExistingAgentSetup, MonitoringDeviceOnboarding } from './components/MonitoringDeviceOnboarding.jsx'
 import { connectionState } from './services/monitoringMetrics.js'
 import { initialMonitoringSession, monitoringSessionReducer } from './services/monitoringSession.js'
 import { initialMonitoringDirectory, monitoringDirectoryReducer, sortMonitoringDevices } from './services/monitoringDirectory.js'
 import { LOCAL_MONITORING_NOTICE, PUBLIC_DEMO_NOTICE, resolvePreviewMode } from './services/previewMode.js'
+import { StudentComplaints, StaffLogin, StaffManagement, LabManagement } from './components/StudentComplaints.jsx'
+import { getStaffSession, signOutStaff } from './services/complaints.js'
 import { applyTheme, getInitialTheme } from './services/theme.js'
+import { clearExpiredGroqConsent, useGroqConsent } from './services/useGroqConsent.js'
+import { buildVoiceRequest, isCompatibleVoiceStatus } from './services/voiceRequest.js'
 
 const { publicDemo: isPublicDemo, hostedPreview: isHostedPreview } = resolvePreviewMode(import.meta.env)
 
@@ -24,6 +30,7 @@ const navGroups = [
     { label: 'Monitoring pilot', path: '/monitoring', icon: 'activity' },
   ] },
   { label: 'Maintenance', items: [
+    { label: 'Common faults', path: '/common-faults', icon: 'activity' },
     { label: 'Fault reports', path: '/faults', icon: 'alert' },
     { label: 'Repair history', path: '/repairs', icon: 'wrench' },
     { label: 'Knowledge base', path: '/knowledge', icon: 'book' },
@@ -113,33 +120,34 @@ function SolutionMatchCard({ match, compact = false }) {
   </article>
 }
 
-function AppShell({ health, actor, users, setActor, theme, onThemeToggle, children }) {
+export function AppShell({ health, actor, users, setActor, staff, onLogout, theme, onThemeToggle, isolatedFullDemo, children }) {
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const location = useLocation()
   const navigate = useNavigate()
   const isMonitoringPilot = location.pathname === '/monitoring' || location.pathname.startsWith('/monitoring/')
-  const pageTitle = pageNames[location.pathname] || (location.pathname.startsWith('/computers/') ? 'Computer details' : isMonitoringPilot ? 'Computer monitoring' : 'LabNexus')
-  const chooseActor = (event) => {
-    const value = event.target.value
-    setActor(value ? users.find((user) => String(user.id) === value) : null)
-  }
-  return <div className={`app-frame ${collapsed ? 'app-frame--collapsed' : ''}`}>
+  const monitoringDetail = location.pathname.startsWith('/monitoring/')
+  const pageTitle = monitoringDetail ? 'Device details' : pageNames[location.pathname] || (location.pathname.startsWith('/computers/') ? 'Computer details' : isMonitoringPilot ? 'Computer monitoring' : 'LabNexus')
+  return <div className={`app-frame ${collapsed ? 'app-frame--collapsed' : ''} ${monitoringDetail ? 'app-frame--monitoring-detail' : ''}`}>
     <button className="mobile-menu-button glass" aria-label={mobileOpen ? 'Close navigation' : 'Open navigation'} aria-expanded={mobileOpen} onClick={() => setMobileOpen((open) => !open)}><Icon name={mobileOpen ? 'close' : 'menu'} /></button>
     {mobileOpen && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileOpen(false)} />}
     <aside className={`sidebar glass ${mobileOpen ? 'sidebar--mobile-open' : ''}`} aria-label="Main navigation">
-      <div className="sidebar-brand-row"><button className="brand" onClick={() => navigate('/')} aria-label="LabNexus overview"><span className="brand-mark"><Icon name="nexus" size={19} /></span><span className="brand-name">LabNexus</span></button><button className="collapse-button" onClick={() => setCollapsed((value) => !value)} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}><Icon name="chevrons" size={17} /></button></div>
+      <div className="sidebar-brand-row"><button className="brand" onClick={() => navigate(!isHostedPreview && !staff ? '/complaints' : '/')} aria-label="LabNexus home"><span className="brand-mark"><Icon name="nexus" size={19} /></span><span className="brand-name">LabNexus</span></button><button className="collapse-button" onClick={() => setCollapsed((value) => !value)} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}><Icon name="chevrons" size={17} /></button></div>
       <div className="sidebar-label">CAMPUS OPERATIONS</div>
-      <nav className="sidebar-nav">{navGroups.map((group) => <div className="nav-group" key={group.label}><p className="nav-group-label">{group.label}</p>{group.items.map((item) => <NavLink key={item.path} to={item.path} end={item.path === '/'} title={collapsed ? item.label : undefined} aria-label={item.label} onClick={() => setMobileOpen(false)} className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}><Icon name={item.icon} size={18} /><span>{item.label}</span>{item.path === '/assistant' && <span className="nav-link__spark" aria-hidden="true">✦</span>}</NavLink>)}</div>)}</nav>
+      <nav className="sidebar-nav">{(isHostedPreview ? navGroups.map(group => ({ ...group, items: group.items.filter(item => item.path !== '/common-faults') })) : staff
+        ? [...navGroups, { label: 'Student services', items: [{ label: 'Student Complaints', path: '/complaints', icon: 'alert' }, ...(staff.role === 'admin' ? [{ label: 'Manage users', path: '/staff/users', icon: 'user' }] : []), ...(['admin', 'lab_assistant'].includes(staff.role) ? [{ label: 'Manage labs', path: '/staff/labs', icon: 'building' }] : [])] }]
+        : [{ label: 'Student services', items: [{ label: 'Student Complaints', path: '/complaints', icon: 'alert' }] }]).map((group) => <div className="nav-group" key={group.label}><p className="nav-group-label">{group.label}</p>{group.items.map((item) => <NavLink key={item.path} to={item.path} end={item.path === '/'} title={collapsed ? item.label : undefined} aria-label={item.label} onClick={() => setMobileOpen(false)} className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}><Icon name={item.icon} size={18} /><span>{item.label}</span>{item.path === '/assistant' && <span className="nav-link__spark" aria-hidden="true">✦</span>}</NavLink>)}</div>)}</nav>
       <div className="sidebar-bottom"><div className="education-note"><span className="education-note__icon"><Icon name="heart" size={16} /></span><div><strong>Learning without barriers</strong><span>Inclusive Education</span></div></div><div className="sidebar-version">LABNEXUS · v{frontendPackage.version}</div></div>
     </aside>
     <div className="main-column">
       <header className="topbar glass">
-        <div className="breadcrumbs"><span>LabNexus</span><Icon name="chevron-right" size={14} /><strong>{pageTitle}</strong></div>
+        <div className="breadcrumbs">{monitoringDetail ? <Link to="/monitoring">Monitoring pilot</Link> : <span>LabNexus</span>}<Icon name="chevron-right" size={14} /><strong>{pageTitle}</strong></div>
         <div className="topbar-actions">
-          <span className="data-scope-badge" title={isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span>
-          <div className="connection-indicator" role="status"><span className={`connection-dot connection-dot--${health.state}`} /><span>{health.label}</span></div>
-          {!isMonitoringPilot && !isHostedPreview && <><label className="actor-select"><span className="actor-select__label">Demo role</span><select aria-label="Select demo role" value={actor ? actor.id : ''} onChange={chooseActor}><option value="">Choose role</option>{users.map((user) => <option value={user.id} key={user.id}>{user.name} · {user.role.replaceAll('_', ' ')}</option>)}</select></label><div className="user-avatar" aria-label={actor ? `Selected demo role: ${actor.name}` : 'No demo role selected'}>{actor ? actor.name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase() : <Icon name="user" size={17} />}</div></>}
+          {(staff || isHostedPreview) && <><span className="data-scope-badge" title={isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span>
+          <div className="connection-indicator" role="status"><span className={`connection-dot connection-dot--${health.state}`} /><span>{health.label}</span></div></>}
+          {!isHostedPreview && (staff
+            ? <><span className="staff-role-label">{staff.role === 'faculty' ? 'Lab Faculty' : staff.role === 'lab_assistant' ? 'Lab Assistant' : 'Admin'}</span><button className="button button--quiet" onClick={onLogout}>Sign out</button></>
+            : <Link className="button button--quiet" to="/staff/sign-in">Staff sign in</Link>)}
           <button className="theme-toggle" type="button" onClick={onThemeToggle} aria-pressed={theme === 'dark'} aria-label={`${theme === 'dark' ? 'Dark' : 'Light'} mode is active. Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} title={`${theme === 'dark' ? 'Dark' : 'Light'} mode · switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>
             <Icon name={theme === 'dark' ? 'moon' : 'sun'} size={16} />
             <span>{theme === 'dark' ? 'Dark' : 'Light'}</span>
@@ -147,6 +155,7 @@ function AppShell({ health, actor, users, setActor, theme, onThemeToggle, childr
         </div>
       </header>
       {isPublicDemo && <div className="preview-notice" role="note"><Icon name="info" size={16} /><span>{PUBLIC_DEMO_NOTICE}</span></div>}
+      {isolatedFullDemo && <div className="preview-notice" role="note"><Icon name="info" size={16} /><span><strong>Isolated local demonstration.</strong> All records are fictional. Groq is optional and requires your consent.</span></div>}
       {!isPublicDemo && isHostedPreview && <div className="preview-notice" role="note"><Icon name="shield" size={16} /><span><strong>Protected demonstration preview.</strong> This instance uses fictional sample records. Database-changing actions, AI provider requests, and real-device monitoring are disabled.</span></div>}
       <main className="main-content">{children}</main>
       <footer className="app-footer"><span>LabNexus · CodeFlow</span><span>Wispr Flow × Scaler · Inclusive Education</span></footer>
@@ -224,11 +233,15 @@ function DashboardPage() {
   </>
 }
 
-function AssistantPage({ actor }) {
-  const examples = ['PC-23 lo MySQL open avvatledu. Previous solution emaina undha?', 'PC-14 status enti?', 'DBMS practical ki lab ready ga undha?', 'PC-22 lo javac command dorakatledu.']
+export function AssistantPage({ actor, developerDemo = false, aiConsent = false, consentSessionId, onAiConsentChange }) {
+  const location = useLocation()
+  const examples = developerDemo
+    ? ['What is Python?', 'Explain cloud computing.', 'Write a simple Java program.', 'Tell me something interesting.']
+    : ['What is Python?', 'Explain cloud computing.', 'PC-23 lo MySQL open avvatledu. Previous solution emaina undha?', 'PC-14 status enti?', 'DBMS practical ki lab ready ga undha?', 'PC-22 lo javac command dorakatledu.']
   const [text, setText] = useState('')
-  const [inputMethod, setInputMethod] = useState('manual')
   const [voiceStatus, setVoiceStatus] = useState(null)
+  const [voiceStatusError, setVoiceStatusError] = useState('')
+  const [voiceStatusAttempt, setVoiceStatusAttempt] = useState(0)
   const [labs, setLabs] = useState([])
   const [computers, setComputers] = useState([])
   const [result, setResult] = useState(null)
@@ -253,26 +266,41 @@ function AssistantPage({ actor }) {
   const canRepair = actor && ['admin', 'lab_assistant'].includes(actor.role)
 
   useEffect(() => {
-    getVoiceStatus().then(setVoiceStatus).catch(() => setVoiceStatus(null))
+    if (developerDemo) return
+    let active = true
+    setVoiceStatus(null)
+    setVoiceStatusError('')
+    getVoiceStatus().then(status => {
+      if (!active) return
+      setVoiceStatus(status)
+      if (!isCompatibleVoiceStatus(status)) setVoiceStatusError('The running backend uses an older Voice Assistant API. Stop and start LabNexus, then refresh this page.')
+    }).catch(() => {
+      if (active) setVoiceStatusError('Voice Assistant status is unavailable. Check the backend connection and retry.')
+    })
     Promise.all([requestJson('/api/labs?limit=100'), requestJson('/api/computers?limit=100')])
       .then(([labData, computerData]) => { setLabs(labData.items); setComputers(computerData.items) })
       .catch(() => { setLabs([]); setComputers([]) })
-  }, [])
+    return () => { active = false }
+  }, [developerDemo, voiceStatusAttempt])
 
-  const prepareInput = (value, method = 'example') => {
+  const prepareInput = (value) => {
     previousTextRef.current = ''
-    setText(value); setInputMethod(method); setResult(null); setLabId(''); setComputerId(''); setFaultId(''); setInterpretError(''); setMutationError(''); setCreatedFault(null); setCreatedRepair(null); setVerificationResult(null); setVerificationDetails(''); setVerificationConfirmed(false)
+    setText(value); setResult(null); setLabId(''); setComputerId(''); setFaultId(''); setInterpretError(''); setMutationError(''); setCreatedFault(null); setCreatedRepair(null); setVerificationResult(null); setVerificationDetails(''); setVerificationConfirmed(false)
   }
+  useEffect(() => {
+    if (!developerDemo && typeof location.state?.symptomDraft === 'string') {
+      prepareInput(location.state.symptomDraft.slice(0, 3000))
+    }
+    // A new navigation supplies a draft; edits must not be reset on rerender.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.key, developerDemo])
   const interpret = async (event) => {
     event?.preventDefault()
     if (!text.trim()) return
     setResult(null); setBusy(true); setInterpretError(''); setMutationError(''); setCreatedFault(null); setCreatedRepair(null); setVerificationResult(null); setVerificationDetails(''); setVerificationConfirmed(false)
     try {
-      const payload = { text: text.trim(), input_method: inputMethod }
-      if (labId) payload.laboratory_id = Number(labId)
-      if (computerId) payload.computer_id = Number(computerId)
-      if (faultId) payload.fault_id = Number(faultId)
-      if (previousTextRef.current) payload.context = { previous_text: previousTextRef.current }
+      const payload = buildVoiceRequest({ text, aiConsent, consentSessionId, labId, computerId, faultId,
+        previousText: previousTextRef.current, developerDemo })
       const interpreted = await interpretVoiceText(payload)
       interpreted.originalText = text.trim()
       previousTextRef.current = text.trim()
@@ -286,14 +314,16 @@ function AssistantPage({ actor }) {
       setDuplicateReviewed(false)
     } catch (error) { setInterpretError(error.message) } finally { setBusy(false) }
   }
-  const inputMethodForRecord = inputMethod === 'example' ? 'manual' : inputMethod
+  // Confirmed form entry is manual; the original text source is not inferred.
+  const inputMethodForRecord = 'manual'
+  const voiceMutationAllowed = (value, intent) => !developerDemo && (!value?.guidance || value.guidance.record_action_requested) && isVoiceMutationIntent(value, intent)
   const createFault = async () => {
     setBusy(true); setMutationError('')
     try {
       const created = await createVoiceFault(actor?.id, {
         computer_id: Number(computerId || result?.computer?.id), application: application.trim() || null,
         title: faultTitle.trim(), description: symptoms.trim(), reported_symptoms: symptoms.trim(), severity: 'unknown',
-        input_method: inputMethodForRecord, transcription: text.trim(),
+        input_method: inputMethodForRecord,
       })
       setCreatedFault(created); setFaultId(String(created.id))
       window.dispatchEvent(new Event('labnexus:data-changed'))
@@ -304,7 +334,7 @@ function AssistantPage({ actor }) {
     try {
       const repair = await createVoiceRepair(actor?.id, {
         fault_id: Number(faultId || result?.fault?.id), repair_description: repairDescription.trim(),
-        input_method: inputMethodForRecord, transcription: text.trim(),
+        input_method: inputMethodForRecord,
       })
       setCreatedRepair(repair)
       window.dispatchEvent(new Event('labnexus:data-changed'))
@@ -320,34 +350,38 @@ function AssistantPage({ actor }) {
       window.dispatchEvent(new Event('labnexus:data-changed'))
     } catch (error) { setMutationError(error.message) } finally { setBusy(false) }
   }
+  const voiceReady = developerDemo || isCompatibleVoiceStatus(voiceStatus)
+  const readOnlyGuidance = hasReadOnlyGuidance(result)
   const selectedComputer = result?.computer || computers.find((computer) => String(computer.id) === computerId)
-  const needsComputer = shouldShowComputerClarification(result)
-  const reportReady = isVoiceMutationIntent(result, 'REPORT_FAULT') && selectedComputer && faultTitle.trim() && symptoms.trim() && !result.missing_information.includes('laboratory') && (!result.possible_duplicates.length || duplicateReviewed)
-  const repairReady = isVoiceMutationIntent(result, 'LOG_REPAIR') && (faultId || result?.fault?.id) && repairDescription.trim() && !result.missing_information.includes('fault')
+  const needsComputer = (!result?.guidance || result.guidance.record_action_requested) && shouldShowComputerClarification(result)
+  const reportReady = voiceMutationAllowed(result, 'REPORT_FAULT') && selectedComputer && faultTitle.trim() && symptoms.trim() && !result.missing_information.includes('laboratory') && (!result.possible_duplicates.length || duplicateReviewed)
+  const repairReady = voiceMutationAllowed(result, 'LOG_REPAIR') && (faultId || result?.fault?.id) && repairDescription.trim() && !result.missing_information.includes('fault')
 
   return <>
     <PageHeading eyebrow="VOICE-FIRST WORKSPACE" title="Tell LabNexus what you need" description={isPublicDemo ? 'Try a read-only voice workflow with fictional records. Searches and assessments are available; no records can be changed.' : 'Dictate with Wispr Flow, review the inserted text, and confirm every database change.'} />
-    <section className="assistant-hero glass"><div className="assistant-hero__visual"><div className="voice-orb" aria-hidden="true"><span className="voice-orb__inner"><Icon name="soundwave" size={32} /></span><i /><i /><i /></div><span className="orb-caption"><span className="orb-caption__dot" /> READY FOR DICTATION</span></div><div className="assistant-hero__content"><p className="panel-kicker">WISPR FLOW · EXTERNAL DICTATION</p><h2>Your words, your way.</h2><p>Focus the editable workspace, activate Wispr Flow using the shortcut configured on your device, then review the inserted text. This orb does not indicate recording.</p><div className="instruction-steps"><span><b>01</b> Focus the transcription field</span><span><b>02</b> Dictate with Wispr Flow</span><span><b>03</b> Review and interpret</span></div></div></section>
-    <GlassPanel className="transcription-panel"><div className="panel-heading"><div><p className="panel-kicker">EDITABLE TRANSCRIPTION</p><h2>What would you like help with?</h2></div><label className="input-method-label">Input source<select aria-label="Declared text input source" value={inputMethod} onChange={(event) => setInputMethod(event.target.value)}><option value="manual">Typed manually</option><option value="wispr_flow_dictation">Wispr Flow used</option><option value="other_voice">Other voice input</option><option value="example">Example text (not dictated)</option></select></label></div><label className="sr-only" htmlFor="transcription">Editable text for Wispr Flow dictation</label><textarea id="transcription" className="transcription-input" value={text} onChange={(event) => { if (result?.originalText) previousTextRef.current = result.originalText; setText(event.target.value); setResult(null); setLabId(''); setComputerId(''); setFaultId('') }} placeholder="Click here, activate Wispr Flow, and describe the issue…" rows={5} maxLength={3000} /><div className="transcription-footer"><span>{text.length}/3000 characters · Review the transcript before interpretation.</span><span><button type="button" className="text-button" onClick={() => prepareInput('','manual')} disabled={!text}>Clear</button> <button type="button" className="button button--primary" onClick={interpret} disabled={!text.trim() || busy}>{busy ? 'Interpreting…' : 'Interpret text'} <Icon name="arrow-right" size={14} /></button></span></div><div className="voice-hint">{voiceStatus?.message || 'Checking optional AI configuration…'} {voiceStatus?.provider === 'openai' && <span>Only the utterance and optional prior user text are sent to the configured AI provider.</span>}</div>{interpretError && <ErrorState error={interpretError} />}</GlassPanel>
-    <div className="assistant-columns"><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">TRY A PHRASE</p><h2>Example commands</h2></div></div><div className="example-command-list">{examples.map((example) => <button type="button" className="example-command" onClick={() => prepareInput(example)} key={example}><span className="example-command__icon"><Icon name="quote" size={15} /></span><span>{example}</span><Icon name="arrow-up-right" size={14} /></button>)}</div><p className="helper-note">{isPublicDemo ? 'Examples are inserted as text and are not Wispr Flow dictation. Public demo actions never write records.' : 'Examples are inserted as text and are not Wispr Flow dictation. Their records are labeled manual if you confirm an action.'}</p></GlassPanel><GlassPanel className="assistant-status-panel"><span className="feature-icon feature-icon--purple"><Icon name="spark" size={19} /></span><p className="panel-kicker">INTERPRETATION STATUS</p><h2>{voiceStatus?.configured ? 'Optional AI configured' : 'Local rules available'}</h2><p>{voiceStatus?.configured ? 'A configured provider returns schema-validated intent fields. Results remain reviewable and do not execute actions.' : 'Without provider credentials, a small deterministic rule set is used. Its results are labeled local rules, not live AI.'}</p><span className="phase-tag">Wispr Flow remains external dictation</span></GlassPanel></div>
-    {result && <GlassPanel className="voice-result-panel" aria-live="polite"><div className="panel-heading"><div><p className="panel-kicker">{result.response_kind === 'action' ? (isPublicDemo ? 'READ-ONLY DEMONSTRATION' : 'REVIEW BEFORE ACTION') : 'ASSISTANT RESPONSE'}</p><h2>{result.response_kind === 'action' ? 'Interpretation and matching records' : 'How LabNexus can help'}</h2></div><span className={`source-badge source-badge--${result.source}`}>{result.source === 'live_ai' ? 'Live AI' : 'Local rules'}</span></div><p className="helper-note">{result.provider_message}</p>{result.response_message && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>{result.response_message}</span></div>}{result.intents.length > 0 && <div className="intent-chips">{result.intents.map((intent) => <span className="intent-chip" key={intent}>{intent.replaceAll('_', ' ')}</span>)}</div>}
-      {result.clarification_question && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>{result.clarification_question}</span></div>}
+    <section className="assistant-hero glass"><div className="assistant-hero__visual"><div className="voice-orb" aria-hidden="true"><span className="voice-orb__inner"><Icon name="soundwave" size={32} /></span><i /><i /><i /></div><span className="orb-caption"><span className="orb-caption__dot" /> READY TO ASSIST</span></div><div className="assistant-hero__content"><p className="panel-kicker">LABNEXUS · INTELLIGENT VOICE ASSISTANT</p><h2>Ask. Explore. Understand.</h2><p>Ask a question using Wispr Flow or manual text input. You can also request authorized computer status, fault history or similar problems from LabNexus.</p><div className="instruction-steps"><span><b>01</b> Enter a question</span><span><b>02</b> Review your text</span><span><b>03</b> Read the response</span></div></div></section>
+    {voiceStatusError && !developerDemo && <p className="clarification-box" role="alert">{voiceStatusError} <button type="button" className="text-button" onClick={() => setVoiceStatusAttempt(n => n + 1)}>Retry</button></p>}
+    <GlassPanel className="transcription-panel"><div className="panel-heading"><div><p className="panel-kicker">DESCRIBE YOUR REQUEST</p><h2>What would you like help with?</h2></div></div><label className="sr-only" htmlFor="transcription">Describe your request</label><textarea id="transcription" className="transcription-input" value={text} onChange={(event) => { if (result?.originalText) previousTextRef.current = result.originalText; setText(event.target.value); setResult(null); setLabId(''); setComputerId(''); setFaultId('') }} placeholder="Ask a question or request LabNexus information..." rows={5} maxLength={3000} /><div className="transcription-footer"><span>{text.length}/3000 characters · Use Wispr Flow or type manually. Review your request before interpretation.</span><span><button type="button" className="text-button" onClick={() => prepareInput('')} disabled={!text}>Clear</button> <button type="button" className="button button--primary" onClick={interpret} disabled={!text.trim() || busy || !voiceReady}>{busy ? 'Interpreting…' : 'Interpret Text'} <Icon name="arrow-right" size={14} /></button></span></div>{(developerDemo || (voiceReady && voiceStatus?.provider === 'groq')) && <label className="helper-note"><input type="checkbox" checked={aiConsent} disabled={!developerDemo && !consentSessionId} onChange={e => onAiConsentChange?.(e.target.checked)} /> Allow sending my questions to Groq for this login session.</label>}{(developerDemo || (voiceReady && voiceStatus?.provider === 'groq')) && <p className="helper-note">AI responses are powered by Groq. Avoid entering sensitive information.</p>}{voiceReady && voiceStatus?.provider === 'groq' && !consentSessionId && !developerDemo && <p className="helper-note" role="status">Sign out and sign in again to enable session consent.</p>}{voiceReady && voiceStatus?.provider !== 'groq' && voiceStatus?.message && <p className="helper-note">{voiceStatus.message}</p>}{interpretError && <ErrorState error={interpretError} />}</GlassPanel>
+    <div className="assistant-columns"><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">TRY A PHRASE</p><h2>Example commands</h2></div></div><div className="example-command-list">{examples.map((example) => <button type="button" className="example-command" onClick={() => prepareInput(example)} key={example}><span className="example-command__icon"><Icon name="quote" size={15} /></span><span>{example}</span><Icon name="arrow-up-right" size={14} /></button>)}</div><p className="helper-note">{isPublicDemo ? 'Examples are inserted as text and are not Wispr Flow dictation. Public demo actions never write records.' : 'Examples insert editable text. Confirm any record action separately.'}</p></GlassPanel><GlassPanel className="assistant-status-panel"><span className="feature-icon feature-icon--purple"><Icon name="spark" size={19} /></span><p className="panel-kicker">INTERPRETATION STATUS</p><h2>{developerDemo ? 'Developer Groq demonstration' : voiceStatus?.configured ? 'Optional AI configured' : 'Local rules available'}</h2><p>{developerDemo ? 'With your consent, the reviewed question is sent to Groq after privacy filtering. Use synthetic questions only. No commands run automatically.' : voiceStatus?.configured ? 'Optional AI answers are displayed for review and do not execute actions.' : 'Local rules use authorized records and supported checks. They do not confirm a root cause.'}</p><span className="phase-tag">Wispr Flow remains external dictation</span></GlassPanel></div>
+    {result && <GlassPanel className="voice-result-panel" aria-live="polite"><div className="panel-heading"><div><p className="panel-kicker">{result.response_kind === 'action' ? (isPublicDemo ? 'READ-ONLY DEMONSTRATION' : 'REVIEW BEFORE ACTION') : 'ASSISTANT RESPONSE'}</p><h2>{result.guidance?.answer_source === 'groq' ? 'Answer and local records' : result.response_kind === 'action' ? 'Interpretation and matching records' : 'How LabNexus can help'}</h2></div><span className={`source-badge source-badge--${result.source}`}>{result.source === 'live_ai' ? 'Live AI' : 'Local rules'}</span></div><p className="helper-note">{result.provider_message}</p>{!readOnlyGuidance && result.response_message && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>{result.response_message}</span></div>}{!readOnlyGuidance && result.intents.length > 0 && <div className="intent-chips">{result.intents.map((intent) => <span className="intent-chip" key={intent}>{intent.replaceAll('_', ' ')}</span>)}</div>}
+      <VoiceGuidance guidance={result.guidance} />
+      {!readOnlyGuidance && result.clarification_question && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>{result.clarification_question}</span></div>}
       {shouldShowVoiceInformationalResponse(result) && <div className="example-command-list voice-suggestions">{examples.slice(0, result.response_kind === 'unsafe_action' ? 3 : 4).map((example) => <button type="button" className="example-command" key={example} onClick={() => prepareInput(example)}><span className="example-command__icon"><Icon name="quote" size={15} /></span><span>{example}</span><Icon name="arrow-up-right" size={14} /></button>)}</div>}
-      {(result.computer_candidates.length > 0 || result.examination_profile?.laboratory_candidates?.length > 0) && <label className="field-label">Choose laboratory context<select className="standalone-select" value={labId} onChange={(event) => setLabId(event.target.value)}><option value="">Select laboratory</option>{labs.map((lab) => <option key={lab.id} value={lab.id}>{lab.name}</option>)}</select><small>PC codes may repeat across laboratories; LabNexus will not choose one arbitrarily. Select a lab and interpret again to calculate its readiness.</small></label>}
+      {(result.computer_candidates.length > 0 || result.guidance?.candidates?.length > 0 || result.examination_profile?.laboratory_candidates?.length > 0) && <label className="field-label">Choose laboratory context<select className="standalone-select" value={labId} onChange={(event) => setLabId(event.target.value)}><option value="">Select laboratory</option>{labs.map((lab) => <option key={lab.id} value={lab.id}>{lab.name}</option>)}</select><small>PC codes may repeat across laboratories; LabNexus will not choose one arbitrarily. Select a lab and interpret again to calculate its readiness.</small></label>}
       {needsComputer && <label className="field-label">Computer<select className="standalone-select" value={computerId} onChange={(event) => setComputerId(event.target.value)}><option value="">Select computer</option>{computers.filter((computer) => !labId || String(computer.lab_id) === labId).map((computer) => <option key={computer.id} value={computer.id}>{computer.pc_code} · {labs.find((lab) => lab.id === computer.lab_id)?.name}</option>)}</select></label>}
-      {result.response_kind === 'action' && selectedComputer && <div className="voice-context-card"><strong>{selectedComputer.pc_code}</strong><span>{selectedComputer.lab_name || labs.find((lab) => lab.id === selectedComputer.lab_id)?.name}</span><StatusPill value={selectedComputer.status} />{result.computer_status && <div className="diagnostic-mini-list">{result.computer_status.latest_diagnostics.map((check) => <span key={check.check_name}>{check.check_name.replaceAll('_',' ')} · {check.result} · {check.data_source}</span>)}</div>}</div>}
-      {isVoiceMutationIntent(result, 'REPORT_FAULT') && !createdFault && <div className="voice-edit-grid"><label>Application <span className="optional">optional</span><input value={application} maxLength={120} onChange={(event) => setApplication(event.target.value)} /></label><label>Fault title<input value={faultTitle} maxLength={240} onChange={(event) => setFaultTitle(event.target.value)} /></label><label className="form-wide">Reported symptoms<textarea rows={3} value={symptoms} onChange={(event) => setSymptoms(event.target.value)} /><small>These are user-reported symptoms, not a confirmed cause.</small></label></div>}
-      {result.possible_duplicates.length > 0 && <div className="possible-duplicates"><strong>Possible duplicate open reports</strong><p>These unresolved reports may describe the same current incident. Review before creating another report.</p>{result.possible_duplicates.map((fault) => <p key={fault.id}><Link to={`/computers/${fault.computer_id}`}>#{fault.id} · {fault.pc_code} · {fault.title} ({fault.status})</Link></p>)}<label className="confirm-check"><input type="checkbox" checked={duplicateReviewed} onChange={(event) => setDuplicateReviewed(event.target.checked)} />I reviewed these possible duplicates and still want a new report.</label></div>}
-      {result.possible_recurring?.length > 0 && <div className="recurring-issues"><strong>Similar resolved incidents</strong><p>These are historical recurrences, not duplicate reports of the current incident.</p>{result.possible_recurring.map((fault) => <p key={fault.id}><Link to={`/computers/${fault.computer_id}`}>#{fault.id} · {fault.pc_code} · {fault.title} · resolved</Link></p>)}</div>}
-      {result.knowledge_matches.length > 0 && <div className="voice-matches"><h3><Icon name="book" size={16} /> Ranked verified solutions from LabNexus records</h3>{result.knowledge_matches.map((match) => <SolutionMatchCard match={match} compact key={match.id} />)}</div>}
-      {result.response_kind === 'action' && result.intents.includes('FIND_SOLUTION') && result.knowledge_matches.length === 0 && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>No relevant verified solution was found in the current demonstration knowledge base. Escalate to a lab assistant and document a repair after testing it. <Link to="/faults">Open fault reports</Link></span></div>}
-      {isVoiceMutationIntent(result, 'LOG_REPAIR') && !createdRepair && <div className="voice-edit-grid"><label className="form-wide">Repair performed<input value={repairDescription} onChange={(event) => setRepairDescription(event.target.value)} placeholder="Describe exactly what was done…" /></label>{result.fault_candidates.length > 0 && <label>Fault to update<select className="standalone-select" value={faultId} onChange={(event) => setFaultId(event.target.value)}><option value="">Select fault</option>{result.fault_candidates.map((fault) => <option value={fault.id} key={fault.id}>#{fault.id} · {fault.title}</option>)}</select></label>}</div>}
+      {!result.guidance && result.response_kind === 'action' && selectedComputer && <div className="voice-context-card"><strong>{selectedComputer.pc_code}</strong><span>{selectedComputer.lab_name || labs.find((lab) => lab.id === selectedComputer.lab_id)?.name}</span></div>}
+      {voiceMutationAllowed(result, 'REPORT_FAULT') && !createdFault && <div className="voice-edit-grid"><label>Application <span className="optional">optional</span><input value={application} maxLength={120} onChange={(event) => setApplication(event.target.value)} /></label><label>Fault title<input value={faultTitle} maxLength={240} onChange={(event) => setFaultTitle(event.target.value)} /></label><label className="form-wide">Reported symptoms<textarea rows={3} value={symptoms} onChange={(event) => setSymptoms(event.target.value)} /><small>These are user-reported symptoms, not a confirmed cause.</small></label></div>}
+      {!readOnlyGuidance && result.possible_duplicates.length > 0 && <div className="possible-duplicates"><strong>Possible duplicate open reports</strong><p>These unresolved reports may describe the same current incident. Review before creating another report.</p>{result.possible_duplicates.map((fault) => <p key={fault.id}><Link to={`/computers/${fault.computer_id}`}>#{fault.id} · {fault.pc_code} · {fault.title} ({fault.status})</Link></p>)}<label className="confirm-check"><input type="checkbox" checked={duplicateReviewed} onChange={(event) => setDuplicateReviewed(event.target.checked)} />I reviewed these possible duplicates and still want a new report.</label></div>}
+      {!result.guidance && result.possible_recurring?.length > 0 && <div className="recurring-issues"><strong>Similar resolved incidents</strong><p>These are historical recurrences, not duplicate reports of the current incident.</p>{result.possible_recurring.map((fault) => <p key={fault.id}><Link to={`/computers/${fault.computer_id}`}>#{fault.id} · {fault.pc_code} · {fault.title} · resolved</Link></p>)}</div>}
+      {!result.guidance && result.knowledge_matches.length > 0 && <div className="voice-matches"><h3><Icon name="book" size={16} /> Ranked verified solutions from LabNexus records</h3>{result.knowledge_matches.map((match) => <SolutionMatchCard match={match} compact key={match.id} />)}</div>}
+      {result.response_kind === 'action' && result.intents.includes('FIND_SOLUTION') && !result.guidance && result.knowledge_matches.length === 0 && <div className="clarification-box" role="status"><Icon name="info" size={16} /><span>No relevant verified solution was found in the current demonstration knowledge base. Escalate to a lab assistant and document a repair after testing it. <Link to="/faults">Open fault reports</Link></span></div>}
+      {voiceMutationAllowed(result, 'LOG_REPAIR') && !createdRepair && <div className="voice-edit-grid"><label className="form-wide">Repair performed<input value={repairDescription} onChange={(event) => setRepairDescription(event.target.value)} placeholder="Describe exactly what was done…" /></label>{result.fault_candidates.length > 0 && <label>Fault to update<select className="standalone-select" value={faultId} onChange={(event) => setFaultId(event.target.value)}><option value="">Select fault</option>{result.fault_candidates.map((fault) => <option value={fault.id} key={fault.id}>#{fault.id} · {fault.title}</option>)}</select></label>}</div>}
       {result.examination_profile && <div className="voice-context-card"><strong>{result.examination_profile.name}{result.examination_profile.laboratory ? ` · ${result.examination_profile.laboratory.name}` : ''}</strong><span>{result.examination_profile.message || 'Select a laboratory and interpret again to assess stored checks.'}</span><div className="diagnostic-mini-list">{result.examination_profile.required_checks.map((check) => <span key={check.check_name}>{check.check_name} · expected {check.expected_result}</span>)}</div>{result.readiness_assessment && <><div className="readiness-voice-summary"><b>{result.readiness_assessment.summary.readiness_percentage}% ready</b><span>{result.readiness_assessment.summary.ready_computers} of {result.readiness_assessment.summary.total_computers} computers have fresh passing sample checks.</span>{result.readiness_assessment.computers.filter((computer) => computer.readiness_status !== 'ready').slice(0, 5).map((computer) => <span key={computer.computer_id}><Link to={`/computers/${computer.computer_id}`}>{computer.pc_code}</Link> · {computer.readiness_status}: {computer.main_issue}</span>)}<Link to="/exams">Open examination readiness</Link></div><span className="sample-label">Stored demonstration diagnostics · not a live check</span></>}</div>}
-      {result.missing_information.length > 0 && <p className="helper-note">Still needed: {result.missing_information.join(', ').replaceAll('_', ' ')}. Edit the text or select the missing record, then interpret again.</p>}
+      {!readOnlyGuidance && result.missing_information.length > 0 && <p className="helper-note">Still needed: {result.missing_information.join(', ').replaceAll('_', ' ')}. Edit the text or select the missing record, then interpret again.</p>}
       {createdFault && <div className="success-box" role="status">Fault #{createdFault.id} was saved as open. No cause was inferred. <Link to="/faults">View fault reports</Link></div>}
-      {isPublicDemo && (isVoiceMutationIntent(result, 'REPORT_FAULT') || isVoiceMutationIntent(result, 'LOG_REPAIR')) && <div className="clarification-box" role="note"><Icon name="info" size={16} /><span>This hosted demonstration is read-only. You can review the interpretation and related sample records, but no fault or repair will be saved.</span></div>}
-      {!isPublicDemo && isVoiceMutationIntent(result, 'REPORT_FAULT') && !createdFault && <div className="voice-actions"><button className="button button--primary" onClick={createFault} disabled={!reportReady || !canReport || busy}>{busy ? 'Saving…' : 'Confirm and create fault'}</button>{!actor && <span>Choose a demo role in the top bar. This is a local demo selector, not authentication.</span>}</div>}
-      {!isPublicDemo && isVoiceMutationIntent(result, 'LOG_REPAIR') && !createdRepair && <div className="voice-actions"><button className="button button--primary" onClick={createRepair} disabled={!repairReady || !canRepair || busy}>{busy ? 'Saving…' : 'Confirm and save unverified repair'}</button><span>A repair attempt does not resolve the fault or create trusted knowledge.</span></div>}
+      {isPublicDemo && (voiceMutationAllowed(result, 'REPORT_FAULT') || voiceMutationAllowed(result, 'LOG_REPAIR')) && <div className="clarification-box" role="note"><Icon name="info" size={16} /><span>This hosted demonstration is read-only. You can review the interpretation and related sample records, but no fault or repair will be saved.</span></div>}
+      {!isPublicDemo && voiceMutationAllowed(result, 'REPORT_FAULT') && !createdFault && <div className="voice-actions"><button className="button button--primary" onClick={createFault} disabled={!reportReady || !canReport || busy}>{busy ? 'Saving…' : 'Confirm and create fault'}</button>{!actor && <span>Choose a demo role in the top bar. This is a local demo selector, not authentication.</span>}</div>}
+      {!isPublicDemo && voiceMutationAllowed(result, 'LOG_REPAIR') && !createdRepair && <div className="voice-actions"><button className="button button--primary" onClick={createRepair} disabled={!repairReady || !canRepair || busy}>{busy ? 'Saving…' : 'Confirm and save unverified repair'}</button><span>A repair attempt does not resolve the fault or create trusted knowledge.</span></div>}
       {createdRepair && !verificationResult && <section className="verification-box"><h3>Repair attempt #{createdRepair.id} saved as unverified</h3><p>A separate human verification is required before the fault can be resolved.</p><label className="field-label">Verification evidence<textarea className="standalone-textarea" rows={3} value={verificationDetails} onChange={(event) => setVerificationDetails(event.target.value)} placeholder="Describe the test performed and its observed result…" /></label><label className="confirm-check"><input type="checkbox" checked={verificationConfirmed} onChange={(event) => setVerificationConfirmed(event.target.checked)} />I performed or reviewed this test and confirm this outcome.</label><div className="verification-actions"><button className="button button--primary" onClick={() => verifyRepair('verified')} disabled={!canRepair || !verificationConfirmed || !verificationDetails.trim() || busy}>Confirm successful verification</button><button className="button button--quiet" onClick={() => verifyRepair('failed')} disabled={!canRepair || !verificationConfirmed || !verificationDetails.trim() || busy}>Record failed verification</button></div></section>}
       {verificationResult && <div className="success-box" role="status">Repair recorded as {verificationResult.verification_status}. {verificationResult.knowledge_entry_id ? 'A verified knowledge entry now retains its source.' : 'No knowledge entry was created.'} <Link to="/repairs">View repair history</Link></div>}
       {mutationError && <ErrorState error={mutationError} />}
@@ -541,7 +575,7 @@ function AnalyticsPage() {
 }
 
 function SettingsPage({ health, actor, users, setActor }) {
-  return <><PageHeading eyebrow="PREFERENCES" title="Settings" description="Demo environment and connection information for this LabNexus instance." /><div className="settings-grid">{isPublicDemo ? <GlassPanel><div className="panel-heading"><div><p className="panel-kicker">PUBLIC DEMONSTRATION</p><h2>Fictional sample data</h2></div><span className="feature-icon feature-icon--purple"><Icon name="info" size={18} /></span></div><p className="settings-copy">This hosted demo is read-only. Demo role selection and record-changing operations are unavailable. Real computer monitoring is limited to the local installation.</p></GlassPanel> : <GlassPanel><div className="panel-heading"><div><p className="panel-kicker">DEMO ROLE</p><h2>Local evaluation access</h2></div><span className="feature-icon feature-icon--purple"><Icon name="user" size={18} /></span></div><p className="settings-copy">Choose a fictional demo actor for local sample-data mutations. This selector is not production authentication.</p><label className="field-label">Current demo actor<select className="standalone-select" value={actor?.id || ''} onChange={(event) => setActor(users.find((user) => String(user.id) === event.target.value) || null)}><option value="">No actor selected</option>{users.map((user) => <option key={user.id} value={user.id}>{user.name} · {user.role.replaceAll('_', ' ')}</option>)}</select></label><div className="security-note"><Icon name="shield" size={16} /><span>Demo API access is intended for local evaluation. Do not expose demo mutations publicly.</span></div></GlassPanel>}<GlassPanel><div className="panel-heading"><div><p className="panel-kicker">SERVICE STATUS</p><h2>Backend connection</h2></div><span className="feature-icon feature-icon--blue"><Icon name="pulse" size={18} /></span></div><div className="settings-health"><StatusPill value={health.state === 'connected' ? 'healthy' : health.state === 'connecting' ? 'unchecked' : 'offline'} /><strong>{health.label}</strong></div><p className="settings-copy">{health.detail}</p><p className="settings-footnote">Application v{frontendPackage.version} · API requests use the relative <code>/api</code> path.</p></GlassPanel></div></>
+  return <><PageHeading eyebrow="PREFERENCES" title="Settings" description="Demo environment and connection information for this LabNexus instance." /><div className="settings-grid">{isPublicDemo ? <GlassPanel><div className="panel-heading"><div><p className="panel-kicker">PUBLIC DEMONSTRATION</p><h2>Fictional sample data</h2></div><span className="feature-icon feature-icon--purple"><Icon name="info" size={18} /></span></div><p className="settings-copy">This hosted demo is read-only. Demo role selection and record-changing operations are unavailable. Real computer monitoring is limited to the local installation.</p></GlassPanel> : <GlassPanel><div className="panel-heading"><div><p className="panel-kicker">DEMO ROLE</p><h2>Local evaluation access</h2></div><span className="feature-icon feature-icon--purple"><Icon name="user" size={18} /></span></div><p className="settings-copy">Signed in as {actor?.name} · {actor?.role === 'faculty' ? 'Lab Faculty' : actor?.role?.replaceAll('_', ' ')}. Access is managed by an administrator.</p></GlassPanel>}<GlassPanel><div className="panel-heading"><div><p className="panel-kicker">SERVICE STATUS</p><h2>Backend connection</h2></div><span className="feature-icon feature-icon--blue"><Icon name="pulse" size={18} /></span></div><div className="settings-health"><StatusPill value={health.state === 'connected' ? 'healthy' : health.state === 'connecting' ? 'unchecked' : 'offline'} /><strong>{health.label}</strong></div><p className="settings-copy">{health.detail}</p><p className="settings-footnote">Application v{frontendPackage.version} · API requests use the relative <code>/api</code> path.</p></GlassPanel></div></>
 }
 
 function ComputerDetailsPage() {
@@ -577,9 +611,28 @@ function useMonitoringDirectory() {
   return { devices: directory.items, loading: directory.loading, error: directory.error, refresh }
 }
 
-function MonitoringDirectoryPage() {
+function MonitoringDirectoryPage({ isolatedFullDemo = false }) {
   if (isPublicDemo) return <MonitoringLocalOnlyNotice />
+  if (isolatedFullDemo) return <SampleMonitoringPage />
   return <LocalMonitoringDirectoryPage />
+}
+
+function SampleMonitoringPage() {
+  const { data, loading, error, refresh } = useResource('/api/computers?limit=100')
+  return <>
+    <PageHeading eyebrow="FICTIONAL SAMPLE DATA" title="Computer monitoring" description="Review stored sample health and diagnostic history. No physical agents are connected in this demonstration." />
+    {loading && <LoadingState />}{error && <ErrorState error={error} retry={refresh} />}
+    {data && <GlassPanel className="table-panel"><div className="table-scroll"><table>
+      <thead><tr><th>Computer</th><th>Recorded health</th><th>Diagnostics</th></tr></thead>
+      <tbody>{data.items.map(computer => <tr key={computer.id}><td>{computer.pc_code}</td>
+        <td><StatusPill value={computer.status} /></td><td><Link className="subtle-link" to={`/computers/${computer.id}`}>View sample checks</Link></td></tr>)}</tbody>
+    </table></div></GlassPanel>}
+  </>
+}
+
+function SampleMonitoringRedirect() {
+  const { computerId } = useParams()
+  return <Navigate to={`/computers/${computerId}`} replace />
 }
 
 function MonitoringLocalOnlyNotice() {
@@ -687,26 +740,6 @@ function LocalMonitoringDirectoryPage() {
     <GlassPanel className="monitoring-registration-note"><strong>Guided setup</strong><p>Register a computer, download its short-lived private setup package, install the read-only agent on that computer, and wait for its authenticated heartbeat. Real device records are separate from fictional demo data.</p></GlassPanel>
     <p className="monitoring-updated">Registry and connection status refresh every 30 seconds. Connection status uses the configured authenticated heartbeat timeout; it is separate from diagnostic health.</p>
   </>
-}
-
-function MonitoringComputerPanel({ computer }) {
-  const online = connectionState(computer) === 'connected'
-  return <GlassPanel className="monitoring-device">
-    <header className="monitoring-device__header">
-      <div className="monitoring-device__identity"><span className="monitoring-device__icon"><Icon name="laptop" size={25} /></span><div><p className="panel-kicker">REGISTERED COMPUTER</p><h2>{computer.display_name || computer.pc_code}</h2><p>{computer.pc_code} · {computer.lab_name} · {computer.operating_system || 'Operating system not reported'}</p>{computer.description && <p>{computer.description}</p>}</div></div>
-      <div className="monitoring-device__states"><span className={`monitoring-connection monitoring-connection--${online ? 'online' : 'offline'}`} role="status"><i aria-hidden="true" />{online ? 'Online' : 'Offline'}</span><span className="monitoring-device__health"><small>Recorded health</small><StatusPill value={computer.status} /></span></div>
-    </header>
-    <MonitoringResourceVisuals computer={computer} />
-    <section className="monitoring-diagnostics" aria-label={`Additional diagnostic information for ${computer.pc_code}`}>
-      <div className="monitoring-diagnostics__heading"><div><p className="panel-kicker">LATEST AGENT OBSERVATIONS</p><h3>Additional diagnostics</h3></div><span className="monitoring-diagnostics__source">Authenticated agent data</span></div>
-      {computer.diagnostics.length ? <div className="monitoring-diagnostics__list">{computer.diagnostics.map((check) => <div className="monitoring-diagnostic-row" key={check.id}>
-        <strong>{check.check_name.replaceAll('_', ' ')}</strong><span>{['cpu_usage', 'ram_usage', 'disk_space'].includes(check.check_name) && Number.isFinite(check.measured_value) ? `${check.measured_value}%` : check.measured_value ?? '—'}</span><StatusPill value={check.is_stale ? 'stale' : check.result} />
-        <small>{check.is_stale || !online ? 'Last recorded' : 'Checked'} {new Date(check.checked_at).toLocaleString()}</small>{check.details && <details><summary>Details</summary><span>{check.details}</span></details>}
-      </div>)}</div> : <EmptyState title="No diagnostic data received" detail="This registered device has not submitted any diagnostic observations." />}
-    </section>
-    <div className="monitoring-device__timestamps"><span><small>Last heartbeat</small><strong>{computer.last_seen_at ? new Date(computer.last_seen_at).toLocaleString() : 'Never reported'}</strong></span><span><small>Latest diagnostic received</small><strong>{computer.latest_diagnostic_at ? new Date(computer.latest_diagnostic_at).toLocaleString() : 'No report received'}</strong></span></div>
-    <p className="monitoring-updated">{online ? 'Current readings refresh every 30 seconds.' : 'Device is offline; any previous readings are historical.'} Status retrieved {new Date(computer.generated_at || Date.now()).toLocaleString()}.</p>
-  </GlassPanel>
 }
 
 function MonitoringCredentialManagement({ device, refresh, onRevoked, onDeleted }) {
@@ -853,13 +886,15 @@ function LocalMonitoringComputerPage() {
     requestController.current?.abort(); dispatch({ type: 'device_changed' }); navigate('/monitoring')
   }
   return <>
-    <button className="back-link" onClick={backToDevices}><Icon name="arrow-left" size={15} /> Back to devices</button>
+    {!(authenticated && computer) && <button className="back-link" onClick={backToDevices}><Icon name="arrow-left" size={15} /> Back to devices</button>}
     {directory.error && !selected && <ErrorState error={directory.error} retry={() => directory.refresh()} />}
     {directory.loading && !selected && <LoadingState label="Loading registered computer…" />}
     {!directory.loading && !directory.error && !selected && <GlassPanel><EmptyState title="Registered computer not found" detail="This computer is not present in the local monitoring registry. No other device was selected." /></GlassPanel>}
     {selected && <>
-      <PageHeading eyebrow={selected.lab_name} title={selected.display_name || selected.pc_code} description={`${selected.pc_code} · ${selected.operating_system || 'Operating system not reported'} · ${authenticated ? 'Authorized monitoring session.' : 'Device diagnostics require operator verification.'}`} action={<span className={`monitoring-connection monitoring-connection--${selected.connection_status}`} role="status"><i aria-hidden="true" />{selected.connection_status}</span>} />
-      {authenticated && <><div className="monitoring-detail-actions"><span className="security-note"><Icon name="shield" size={15} /> Persistent operator session · details refresh every 30 seconds</span><button className="button button--quiet" onClick={lockMonitoring}>Lock monitoring</button></div>{error && <p className="helper-note" role="status">{error}</p>}{computer ? <MonitoringComputerPanel computer={computer} /> : loading ? <LoadingState label="Loading authorized computer diagnostics…" /> : null}</>}
+      {!(authenticated && computer) && <PageHeading eyebrow={selected.lab_name} title={selected.display_name || selected.pc_code} description={`${selected.pc_code} · ${selected.operating_system || 'Operating system not reported'} · ${authenticated ? 'Authorized monitoring session.' : 'Device diagnostics require operator verification.'}`} action={<span className={`monitoring-connection monitoring-connection--${selected.connection_status}`} role="status"><i aria-hidden="true" />{selected.connection_status}</span>} />}
+      {authenticated && <>{error && <p className="helper-note" role="status">{error}</p>}{computer && <MonitoringDevicePanel computer={computer} />}
+        <div className="monitoring-detail-actions"><span className="security-note"><Icon name="shield" size={15} /> Persistent operator session · details refresh every 30 seconds</span><button className="button button--quiet" onClick={lockMonitoring}>Lock monitoring</button></div>
+        {!computer && loading && <LoadingState label="Loading authorized computer diagnostics…" />}</>}
       {authenticated && computer && <MonitoringCredentialManagement device={{ ...selected, ...computer }} refresh={directory.refresh} onRevoked={backToDevices} onDeleted={async (deleted) => { const message = `${deleted.display_name || deleted.pc_code} was removed from the active device registry. Historical records were kept.`; requestController.current?.abort(); dispatch({ type: 'device_changed' }); announceMonitoringDeviceDeletion(deleted, message); await directory.refresh(); navigate('/monitoring', { state: { monitoringNotice: message } }) }} />}
       {!authenticated && !sessionChecked && <LoadingState label="Checking monitoring access…" />}
       {!authenticated && sessionChecked && <GlassPanel className="monitoring-device-access"><div><p className="panel-kicker">OPERATOR VERIFICATION</p><h2>Configure monitoring access</h2><p>Registration proves that this device is part of the local directory. Enter the installation-level operator token once to create a persistent, expiring browser session. The device agent token is not used here.</p><form onSubmit={(event) => { event.preventDefault(); verifyAndLoad() }} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => dispatch({ type: 'token_changed', token: event.target.value })} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Verifying…' : 'Configure'}</button></form>{error && <ErrorState error={error} retry={() => verifyAndLoad()} />}</div></GlassPanel>}
@@ -872,25 +907,67 @@ function NotFoundPage() { return <GlassPanel className="not-found"><span classNa
 export default function App() {
   const [health, setHealth] = useState({ state: 'connecting', label: 'Connecting', detail: 'Checking the LabNexus API…' })
   const [theme, setTheme] = useState(getInitialTheme)
-  const [users, setUsers] = useState([])
-  const [actor, setActorState] = useState(() => {
-    if (isPublicDemo) return null
-    try { return JSON.parse(localStorage.getItem('labnexus-demo-actor') || 'null') } catch { return null }
-  })
-  const setActor = (nextActor) => { if (isPublicDemo) return; setActorState(nextActor); if (nextActor) localStorage.setItem('labnexus-demo-actor', JSON.stringify(nextActor)); else localStorage.removeItem('labnexus-demo-actor') }
+  const [users] = useState([])
+  const [staff, setStaff] = useState(null)
+  const { aiConsent, consentSessionId, onAiConsentChange, resetConsent } = useGroqConsent(staff)
+  const [isolatedFullDemo, setIsolatedFullDemo] = useState(null)
+  useEffect(() => {
+    let active = true
+    setIsolatedFullDemo(staff && !isHostedPreview ? null : false)
+    if (staff && !isHostedPreview) getVoiceStatus()
+      .then(status => { if (active) setIsolatedFullDemo(status.isolated_full_demo === true) })
+      .catch(() => { if (active) setIsolatedFullDemo(false) })
+    return () => { active = false }
+  }, [staff])
+  const [authReady, setAuthReady] = useState(isHostedPreview)
+  const [authError, setAuthError] = useState('')
+  const navigate = useNavigate()
+  useEffect(() => {
+    if (isHostedPreview) return
+    let active = true
+    getStaffSession().then(data => { if (active) setStaff(data) })
+      .catch(error => { if (active && error.status === 401) clearExpiredGroqConsent() })
+      .finally(() => { if (active) setAuthReady(true) })
+    return () => { active = false }
+  }, [])
+  const actor = staff ? { id: staff.id, role: staff.role, name: staff.username } : null
+  const setActor = () => {} // Local privileges come exclusively from the server session.
+  async function logout() {
+    try { await signOutStaff(); resetConsent(); setStaff(null); setAuthError(''); navigate('/complaints') }
+    catch (error) {
+      if (error.status === 401) { resetConsent(); setStaff(null); setAuthError(''); navigate('/complaints') }
+      else setAuthError(error.message)
+    }
+  }
+  useEffect(() => {
+    const expired = () => { setStaff(null); navigate('/complaints') }
+    window.addEventListener('labnexus:staff-expired', expired)
+    return () => window.removeEventListener('labnexus:staff-expired', expired)
+  }, [navigate])
   useLayoutEffect(() => { applyTheme(theme) }, [theme])
   const refreshHealth = useCallback(() => getHealth().then(setHealth), [])
   useEffect(() => { refreshHealth(); const timer = window.setInterval(refreshHealth, 60000); return () => window.clearInterval(timer) }, [refreshHealth])
-  useEffect(() => { requestJson('/api/users?limit=100').then((data) => { setUsers(data.items); if (actor && !data.items.some((user) => user.id === actor.id)) setActorState(null) }).catch(() => setUsers([])) }, [])
-  return <AppShell health={health} actor={actor} users={users} setActor={setActor} theme={theme} onThemeToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}><Routes>
+  if (!authReady) return <LoadingState label="Checking access…" />
+  return <AppShell health={health} actor={actor} users={users} setActor={setActor} staff={staff} onLogout={logout} theme={theme} isolatedFullDemo={isolatedFullDemo} onThemeToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>
+    {authError && <ErrorState error={authError} />}
+    {!isHostedPreview && !staff ? <Routes>
+      <Route path="/complaints" element={<StudentComplaints />} />
+      <Route path="/staff/sign-in" element={<StaffLogin onLogin={(data) => { setStaff(data); navigate('/') }} />} />
+      <Route path="*" element={<Navigate to="/complaints" replace />} />
+    </Routes> : <Routes>
+    {!isHostedPreview && <Route path="/complaints" element={<StudentComplaints staff role={staff.role} />} />}
+    {!isHostedPreview && staff?.role === 'admin' && <Route path="/staff/users" element={<StaffManagement />} />}
+    {!isHostedPreview && ['admin', 'lab_assistant'].includes(staff?.role) && <Route path="/staff/labs" element={<LabManagement role={staff.role} />} />}
+    {!isHostedPreview && <Route path="/staff/sign-in" element={<StaffLogin onLogin={(data) => { setStaff(data); navigate('/') }} />} />}
     <Route path="/" element={<DashboardPage />} />
-    <Route path="/assistant" element={<AssistantPage actor={actor} />} />
+    <Route path="/assistant" element={<AssistantPage actor={actor} aiConsent={aiConsent} consentSessionId={consentSessionId} onAiConsentChange={onAiConsentChange} />} />
     <Route path="/labs" element={<LaboratoriesPage />} />
     <Route path="/computers" element={<ComputersPage />} />
     <Route path="/computers/:computerId" element={<ComputerDetailsPage />} />
-    <Route path="/monitoring" element={<MonitoringDirectoryPage />} />
-    <Route path="/monitoring/:computerId" element={<MonitoringComputerPage />} />
+    <Route path="/monitoring" element={isolatedFullDemo === null ? <LoadingState /> : <MonitoringDirectoryPage isolatedFullDemo={isolatedFullDemo} />} />
+    <Route path="/monitoring/:computerId" element={isolatedFullDemo === null ? <LoadingState /> : isolatedFullDemo ? <SampleMonitoringRedirect /> : <MonitoringComputerPage />} />
     <Route path="/faults" element={<FaultsPage actor={actor} />} />
+    {!isHostedPreview && <Route path="/common-faults" element={<CommonFaults role={staff?.role} />} />}
     <Route path="/faults/:faultId" element={<FaultRecordPage />} />
     <Route path="/repairs" element={<RepairsPage actor={actor} />} />
     <Route path="/knowledge" element={<KnowledgePage />} />
@@ -899,5 +976,5 @@ export default function App() {
     <Route path="/analytics" element={<AnalyticsPage />} />
     <Route path="/settings" element={<SettingsPage health={health} actor={actor} users={users} setActor={setActor} />} />
     <Route path="*" element={<NotFoundPage />} />
-  </Routes></AppShell>
+  </Routes>}</AppShell>
 }

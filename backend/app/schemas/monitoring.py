@@ -52,6 +52,122 @@ class AgentDiagnosticInput(APIModel):
 
 class DiagnosticBatchRequest(APIModel):
     diagnostics: list[AgentDiagnosticInput] = Field(min_length=1, max_length=100)
+    telemetry: "AdvancedTelemetry | None" = None
+    extended_monitoring_enabled: bool | None = None
+    icon_references_unchanged: bool = False
+
+    @model_validator(mode="after")
+    def validate_collection_setting(self):
+        if self.extended_monitoring_enabled is False and self.telemetry is not None:
+            raise ValueError("Extended telemetry cannot accompany a disabled collection setting.")
+        if self.icon_references_unchanged and (self.telemetry is None or any(
+                item.icon_sha256 for item in self.telemetry.software + self.telemetry.activity)):
+            raise ValueError("Unchanged icon references require telemetry without explicit icon hashes.")
+        return self
+
+
+class SoftwareEntry(APIModel):
+    name: str = Field(min_length=1, max_length=80, pattern=r"^[\w .+()#&,'®™\-]+$")
+    category: Literal["desktop", "runtimes", "tools", "databases", "libraries"]
+    version: str | None = Field(default=None, max_length=80, pattern=r"^[\w .+()#&,'®™\-]+$")
+    source: Literal["installed", "desktop_entry", "executable", "package_metadata"]
+    environment: Literal["academic_python", "agent_python"] | None = None
+    process_key: str | None = Field(default=None, max_length=80, pattern=r"^[\w .+()#&,'®™\-]+$")
+    running_state: Literal["running", "not_running", "unknown"] | None = None
+    icon_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def validate_running_identity(self):
+        if self.running_state is not None and (self.source != "installed" or not self.process_key):
+            raise ValueError("Running state requires an installed application process identity.")
+        return self
+
+
+class ApplicationActivity(APIModel):
+    name: str = Field(min_length=1, max_length=80, pattern=r"^[\w .+()#&,'®™\-]+$")
+    state: Literal["window", "background", "unknown"]
+    count: int = Field(ge=1, le=100000)
+    focused: bool = False
+    icon_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class IconCheckRequest(APIModel):
+    hashes: list[str] = Field(max_length=500)
+
+    @field_validator("hashes")
+    @classmethod
+    def valid_hashes(cls, values):
+        if any(not re.fullmatch(r"[a-f0-9]{64}", value) for value in values):
+            raise ValueError("Invalid icon hash.")
+        return values
+
+
+class IconUpload(APIModel):
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    png_base64: str = Field(min_length=1, max_length=43692)
+
+
+class IconUploadRequest(APIModel):
+    icons: list[IconUpload] = Field(min_length=1, max_length=16)
+
+
+class BatteryReading(APIModel):
+    state: Literal["available", "not_applicable", "unsupported", "unavailable"]
+    percent: float | None = Field(default=None, ge=0, le=100)
+    plugged: bool | None = None
+    charging: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_state(self):
+        if (self.state == "available") != (self.percent is not None):
+            raise ValueError("Battery percentage is required only for an available battery.")
+        return self
+
+
+class IconCollectionStatus(APIModel):
+    state: Literal["disabled", "no_icons", "partial", "available", "extraction_failed", "upload_failed"]
+    desktop_total: int = Field(ge=0, le=500)
+    desktop_with_icons: int = Field(ge=0, le=500)
+    activity_with_icons: int = Field(ge=0, le=300)
+
+    @model_validator(mode="after")
+    def validate_counts(self):
+        if self.desktop_with_icons > self.desktop_total:
+            raise ValueError("Icon count cannot exceed the desktop inventory.")
+        return self
+
+
+class AdvancedTelemetry(APIModel):
+    software: list[SoftwareEntry] = Field(max_length=500)
+    inventory_checked_at: datetime | None = None
+    desktop_state: Literal["available", "partial", "unsupported", "unavailable"]
+    package_state: Literal["available", "partial", "unsupported", "unavailable"]
+    activity: list[ApplicationActivity] = Field(max_length=300)
+    activity_state: Literal["available", "partial", "unsupported", "unavailable", "permission_unavailable"]
+    activity_issues: list[Literal["activity_limit", "process_enumeration_incomplete", "window_metadata_unavailable", "process_identity_unavailable"]] = Field(default_factory=list, max_length=4)
+    icon_collection: IconCollectionStatus | None = None
+    focus_supported: bool = False
+    cpu_model: str | None = Field(default=None, max_length=80, pattern=r"^[\w .+()#&,'®™@\-]+$")
+    os_version: str | None = Field(default=None, max_length=80, pattern=r"^[\w .+()#&,'®™\-]+$")
+    physical_cores: int | None = Field(default=None, ge=1, le=100000)
+    logical_cores: int | None = Field(default=None, ge=1, le=100000)
+    uptime_seconds: int | None = Field(default=None, ge=0, le=10**12)
+    battery: BatteryReading
+
+
+class MonitoringSnapshotView(APIModel):
+    checked_at: datetime
+    is_stale: bool
+    data: AdvancedTelemetry
+
+
+class ResourceSampleView(APIModel):
+    checked_at: datetime
+    cpu_percent: float | None
+    ram_percent: float | None
+
+
+DiagnosticBatchRequest.model_rebuild()
 
 
 class MonitoringDiagnostic(APIModel):
@@ -82,6 +198,9 @@ class MonitoringComputer(APIModel):
     latest_diagnostic_at: datetime | None
     data_scope: Literal["agent_data"] = "agent_data"
     diagnostics: list[MonitoringDiagnostic]
+    advanced: MonitoringSnapshotView | None = None
+    extended_monitoring_state: Literal["enabled", "disabled", "unknown"] = "unknown"
+    resource_history: list[ResourceSampleView] = Field(default_factory=list)
 
 
 class MonitoringStatusResponse(APIModel):

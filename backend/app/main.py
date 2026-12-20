@@ -6,7 +6,7 @@ import logging
 from ipaddress import ip_address, AddressValueError
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi import Request
@@ -18,6 +18,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.database import engine, initialize_database
 from app.routes.health import router as health_router
+from app.routes.staff import router as staff_router
+from app.routes.complaints import router as complaints_router
+from app.routes.common_faults import router as common_faults_router
+from app.routes.dependencies import guard_existing_api
 from app.routes.users import router as users_router
 from app.routes.dashboard import router as dashboard_router
 from app.routes.laboratories import router as laboratories_router
@@ -28,10 +32,13 @@ from app.routes.knowledge import router as knowledge_router
 from app.routes.diagnostics import router as diagnostics_router
 from app.routes.examinations import router as examinations_router
 from app.routes.voice import router as voice_router
+from app.schemas.voice import safe_voice_validation_details
 from app.routes.solutions import router as solutions_router
 from app.routes.monitoring import router as monitoring_router
 from app.routes.readiness import router as readiness_router
 from app.routes.analytics import router as analytics_router
+from app.services import lab_scope  # Register request-scoped ORM access filters.
+from app.services.common_faults import mark_startup
 from app.services.preview_auth import basic_credentials_match
 from app.services.public_demo import PUBLIC_QUERY_MAX_BYTES, PublicQueryRateLimiter, public_demo_route_allowed
 
@@ -39,6 +46,7 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         initialize_database(database_engine, demo_mode=demo_mode)
+        mark_startup()
         yield
 
     return lifespan
@@ -135,7 +143,8 @@ async def protect_lan_monitoring_boundary(request: Request, call_next):
         except (AddressValueError, ValueError):
             pass
     if not local_request:
-        allowed_agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics"}
+        allowed_agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics",
+                               "/api/agent/icons/check", "/api/agent/icons"}
         if request.method != "POST" or request.url.path not in allowed_agent_paths or request.url.scheme != "https":
             return JSONResponse(
                 status_code=403,
@@ -146,20 +155,23 @@ async def protect_lan_monitoring_boundary(request: Request, call_next):
 
 
 app.include_router(health_router)
-app.include_router(users_router)
-app.include_router(dashboard_router)
-app.include_router(laboratories_router)
-app.include_router(computers_router)
-app.include_router(faults_router)
-app.include_router(repairs_router)
-app.include_router(knowledge_router)
-app.include_router(diagnostics_router)
-app.include_router(examinations_router)
-app.include_router(voice_router)
-app.include_router(solutions_router)
-app.include_router(monitoring_router)
-app.include_router(readiness_router)
-app.include_router(analytics_router)
+app.include_router(staff_router)
+app.include_router(complaints_router)
+app.include_router(common_faults_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(users_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(dashboard_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(laboratories_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(computers_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(faults_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(repairs_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(knowledge_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(diagnostics_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(examinations_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(voice_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(solutions_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(monitoring_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(readiness_router, dependencies=[Depends(guard_existing_api)])
+app.include_router(analytics_router, dependencies=[Depends(guard_existing_api)])
 
 
 def _api_error(status_code: int, code: str, message: str, details: list[dict] | None = None) -> JSONResponse:
@@ -171,6 +183,11 @@ def _api_error(status_code: int, code: str, message: str, details: list[dict] | 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(_request: Request, exc: RequestValidationError):
+    if _request.url.path == "/api/voice/interpret":
+        details = safe_voice_validation_details(exc.errors())
+        first = details[0]
+        field = ".".join(first["location"])
+        return _api_error(422, "validation_error", f"Voice request: {field}: {first['message']}", details)
     safe_errors = [
         {"location": [str(part) for part in error.get("loc", ())], "message": error.get("msg", "Invalid value."), "type": error.get("type", "value_error")}
         for error in exc.errors()

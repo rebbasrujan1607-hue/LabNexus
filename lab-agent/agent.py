@@ -9,16 +9,77 @@ import socket
 import ssl
 import time
 import os
+import tempfile
 from pathlib import Path
 import httpx
 
 from checks import collect_diagnostics
+from advanced import collect_advanced
 from client import LabNexusClient
 from config import load_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("labnexus-agent")
 _AGENT_LOCK_HANDLE = None
+
+
+def configure_extended_monitoring(config_path):
+    """Interactive local opt-in only; never collects or transmits data."""
+    if not os.isatty(0):
+        raise ValueError("Run this option in an interactive terminal on the device.")
+    path = Path(config_path).expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Select the existing private agent configuration file.")
+    values = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(values, dict):
+        raise ValueError("The agent configuration must be a JSON object.")
+    print("Extended monitoring reports installed software and Python package names/versions,")
+    print("process names, window presence and focused application when available, plus hardware metadata.")
+    print("It does not collect window titles, contents, screenshots or command lines.")
+    choice = input("With the device owner's permission, type ENABLE or DISABLE (Enter cancels): ").strip()
+    if choice not in {"ENABLE", "DISABLE"}:
+        print("No configuration changed.")
+        return
+    values["extended_monitoring_enabled"] = choice == "ENABLE"
+    descriptor, temporary = tempfile.mkstemp(prefix=".agent-config-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(values, output, indent=2)
+            output.write("\n")
+        os.replace(temporary, path)
+    except Exception:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    print("Configuration saved. Restart the existing agent to apply it.")
+
+
+def configure_application_icons(config_path):
+    """Separate device-owner consent for transmitting application artwork."""
+    if not os.isatty(0):
+        raise ValueError("Run this option in an interactive terminal on the device.")
+    path = Path(config_path).expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Select the existing private agent configuration file.")
+    values = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(values, dict):
+        raise ValueError("Invalid agent configuration.")
+    print("Application icons will be sent to your LabNexus server with installed software names.")
+    print("Confirm device-owner permission and permission to use the application artwork first.")
+    choice = input("Type ENABLE or DISABLE (Enter cancels): ").strip()
+    if choice not in {"ENABLE", "DISABLE"}:
+        print("No configuration changed.")
+        return
+    values["application_icons_enabled"] = choice == "ENABLE"
+    descriptor, temporary = tempfile.mkstemp(prefix=".agent-config-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(values, output, indent=2)
+            output.write("\n")
+        os.replace(temporary, path)
+    except Exception:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    print("Configuration saved. Restart the existing agent to apply it.")
 
 
 def connection_failure_category(error):
@@ -74,12 +135,60 @@ def _acquire_instance_lock(config_path):
     return True
 
 
+def collect_application_icons(advanced, enabled, client, system):
+    """Attach only confirmed uploads; report bounded, non-sensitive Windows outcomes."""
+    if not advanced:
+        return
+    state = "disabled"
+    if enabled:
+        state = "extraction_failed"
+        try:
+            from application_icons import attach_icons
+            stats = {}
+            blobs = attach_icons(advanced["software"], advanced["activity"], system, stats=stats)
+            state = "upload_failed"
+            confirmed = client.sync_icons(blobs)
+            for item in advanced["software"] + advanced["activity"]:
+                if item.get("icon_sha256") not in confirmed:
+                    item.pop("icon_sha256", None)
+            desktops = [item for item in advanced["software"] if item["category"] == "desktop"]
+            count = sum(bool(item.get("icon_sha256")) for item in desktops)
+            state = ("extraction_failed" if stats.get("matched") and not blobs else
+                     "available" if desktops and count == len(desktops) else
+                     "partial" if any(item.get("icon_sha256") for item in advanced["software"] + advanced["activity"]) else "no_icons")
+        except Exception as error:
+            for item in advanced["software"] + advanced["activity"]:
+                item.pop("icon_sha256", None)
+            logger.warning("Optional application icons unavailable (%s); basic reporting continues.", type(error).__name__)
+    if system == "Windows":
+        desktops = [item for item in advanced["software"] if item["category"] == "desktop"]
+        advanced["icon_collection"] = {
+            "state": state, "desktop_total": len(desktops),
+            "desktop_with_icons": sum(bool(item.get("icon_sha256")) for item in desktops),
+            "activity_with_icons": sum(bool(item.get("icon_sha256")) for item in advanced["activity"]),
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description="Read-only LabNexus PC monitoring agent")
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--configure-extended-monitoring", action="store_true")
+    parser.add_argument("--configure-application-icons", action="store_true")
     args = parser.parse_args()
+    if args.configure_application_icons:
+        try:
+            configure_application_icons(args.config)
+        except (OSError, ValueError, EOFError):
+            parser.error("Could not update the existing private configuration. Check the file and terminal.")
+        return
+    if args.configure_extended_monitoring:
+        try:
+            configure_extended_monitoring(args.config)
+        except (OSError, ValueError, EOFError):
+            parser.error("Could not update the existing private configuration. Check the file and terminal.")
+        return
     config = load_config(args.config)
     if not args.dry_run and not _acquire_instance_lock(args.config):
         logger.info("An agent is already running for this device configuration; no duplicate was started.")
@@ -99,7 +208,13 @@ def main():
                 config = client.ensure_enrolled(args.config)
                 client = LabNexusClient(config)
             heartbeat = client.send_heartbeat(os_info, socket.gethostname() if config.report_hostname else None)
-            report = client.send_diagnostics(diagnostics)
+            advanced = None
+            try:
+                advanced = collect_advanced(config)
+                collect_application_icons(advanced, config.application_icons_enabled, client, platform.system())
+            except Exception as error:
+                logger.warning("Extended monitoring unavailable (%s); basic diagnostics will continue.", type(error).__name__)
+            report = client.send_diagnostics(diagnostics, advanced, config.extended_monitoring_enabled)
             logger.info("Sent %s checks for %s (server status: %s)", report["accepted"], heartbeat["pc_code"], report["status"])
             failures = 0
         except Exception as error:

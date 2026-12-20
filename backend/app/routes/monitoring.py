@@ -12,11 +12,16 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import AgentCredential, AgentEnrollment, Computer, Diagnostic, Laboratory
+from app.models import AgentCredential, AgentEnrollment, AgentMonitoringCapability, Computer, Diagnostic, Laboratory
 from app.models.constants import DIAGNOSTIC_CHECK_NAMES
 from app.models.base import utc_now
+from app.models import ComputerIcon, MonitoringIcon
+from app.schemas.monitoring import IconCheckRequest, IconUploadRequest
+from app.services.monitoring_icons import owned_hashes, save_icons
+from pydantic import ValidationError
 from app.schemas.monitoring import AgentEnrollmentRequest, DiagnosticBatchRequest, DeviceDeletionRequest, DeviceRevocationRequest, EligibleMonitoringComputerPage, HeartbeatRequest, MonitoringDeviceProvisionRequest, MonitoringDeviceUpdateRequest, MonitoringOperatorLabPage, MonitoringSessionCreate, MonitoringSessionStatus, MonitoringStatusResponse, RegisteredMonitoringDirectory
 from app.services.agent_setup import build_agent_setup_package
+from app.services.monitoring_telemetry import store_telemetry, telemetry_view
 from app.services.monitoring import MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
 
 router = APIRouter(tags=["monitoring pilot"])
@@ -149,6 +154,11 @@ def registered_devices(request: Request, response: Response, db: Session = Depen
     """Expose a minimal real-device directory on the local installation, without diagnostic data."""
     settings = get_settings()
     require_local_device_directory(request, settings)
+    authorization = request.headers.get("authorization", "")
+    bearer = authorization[7:] if authorization.startswith("Bearer ") else None
+    if bearer:
+        authorize_monitoring_request(db, request, settings, bearer)
+    # Browser requests have already passed the staff access dependency.
     _private_response(response)
     now = utc_now()
     timeout = timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds)
@@ -409,6 +419,60 @@ def heartbeat(
     return {"computer_id": computer.id, "pc_code": computer.pc_code, "received_at": now}
 
 
+def _icon_agent(request, authorization, db):
+    require_agent_transport(request, get_settings())
+    token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
+    return authenticate_agent(db, token)
+
+
+@router.post("/api/agent/icons/check", summary="Check the authenticated device's cached icon hashes")
+def check_icons(payload: IconCheckRequest, request: Request,
+                authorization: Annotated[str | None, Header()] = None, db: Session = Depends(get_db)):
+    credential = _icon_agent(request, authorization, db)
+    return {"missing": sorted(set(payload.hashes) - owned_hashes(db, credential.computer_id, payload.hashes))}
+
+
+@router.post("/api/agent/icons", summary="Upload validated application icons for the authenticated device")
+async def upload_icons(request: Request, authorization: Annotated[str | None, Header()] = None,
+                       db: Session = Depends(get_db)):
+    credential = _icon_agent(request, authorization, db)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 720000:
+            raise HTTPException(413, "Icon upload is too large.")
+    try:
+        payload = IconUploadRequest.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(422, {"code": "invalid_icon_upload", "message": "Invalid icon upload."}) from None
+    save_icons(db, credential.computer_id, payload.icons)
+    return {"accepted": len(payload.icons)}
+
+
+@router.get("/api/monitoring/icons/{computer_id}/{digest}", summary="Read an authorized device's cached application icon")
+def read_icon(computer_id: int, digest: str, request: Request,
+              authorization: Annotated[str | None, Header()] = None, db: Session = Depends(get_db)):
+    settings = get_settings()
+    require_local_device_directory(request, settings)
+    token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
+    authorize_monitoring_request(db, request, settings, token)
+    computer = db.get(Computer, computer_id)
+    allowed_labs = db.info.get("staff_lab_ids")
+    if (computer is None or computer.is_demo or computer.deleted_at is not None or
+            (allowed_labs is not None and computer.lab_id not in allowed_labs)):
+        raise HTTPException(404, "Icon not found.")
+    if len(digest) != 64 or not owned_hashes(db, computer_id, [digest]):
+        raise HTTPException(404, "Icon not found.")
+    icon = db.get(MonitoringIcon, digest)
+    if icon is None:
+        raise HTTPException(404, "Icon not found.")
+    headers = {"Cache-Control": "private, no-cache, must-revalidate", "Vary": "Cookie, Authorization",
+               "X-Content-Type-Options": "nosniff", "ETag": f'"{digest}"'}
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return Response(icon.png, media_type="image/png", headers=headers)
+
+
 @router.post("/api/agent/diagnostics", summary="Ingest an authenticated batch of append-only diagnostic observations")
 def ingest_diagnostics(
     payload: DiagnosticBatchRequest,
@@ -421,6 +485,9 @@ def ingest_diagnostics(
     credential = authenticate_agent(db, token)
     now = utc_now()
     cutoff = now - timedelta(days=1)
+    inventory_at = payload.telemetry.inventory_checked_at if payload.telemetry else None
+    if inventory_at is not None and (inventory_at.tzinfo is None or inventory_at < cutoff or inventory_at > now + timedelta(minutes=5)):
+        raise HTTPException(status_code=422, detail={"code": "invalid_inventory_time", "message": "Inventory timestamps must be timezone-aware and within the previous 24 hours."})
     for item in payload.diagnostics:
         if item.check_name not in DIAGNOSTIC_CHECK_NAMES:
             raise HTTPException(status_code=422, detail={"code": "unsupported_check", "message": "The diagnostic batch contains an unsupported check name."})
@@ -442,6 +509,7 @@ def ingest_diagnostics(
         ))
     credential.last_used_at = now
     credential.computer.last_seen_at = now
+    store_telemetry(db, credential.computer_id, payload, now)
     db.flush()
     current = latest_diagnostics(db, credential.computer_id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds)
     credential.computer.status = classify_computer(credential.computer, current, get_settings(), now=now)
@@ -491,6 +559,8 @@ def monitoring_status(
             "offline" if heartbeat_age > timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds) else
             "connected"
         )
+        advanced, resource_history = telemetry_view(db, computer.id, now, settings.monitoring_diagnostic_stale_seconds) if computer_id is not None else (None, [])
+        capability = db.get(AgentMonitoringCapability, computer.id) if computer_id is not None else None
         output.append({
             "computer_id": computer.id,
             "pc_code": computer.pc_code,
@@ -503,6 +573,9 @@ def monitoring_status(
             "connection_status": connection_status,
             "last_seen_at": computer.last_seen_at,
             "latest_diagnostic_at": max((d.received_at for d in historical), default=None),
+            "advanced": advanced,
+            "extended_monitoring_state": ("enabled" if capability.extended_enabled else "disabled") if capability else "unknown",
+            "resource_history": resource_history,
             "diagnostics": [{
                 "id": row.id, "check_name": row.check_name, "check_category": row.check_category,
                 "result": row.result, "measured_value": row.measured_value, "details": row.details,

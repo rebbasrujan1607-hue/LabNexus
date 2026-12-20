@@ -19,11 +19,13 @@ def build_agent_setup_package(*, pc_code: str, display_name: str, operating_syst
         "display_name": display_name,
         "enrollment_token": enrollment_token,
         "check_interval_seconds": check_interval_seconds,
+        "extended_monitoring_enabled": False,
+        "application_icons_enabled": False,
         "ca_bundle": "labnexus-ca.pem",
     }
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for filename in ("agent.py", "checks.py", "client.py", "config.py", "requirements.txt"):
+        for filename in ("agent.py", "checks.py", "advanced.py", "windows_activity.py", "application_icons.py", "client.py", "config.py", "requirements.txt"):
             archive.write(agent_root / filename, filename)
         archive.write(agent_root / "Update-LabNexus-Server.ps1", "Update-LabNexus-Server.ps1")
         archive.writestr("config.json", json.dumps(config, indent=2) + "\n")
@@ -36,9 +38,10 @@ def build_agent_setup_package(*, pc_code: str, display_name: str, operating_syst
         archive.writestr("stop-agent.sh", _UNIX_STOP)
         archive.writestr("status-agent.sh", _UNIX_STATUS)
         archive.writestr("uninstall-agent.sh", _UNIX_UNINSTALL)
-        archive.writestr("Start-LabNexus.ps1", _WINDOWS_START)
-        archive.writestr("Stop-LabNexus.ps1", _WINDOWS_STOP)
-        archive.writestr("Status-LabNexus.ps1", _WINDOWS_STATUS)
+        archive.write(agent_root / "windows" / "Start-LabNexus.ps1", "Start-LabNexus.ps1")
+        archive.write(agent_root / "windows" / "Find-LabNexusProcess.ps1", "Find-LabNexusProcess.ps1")
+        archive.write(agent_root / "windows" / "Stop-LabNexus.ps1", "Stop-LabNexus.ps1")
+        archive.write(agent_root / "windows" / "Status-LabNexus.ps1", "Status-LabNexus.ps1")
         archive.writestr("Uninstall-LabNexus.ps1", _WINDOWS_UNINSTALL)
     return output.getvalue()
 
@@ -68,8 +71,13 @@ mkdir -p "$APP" "$LOGDIR" "$HOME/Library/LaunchAgents"
 chmod 700 "$APP" "$LOGDIR"
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements.txt"
-for file in agent.py checks.py client.py config.py requirements.txt config.json labnexus-ca.pem status-agent.sh uninstall-agent.sh; do cp "$ROOT/$file" "$APP/$file"; done
+for file in agent.py checks.py advanced.py windows_activity.py application_icons.py client.py config.py requirements.txt config.json labnexus-ca.pem status-agent.sh uninstall-agent.sh; do cp "$ROOT/$file" "$APP/$file"; done
 chmod 600 "$APP/config.json" "$APP/labnexus-ca.pem"
+echo "Extended monitoring adds installed software, Python package names, process names, window presence and battery details. No window titles or contents are sent."
+read -r -p "Enable extended monitoring on this authorized computer? [y/N] " EXTENDED
+if [[ "$EXTENDED" == "y" || "$EXTENDED" == "Y" ]]; then
+  python3 -c 'import json,sys; p=sys.argv[1]; v=json.load(open(p)); v["extended_monitoring_enabled"]=True; json.dump(v,open(p,"w"),indent=2)' "$APP/config.json"
+fi
 cat > "$APP/start-agent.sh" <<EOF
 #!/bin/bash
 set -euo pipefail
@@ -124,8 +132,13 @@ LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/labnexus/agents/$CODE"
 mkdir -p "$APP" "$LOGDIR"; chmod 700 "$APP" "$LOGDIR"
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements.txt"
-cp "$ROOT"/{agent.py,checks.py,client.py,config.py,requirements.txt,config.json,labnexus-ca.pem} "$APP/"
+cp "$ROOT"/{agent.py,checks.py,advanced.py,windows_activity.py,application_icons.py,client.py,config.py,requirements.txt,config.json,labnexus-ca.pem} "$APP/"
 chmod 600 "$APP/config.json" "$APP/labnexus-ca.pem"
+echo "Extended monitoring adds software, Python package and process names, window presence and battery details. No window titles or contents are sent."
+read -r -p "Enable extended monitoring on this authorized computer? [y/N] " EXTENDED
+if [[ "$EXTENDED" == "y" || "$EXTENDED" == "Y" ]]; then
+  python3 -c 'import json,sys; p=sys.argv[1]; v=json.load(open(p)); v["extended_monitoring_enabled"]=True; json.dump(v,open(p,"w"),indent=2)' "$APP/config.json"
+fi
 cp "$ROOT"/{start-agent.sh,stop-agent.sh,status-agent.sh,uninstall-agent.sh} "$APP/"
 chmod 700 "$APP"/*.sh
 read -r -p "Start automatically at your next login? [y/N] " ANSWER
@@ -212,35 +225,27 @@ New-Item -ItemType Directory -Force -Path $App,$LogDir | Out-Null
 try { icacls $App /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null } catch { Write-Warning 'Could not tighten folder permissions. Use a private Windows user account and contact the administrator.' }
 py -3 -m venv (Join-Path $App '.venv')
 & (Join-Path $App '.venv\Scripts\python.exe') -m pip install --disable-pip-version-check -r (Join-Path $Root 'requirements.txt')
-Copy-Item (Join-Path $Root 'agent.py'),(Join-Path $Root 'checks.py'),(Join-Path $Root 'client.py'),(Join-Path $Root 'config.py'),(Join-Path $Root 'requirements.txt'),(Join-Path $Root 'config.json'),(Join-Path $Root 'labnexus-ca.pem'),(Join-Path $Root 'Start-LabNexus.ps1'),(Join-Path $Root 'Stop-LabNexus.ps1'),(Join-Path $Root 'Status-LabNexus.ps1'),(Join-Path $Root 'Uninstall-LabNexus.ps1'),(Join-Path $Root 'Update-LabNexus-Server.ps1') -Destination $App -Force
+Copy-Item (Join-Path $Root 'agent.py'),(Join-Path $Root 'checks.py'),(Join-Path $Root 'advanced.py'),(Join-Path $Root 'application_icons.py'),(Join-Path $Root 'client.py'),(Join-Path $Root 'config.py'),(Join-Path $Root 'requirements.txt'),(Join-Path $Root 'config.json'),(Join-Path $Root 'labnexus-ca.pem'),(Join-Path $Root 'Start-LabNexus.ps1'),(Join-Path $Root 'Stop-LabNexus.ps1'),(Join-Path $Root 'Status-LabNexus.ps1'),(Join-Path $Root 'Uninstall-LabNexus.ps1'),(Join-Path $Root 'Update-LabNexus-Server.ps1') -Destination $App -Force
+Copy-Item (Join-Path $Root 'windows_activity.py'),(Join-Path $Root 'Find-LabNexusProcess.ps1') -Destination $App -Force
+Write-Host 'Extended monitoring adds software, Python package and process names, window presence and battery details. No window titles or contents are sent.'
+$Extended = Read-Host 'Enable extended monitoring on this authorized computer? [y/N]'
+if ($Extended -match '^(y|Y)$') {
+  $Config.extended_monitoring_enabled = $true
+  Write-Host 'Optional application icons send installed application artwork to LabNexus. Confirm permission to collect and use that artwork.'
+  $Icons = Read-Host 'Separately authorize native application icon collection? [y/N]'
+  if ($Icons -match '^(y|Y)$') { $Config.application_icons_enabled = $true }
+  $ConfigPath = Join-Path $App 'config.json'
+  [System.IO.File]::WriteAllText($ConfigPath, ($Config | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding $false))
+}
 Write-Host "Installed for $($Config.computer_code). Start with Start-LabNexus.ps1."
 $Answer = Read-Host 'Start the read-only monitoring agent now? [y/N]'
-if ($Answer -match '^(y|Y)$') { & (Join-Path $Root 'Start-LabNexus.ps1') }
+if ($Answer -match '^(y|Y)$') { & (Join-Path $App 'Start-LabNexus.ps1') }
 $Answer = Read-Host 'Add current-user login startup? [y/N]'
 if ($Answer -match '^(y|Y)$') {
   $Startup = [Environment]::GetFolderPath('Startup')
   $Launcher = Join-Path $Startup ("LabNexus-" + $Config.computer_code + '.cmd')
   "powershell.exe -NoProfile -File `"$App\Start-LabNexus.ps1`"" | Set-Content -Encoding ASCII $Launcher
 }
-'''
-_WINDOWS_START = r'''$ErrorActionPreference = 'Stop'
-$App = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Python = Join-Path $App '.venv\Scripts\python.exe'
-$Process = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$App\agent.py*" }
-if ($Process) { Write-Host 'LabNexus agent is already running.'; exit 0 }
-$LogDir = Join-Path $env:LOCALAPPDATA ("LabNexus\logs\" + (Split-Path $App -Leaf)); New-Item -ItemType Directory -Force $LogDir | Out-Null
-$StdoutLog = Join-Path $LogDir 'agent-output.log'; $StderrLog = Join-Path $LogDir 'agent.log'
-Start-Process -FilePath $Python -ArgumentList @((Join-Path $App 'agent.py'),'--config',(Join-Path $App 'config.json')) -WorkingDirectory $App -WindowStyle Hidden -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog
-Write-Host "Started. Local logs: $StderrLog and $StdoutLog"
-'''
-_WINDOWS_STOP = r'''$App = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Processes = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$App\agent.py*" }
-foreach ($Process in $Processes) { Stop-Process -Id $Process.ProcessId -Confirm:$true }
-if (-not $Processes) { Write-Host 'LabNexus agent is not running.' }
-'''
-_WINDOWS_STATUS = r'''$App = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Process = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$App\agent.py*" }
-if ($Process) { Write-Host 'Agent process running.' } else { Write-Host 'Agent process stopped.' }
 '''
 _WINDOWS_UNINSTALL = r'''$ErrorActionPreference = 'Stop'
 $App = Split-Path -Parent $MyInvocation.MyCommand.Path

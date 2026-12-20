@@ -44,10 +44,11 @@ ln_capture_secret_environment() {
   LN_SUPPLIED_OPERATOR_TOKEN="${MONITORING_OPERATOR_TOKEN:-}"
   LN_SUPPLIED_AGENT_TOKEN="${LABNEXUS_AGENT_TOKEN:-}"
   LN_SUPPLIED_AI_API_KEY="${AI_API_KEY:-}"
+  LN_SUPPLIED_GROQ_API_KEY="${GROQ_API_KEY:-}"
   LN_SUPPLIED_PREVIEW_USERNAME="${PREVIEW_AUTH_USERNAME:-}"
   LN_SUPPLIED_PREVIEW_PASSWORD="${PREVIEW_AUTH_PASSWORD:-}"
-  export -n LN_SUPPLIED_OPERATOR_TOKEN LN_SUPPLIED_AGENT_TOKEN LN_SUPPLIED_AI_API_KEY LN_SUPPLIED_PREVIEW_USERNAME LN_SUPPLIED_PREVIEW_PASSWORD 2>/dev/null || true
-  unset MONITORING_OPERATOR_TOKEN LABNEXUS_AGENT_TOKEN AI_API_KEY OPENAI_API_KEY PREVIEW_AUTH_USERNAME PREVIEW_AUTH_PASSWORD
+  export -n LN_SUPPLIED_OPERATOR_TOKEN LN_SUPPLIED_AGENT_TOKEN LN_SUPPLIED_AI_API_KEY LN_SUPPLIED_GROQ_API_KEY LN_SUPPLIED_PREVIEW_USERNAME LN_SUPPLIED_PREVIEW_PASSWORD 2>/dev/null || true
+  unset MONITORING_OPERATOR_TOKEN LABNEXUS_AGENT_TOKEN AI_API_KEY OPENAI_API_KEY GROQ_API_KEY PREVIEW_AUTH_USERNAME PREVIEW_AUTH_PASSWORD
 }
 
 ln_init_paths() {
@@ -666,6 +667,7 @@ ln_start_backend() {
     fi
     export MONITORING_OPERATOR_TOKEN="$LN_OPERATOR_TOKEN"
     [ -z "${LN_SUPPLIED_AI_API_KEY:-}" ] || export AI_API_KEY="$LN_SUPPLIED_AI_API_KEY"
+    [ -z "${LN_SUPPLIED_GROQ_API_KEY:-}" ] || export GROQ_API_KEY="$LN_SUPPLIED_GROQ_API_KEY"
     [ -z "${LN_SUPPLIED_PREVIEW_USERNAME:-}" ] || export PREVIEW_AUTH_USERNAME="$LN_SUPPLIED_PREVIEW_USERNAME"
     [ -z "${LN_SUPPLIED_PREVIEW_PASSWORD:-}" ] || export PREVIEW_AUTH_PASSWORD="$LN_SUPPLIED_PREVIEW_PASSWORD"
     export PYTHONPATH="$LN_ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
@@ -852,9 +854,20 @@ ln_wait_backend() {
   return 1
 }
 
+# Supply the existing operator credential via curl's stdin, never process arguments.
+ln_device_directory() {
+  local token
+  token="${LN_OPERATOR_TOKEN:-${LN_SUPPLIED_OPERATOR_TOKEN:-}}"
+  [ -n "$token" ] || token="$(ln_read_secret monitoring_operator_token)"
+  [ -n "$token" ] || token="$(ln_read_dotenv_operator_token)"
+  [ -n "$token" ] || return 1
+  printf '%s' "$token" | "$LN_BACKEND_PY" -c 'import json,sys; print("header = " + json.dumps("Authorization: Bearer " + sys.stdin.read()))' |
+    curl --config - --noproxy '*' ${LN_CURL_TLS_ARGS[@]+"${LN_CURL_TLS_ARGS[@]}"} --silent --show-error --fail --max-time 4 "$LN_BACKEND_URL/api/monitoring/devices"
+}
+
 ln_device_connection_status() {
   local response
-  response="$(curl --noproxy '*' ${LN_CURL_TLS_ARGS[@]+"${LN_CURL_TLS_ARGS[@]}"} --silent --show-error --fail --max-time 4 "$LN_BACKEND_URL/api/monitoring/devices" 2>/dev/null)" || return 1
+  response="$(ln_device_directory 2>/dev/null)" || return 1
   printf '%s' "$response" | "$LN_BACKEND_PY" -c '
 import json, sys
 for item in json.load(sys.stdin).get("items", []):
@@ -972,7 +985,7 @@ ln_start_agent() {
 
 ln_device_heartbeat_state() {
   local response
-  response="$(curl --noproxy '*' ${LN_CURL_TLS_ARGS[@]+"${LN_CURL_TLS_ARGS[@]}"} --silent --show-error --fail --max-time 3 "$LN_BACKEND_URL/api/monitoring/devices" 2>/dev/null)" || return 1
+  response="$(ln_device_directory 2>/dev/null)" || return 1
   printf '%s' "$response" | "$LN_BACKEND_PY" -c '
 import json, sys
 from datetime import datetime

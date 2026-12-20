@@ -198,3 +198,79 @@ Validate API requests, keep secrets in backend environment variables, protect pr
 ## Development rules
 
 For each phase inspect existing files, read this context and `AGENTS.md`, understand dependencies, implement only the requested scope, preserve working behavior, use modular maintainable code, avoid unnecessary dependencies, implement real functionality, run relevant verification, update documentation, report changed files and exact results, and clearly identify blockers and untested behavior. Do not silently alter architecture, expose secrets, push code or deploy without explicit permission. Use **LabNexus** as the only project name.
+
+## Phase 1: Staff access and anonymous complaints
+
+The local application provides accountless student complaint submission and a
+shared status list. Provisioned staff sessions authorize management; faculty and
+assistants are scoped to assigned labs, and only assistants can solve complaints.
+The additive complaint and staff tables do not replace maintenance history.
+See [Student Complaints Guide](docs/STUDENT_COMPLAINTS_GUIDE.md) for the permission
+matrix, matching rules, deployment boundaries and limitations.
+
+### Voice Assistant troubleshooting
+
+The voice workspace provides read-only, rule-based troubleshooting and scoped evidence retrieval. Real monitoring requires both staff access and a valid monitoring operator session. Historical verified solutions remain distinct from current symptoms; no commands are executed. See `docs/VOICE_ASSISTANT_GUIDE.md`.
+
+### Phase 3.1: Optional Gemini troubleshooting
+
+The local staff-only adapter is disabled by default. It uses a backend key and
+explicit eligibility confirmations; status and historical retrieval do not need
+Gemini. The developer-only verification utility can save private synthetic
+replays. The latest live structured request returned HTTP 503; a complete
+Gemini troubleshooting response has not been verified. See
+[Voice Assistant Guide](docs/VOICE_ASSISTANT_GUIDE.md) for the verification limits.
+
+### Phase 3.2: Optional Groq action selection
+
+The backend selects from versioned trusted actions only. Groq is disabled by default, requires staff scope and explicit eligibility and institutional confirmations, and cannot supply commands or instructions. Failures use local rules without a Gemini retry. See `docs/GROQ_TROUBLESHOOTING_GUIDE.md`.
+
+
+### Phase 3.2E: Troubleshooting coverage
+
+The local and optional Groq paths share a versioned, platform-scoped action
+catalog. Registry 1.1.1-review expands symptom classification and preserves
+separate current-fault and historical retrieval. New entries require human
+technical and security review before shared activation. See
+`docs/GROQ_TROUBLESHOOTING_GUIDE.md` for the coverage matrix and limitations.
+
+### Phase 3.3: general-purpose AI answers
+
+The optional Groq path uses privacy-filtered, explicitly consented questions of any subject and display-only Markdown. It does not require a local intent or registry match. The versioned action registry remains the local fallback. Shared activation remains disabled pending staff, provider and institutional approval; the isolated developer demo has separate gates. No commands execute. See [Groq troubleshooting](docs/GROQ_TROUBLESHOOTING_GUIDE.md).
+
+### Phase 3.4: isolated full application demonstration
+
+The explicit `scripts/start_developer_demo.py --full-app` option runs the
+standard frontend and backend on loopback with a fresh temporary fictional
+database and local staff accounts. It reuses the consented general Groq path
+under developer eligibility gates; shared institutional activation remains
+disabled. Physical monitoring is unavailable in this isolated mode, which
+shows stored sample diagnostics instead. See the Groq guide for setup.
+
+### Phase 2.4 and 2.5: Common faults
+
+The Common faults workspace combines lab-scoped reports with supported,
+authenticated monitoring conditions. Grouping is deterministic and read-only,
+with individual resolution through existing workflows. Sample and real records
+remain separate. Similarity does not establish a shared cause. See the
+[Common faults guide](docs/COMMON_FAULT_GUIDE.md) for thresholds, permissions,
+limitations and manual verification.
+
+
+### Monitoring Pilot presentation and native icons
+
+The Monitoring Pilot uses compact resource cards, searchable software and
+activity views, and expandable diagnostics. Extended collection and native
+icon collection are separately authorized. Agents associate native icons with
+application identities and upload changed content for protected, cached
+retrieval; missing icons fall back without changing telemetry semantics.
+Older agents remain compatible. The Windows update archive contains code and
+scripts only, not enrollment credentials or configuration. See the
+[Monitoring Agent Guide](docs/MONITORING_AGENT_GUIDE.md) and
+[icon attribution](frontend/src/assets/monitoring-icons/ATTRIBUTION.md).
+
+The December 20 checkpoint passed 727 backend, 68 frontend, 36 agent and
+99 script tests; two agent tests were skipped. Shell regression suites,
+production frontend build, Python compilation and Compose configuration passed.
+Physical Windows/Linux collection and remote reconnection require device
+verification; no live AI requests were made in this checkpoint.

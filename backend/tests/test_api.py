@@ -200,15 +200,11 @@ def test_fault_status_transition_cannot_directly_resolve(api, db_session):
     assert invalid.status_code == 409
 
 
-def test_fault_mutation_rejects_invalid_or_inactive_demo_actor(api, db_session):
-    computer = demo_computer(db_session, "PC-23")
-    payload = {"computer_id": computer.id, "title": "Actor check", "description": "x", "reported_symptoms": "x"}
-    invalid = api("POST", "/api/faults", json=payload, headers={"X-Demo-Actor-Id": "99999"})
-    assert invalid.status_code == 403 and invalid.json()["error"]["code"] == "invalid_demo_actor"
-    inactive = db_session.scalar(select(User).where(User.is_demo.is_(True), User.role == "faculty"))
-    inactive.is_active = False
-    db_session.commit()
-    response = api("POST", "/api/faults", json=payload, headers={"X-Demo-Actor-Id": str(inactive.id)})
+def test_client_demo_actor_cannot_elevate_staff_role(api, db_session):
+    fault = demo_fault(db_session, "PC-23")
+    admin_id = demo_actor(db_session, "admin")
+    response = api("PATCH", f"/api/faults/{fault.id}/status", json={"status": "in_progress"},
+                   headers={"X-Demo-Actor-Id": str(admin_id)}, staff_role="faculty")
     assert response.status_code == 403
 
 

@@ -4,7 +4,12 @@
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.
 
-> **Current status (December 11, 2026):** On `deploy/vercel-preview`, this release checkpoint passed 182 backend, 46 frontend, and 11 monitoring-agent tests (239 total), 19 focused network-profile tests, shell startup/LAN/readiness regression suites, Python compilation, shell syntax checks, `git diff --check`, and the frontend production build. The branch changes are being prepared for publication; the public Vercel URL has not been re-verified. The team has reported an intermittent frontend proxy HTTP 502 after network changes. Restarting LabNexus with `./stop-labnexus.sh` then `./start-labnexus.sh` is the documented recovery path, but this specific incident was not reproduced in this verification. For Windows, use the installed `Start-LabNexus.ps1` directly if the optional login-start shortcut fails; this fallback has not been physically tested in this pass. Remote reconnection tests for existing Windows laptops after server-address migration remain pending. The project team's earlier real MacBook monitoring and Wi-Fi testing are team-reported; this pass did not perform a physical network switch or remote-device test. See [the final test report](docs/FINAL_TEST_REPORT.md) for evidence boundaries.
+> **Development checkpoint (December 20, 2026):** 727 backend, 68 frontend,
+> 36 agent and 99 script tests passed; two agent tests were skipped. The
+> production frontend build, three shell regression suites, Python compilation,
+> Docker Compose configuration and Git whitespace checks passed. Physical
+> Windows/Linux verification and remote reconnection remain separate from
+> automated tests. See the monitoring guide for the Windows code-only update.
 
 ## Product vision
 
@@ -286,3 +291,54 @@ Do not claim these submission deliverables are complete until the project team h
 ## Hackathon constraints
 
 The central application starts with `docker compose up --build -d` without a `.env` file or API keys. Never commit real credentials. Clearly label fictional sample data and simulated workflows. The public repository is [rebbasrujan1607-hue/LabNexus](https://github.com/rebbasrujan1607-hue/LabNexus). Remaining deliverables are a public or unlisted YouTube demo up to three minutes and a pitch deck PDF up to 30 pages and 10 MB. The deck should cover addressable market, third-party dependencies and costs, availability risks and go-to-market strategy. This workspace does not push the current local changes or deploy the app.
+
+## Phase 1: Student complaints
+
+Local installations include anonymous student complaints and authenticated staff
+access. Provision the first administrator interactively, then assign faculty and
+assistants to laboratories. See [Student Complaints Guide](docs/STUDENT_COMPLAINTS_GUIDE.md)
+for setup, permissions, privacy limits and verification. Hosted previews remain read-only.
+
+### Voice troubleshooting
+
+Signed-in staff can describe a problem, check a computer, or search for similar reports in Voice assistant. See the [Voice Assistant guide](docs/VOICE_ASSISTANT_GUIDE.md) for evidence boundaries, operator access and manual testing.
+
+The optional local Gemini troubleshooting integration is disabled by default.
+Developer-only connectivity and minimal JSON tests succeeded, but complete live
+troubleshooting remains unverified. See the guide for validation and privacy limits.
+
+### Optional Groq troubleshooting
+
+To use Groq with the standard local app and existing physical monitoring, follow
+the [local development configuration](docs/GROQ_TROUBLESHOOTING_GUIDE.md#standard-local-development),
+then run `./start-labnexus.sh`. Institutional and hosted activation remain separate.
+
+For an isolated demonstration of the complete application with optional Groq,
+see [the full application instructions](docs/GROQ_TROUBLESHOOTING_GUIDE.md#full-labnexus-application).
+Run `.venv/bin/python scripts/start_developer_demo.py --full-app` after
+confirming the developer eligibility and free-tier settings privately.
+
+The optional staff-only Groq troubleshooting adapter is disabled by default. Phase 3.3 accepts general questions without a topic or intent match, using privacy-filtered text and display-only answers; the local action registry remains the fallback. See the [Groq troubleshooting guide](docs/GROQ_TROUBLESHOOTING_GUIDE.md) for the expanded symptom catalog, review status, approval gates and local fallback.
+
+### Common faults
+
+After staff sign-in, open **Maintenance → Common faults** to compare reports
+and supported monitoring conditions within assigned labs. Monitoring evidence
+requires a monitoring operator session. See the [Common faults guide](docs/COMMON_FAULT_GUIDE.md)
+for rules, configuration and verification.
+
+
+### Monitoring Pilot and agent updates
+
+The Monitoring Pilot presents compact resource cards, categorized software,
+application activity and diagnostics. Authorized agents can opt in separately
+to extended monitoring and native application icon collection. Icons are
+cached by content hash; older agents continue to report without them. Missing
+or unsupported observations remain distinguishable from failures.
+
+For an existing Windows installation, use the code-only update procedure in
+the [Monitoring Agent Guide](docs/MONITORING_AGENT_GUIDE.md). It preserves the
+existing enrollment and credential. Native Windows collection and reconnection
+must be verified on the target laptop; automated fixtures do not establish
+physical connectivity. Icon source and trademark considerations are recorded in
+[the asset attribution manifest](frontend/src/assets/monitoring-icons/ATTRIBUTION.md).

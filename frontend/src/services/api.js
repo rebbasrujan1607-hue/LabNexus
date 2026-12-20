@@ -27,6 +27,9 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/api/staff/session') && (!path.startsWith('/api/monitoring/') || payload?.error?.message === 'Staff sign-in required.') && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('labnexus:staff-expired'))
+    }
     const message = payload?.error?.message || payload?.detail?.message || payload?.detail || `The API returned HTTP ${response.status}.`
     const error = new Error(String(message))
     error.status = response.status

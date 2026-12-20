@@ -321,6 +321,7 @@ def test_operator_session_persists_across_devices_refresh_and_database_initializ
     from app.main import app
     async def run():
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+            client.cookies.set("labnexus_staff", "test-session-admin")
             login = await client.post("/api/monitoring/session", headers={"Origin": "http://localhost"}, json={"operator_token": "operator-session-secret"})
             assert login.status_code == 200, login.text
             assert login.json()["authenticated"] is True
@@ -409,7 +410,7 @@ def test_monitoring_session_cookie_is_secure_for_https_local_requests(api, monke
     from app.main import app
 
     async def run():
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="https://localhost") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="https://localhost", headers={"Cookie": "labnexus_staff=test-session-admin"}) as client:
             response = await client.post("/api/monitoring/session", headers={"Origin": "https://localhost"}, json={"operator_token": "https-operator"})
             assert response.status_code == 200, response.text
             assert "secure" in response.headers["set-cookie"].lower()
@@ -417,7 +418,7 @@ def test_monitoring_session_cookie_is_secure_for_https_local_requests(api, monke
     asyncio.run(run())
     cross_origin = api("POST", "/api/monitoring/session", headers={"Origin": "https://attacker.example"}, json={"operator_token": "valid-operator"})
     assert cross_origin.status_code == 403
-    missing_origin = api("DELETE", "/api/monitoring/session")
+    missing_origin = api("DELETE", "/api/monitoring/session", omit_origin=True)
     assert missing_origin.status_code == 403
     for _ in range(5):
         invalid = api("POST", "/api/monitoring/session", headers={"Origin": "http://localhost"}, json={"operator_token": "wrong"})

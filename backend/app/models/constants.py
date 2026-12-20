@@ -1,6 +1,8 @@
 """Supported persisted status values."""
 
-USER_ROLES = ("admin", "faculty", "lab_assistant")
+# Students use anonymous access and have no persisted identity or account.
+ACTIVE_ROLES = ("admin", "faculty", "lab_assistant", "student")
+USER_ROLES = ("admin", "faculty", "lab_assistant")  # Historical maintenance actors
 COMPUTER_STATUSES = ("healthy", "attention", "critical", "offline", "unchecked")
 FAULT_SEVERITIES = ("unknown", "low", "medium", "high", "critical")
 FAULT_STATUSES = ("open", "in_progress", "resolved", "escalated")

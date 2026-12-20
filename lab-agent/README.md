@@ -48,6 +48,62 @@ The network check tries only the configured `network_test_host` and port (defaul
 
 The backend and monitoring agent use separate Python environments. The backend's root `.venv` intentionally does not install `psutil`; install `lab-agent/requirements.txt` into `lab-agent/.venv` before running the agent or its tests.
 
+Native application icons require Pillow and a separate device-owner opt-in.
+With extended monitoring enabled, use:
+
+```bash
+./lab-agent/.venv/bin/python lab-agent/agent.py --config lab-agent/config.json --configure-application-icons
+```
+
+Restart the existing agent after opting in. See the
+[monitoring guide](../docs/MONITORING_AGENT_GUIDE.md#native-application-icons)
+for updating enrolled devices without replacing credentials.
+
 ## Platform support
 
 CPU, memory, disk, process-version and package checks use psutil and fixed-argument subprocess calls. Windows has a read-only PowerShell MySQL service query; Linux uses `systemctl` only when available. macOS and other service managers return `unsupported` for MySQL service state by default. Do not infer that MySQL is absent from a missing `mysql` executable on PATH. See [the monitoring guide](../docs/MONITORING_AGENT_GUIDE.md) for actual verification status.
+
+## Extended monitoring
+
+New setup packages ask the authorized device owner whether to enable extended monitoring. It is off by default, including for existing installations. When enabled, the agent reports application metadata, Python distribution names and versions from the selected interpreter, process names and window presence, CPU hardware, uptime and battery state. It does not read window titles, process arguments, screenshots, keystrokes or personal documents. No inventory or telemetry is sent to an AI provider.
+
+For an already enrolled device, update the agent Python files while preserving its private configuration, CA and credential. Use the interactive opt-in below only with the device owner’s permission. Do not re-enroll or replace the configuration.
+
+The installed folders are `%LOCALAPPDATA%\LabNexus\agents\<CODE>` on Windows,
+`~/Library/Application Support/LabNexus/agents/<CODE>` on macOS, and
+`${XDG_DATA_HOME:-$HOME/.local/share}/labnexus/agents/<CODE>` on Linux.
+Stop that device's agent with its installed stop script, securely copy only the
+updated Python files into its existing folder, edit the existing configuration
+locally, then start it with the installed start script. Never copy another
+device's configuration or credentials. For the project-local agent, the
+configuration is `lab-agent/config.json`; the standard launcher uses it on its
+next start.
+
+Windows reads installed application metadata from uninstall registry keys and uses native window visibility and foreground APIs. macOS reads system application bundle metadata and uses CoreGraphics and the foreground application API when available. Linux reads system desktop entries (launchers, not proof of installation); X11 window metadata is supported when EWMH is available, while Wayland window activity is unsupported. Executable detection is distinct from installation; missing executables do not prove absence. Installed-but-not-running is shown only for known process identities when the process list can be read completely. Reports are capped at 280 desktop entries, 200 Python packages and 300 displayed process groups; partial or unavailable results are labelled.
+
+The backend retains up to 24 hours and 1,440 resource samples per device, with up to 120 actual points displayed. Samples expire on subsequent ingestion; offline devices do not acquire new samples. The latest extended snapshot is separate from append-only diagnostic records. Older agents continue using the original diagnostic contract.
+
+### Configure the project-local Mac agent
+
+From the project root, on the authorized device:
+
+```bash
+./lab-agent/.venv/bin/python lab-agent/agent.py --config lab-agent/config.json --configure-extended-monitoring
+```
+
+Review the collection notice. Type `ENABLE` to enable, DISABLE to disable, or
+press Enter to cancel. This changes only the setting in the existing private
+configuration; it does not collect data or contact the server. To load the
+updated backend and agent, run:
+
+```bash
+./stop-labnexus.sh
+./start-labnexus.sh
+```
+
+The standard stop command also stops the local backend and frontend. For
+separately installed agents use their existing Stop/Start scripts instead.
+No new enrollment is needed. Older agents can still send basic diagnostics.
+The dashboard reports when the setting is unknown or disabled, and when
+window information is unavailable. The agent never requests macOS privacy
+permissions automatically.

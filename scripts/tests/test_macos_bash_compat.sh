@@ -8,7 +8,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'PASS: %s\n' "$*"; }
 
 grep -F '${LN_TLS_ARGS[@]+"${LN_TLS_ARGS[@]}"}' "$ROOT/scripts/labnexus-local.sh" >/dev/null || fail "backend launch no longer uses the Bash 3.2-safe TLS expansion"
-[ "$(grep -Fc '${LN_CURL_TLS_ARGS[@]+"${LN_CURL_TLS_ARGS[@]}"}' "$ROOT/scripts/labnexus-local.sh")" -eq 4 ] || fail "curl call sites no longer use the Bash 3.2-safe CA expansion"
+[ "$(grep -Fc '${LN_CURL_TLS_ARGS[@]+"${LN_CURL_TLS_ARGS[@]}"}' "$ROOT/scripts/labnexus-local.sh")" -eq 3 ] || fail "curl call sites no longer use the Bash 3.2-safe CA expansion"
 
 capture_args() {
   printf 'COUNT=%s\n' "$#"

@@ -92,7 +92,7 @@ The ZIP includes `install-linux.sh` and per-user Start/Stop/Status/Uninstall scr
 Example migration for an already enrolled Windows device (substitute the actual selected host printed by the central Mac's status command):
 
 ```powershell
-$Code = 'Jash-LAP-03' # use Chakri-LAP-05 for the other laptop
+$Code = 'EXAMPLE-LAP-01' # replace with the enrolled computer code
 $AgentDir = Join-Path $env:LOCALAPPDATA "LabNexus\agents\$Code"
 Copy-Item .\Update-LabNexus-Server.ps1 $AgentDir
 & (Join-Path $AgentDir 'Stop-LabNexus.ps1')
@@ -184,3 +184,127 @@ Run backend tests from the repository root with `PYTHONPATH=backend .venv/bin/py
 The resource visualization is rendered independently for each authorized real agent identity returned by the operator-protected endpoint. Fictional demo computers are not included in this live pilot view. SVG gradient IDs are unique per computer and metric. Responsive layouts keep CPU and RAM side by side on desktop and stack them on narrow screens.
 
 Phase 2.8's `/api/exam-readiness/check` assesses the fictional sample dataset only. It does not expose real `agent` diagnostics, and it does not execute academic programs or database queries. Real monitoring pilot data remains available only through its separately operator-protected status endpoint. Missing academic execution checks remain unknown/unsupported and cannot count as passing evidence. No real-device readiness claim is implied.
+## Advanced monitoring (Phase 2.1–2.3)
+
+Extended inventory and activity are optional per device. New installers ask for separate permission; existing agents retain basic reporting until their owner updates the agent code and explicitly enables `extended_monitoring_enabled` in the existing private configuration. See [agent setup](../lab-agent/README.md) for platform coverage and safe update instructions. Do not replace credentials or re-enroll an existing device.
+
+The project-local agent supports an interactive opt-in:
+
+~~~bash
+./lab-agent/.venv/bin/python lab-agent/agent.py --config lab-agent/config.json --configure-extended-monitoring
+~~~
+
+With the device owner's permission, type `ENABLE`; type `DISABLE` to turn it off.
+Restart the local application with `./stop-labnexus.sh` and
+`./start-labnexus.sh`. These commands also restart the local backend and
+frontend. The opt-in command preserves the existing credential and does not
+send telemetry. The dashboard distinguishes disabled and unreported capability
+settings from unavailable window information. macOS permission checks are
+read-only; the agent never requests or changes system permissions.
+
+Monitoring Pilot shows recorded resource history, compact metrics, categorized software and application activity. Offline and stale data is labelled. Windows and macOS window detection depends on the interactive user session; Linux requires X11 with EWMH, and Wayland is reported unsupported. No window titles or contents are stored. Resource history is capped at 24 hours and 1,440 points per device; the chart displays at most 120 recorded points. Extended snapshots and resource samples are additive tables; diagnostic audit history is preserved.
+
+## Native application icons
+
+Icons are optional and disabled by default. With the device owner's permission
+and permission to use the installed artwork, enable extended monitoring first,
+then run on that device:
+
+```bash
+./lab-agent/.venv/bin/python -m pip install 'Pillow>=10.4,<14'
+./lab-agent/.venv/bin/python lab-agent/agent.py --config lab-agent/config.json --configure-application-icons
+```
+
+Type `ENABLE` to opt in or `DISABLE` to withdraw. Restart the existing agent
+to apply the setting. For the project-local agent, use
+`./stop-labnexus.sh` then `./start-labnexus.sh` when it is safe to restart
+the application. For an installed agent, use its existing stop/start scripts.
+Keep its existing private configuration and credential; enrollment is not
+required again.
+
+The agent resolves local bundle metadata, Windows installed-program icon
+resources, or Linux desktop entry and icon themes. It sends only normalized
+64×64 PNG artwork over the authenticated agent connection, not local paths.
+The backend validates size, format and hash, deduplicates content and grants
+access per device. Monitoring operators can read icons through the local
+protected interface. Subsequent reports contain hashes only; unchanged images
+are not uploaded again. Missing artwork falls back to a bundled icon or category
+symbol. This does not grant rights to redistribute proprietary artwork.
+
+For an existing remote installation, stop only its agent with its installed
+stop script. Transfer the updated `agent.py`, `advanced.py`,
+`application_icons.py`, `client.py`, `config.py`, `checks.py` and
+`requirements.txt` from a trusted checkout to its existing agent directory.
+Do not copy `config.json`, certificates or credentials from another device.
+Install the new Pillow dependency in that agent's existing virtual environment,
+run the interactive opt-in with its existing configuration, then use its
+existing start script. On Windows the installed directory is
+`%LOCALAPPDATA%\\LabNexus\\agents\\<device-code>`; use its
+`\\.venv\\Scripts\\python.exe` and `Start-LabNexus.ps1` /
+`Stop-LabNexus.ps1`. On macOS it is
+`~/Library/Application Support/LabNexus/agents/<device-code>`; on Linux it is
+`${XDG_DATA_HOME:-$HOME/.local/share}/labnexus/agents/<device-code>`.
+Use the installed `.venv/bin/python` and `start-agent.sh` /
+`stop-agent.sh` there. Do not run the enrollment installer again.
+
+Windows Store applications without usable installed-program icon metadata,
+macOS bundles with inaccessible artwork, and Linux SVGs without a suitable
+system GdkPixbuf loader may fall back. Ambiguous process associations do not
+inherit an application's icon. The device cache is bounded to 600 icon hashes;
+artwork from prior installations remains associated until an administrator
+maintains the database. No external logo service is contacted.
+
+## Windows application activity and existing installations
+
+Windows matches installed products to local Start menu executable targets only
+when the registry's `DisplayIcon` or `InstallLocation` corroborates the target.
+It compares process executable paths locally; paths are not transmitted. Missing
+or ambiguous identities and inaccessible matching processes remain undetermined.
+The process list may be partial even when individual inactive applications can
+be confirmed. Expand **Installed but not running** to inspect undetermined apps
+and the reason for a partial report. A closed window alone does not mean an
+application is inactive.
+
+For an authorized existing Windows device, build the code-only update archive:
+
+```bash
+python3 scripts/build_windows_agent_update.py dist/labnexus-windows-agent-update.zip
+```
+
+Transfer the ZIP securely and compare its SHA-256 with the sender's copy. It
+contains no device configuration, credentials or certificates. Extract it into
+a new folder. In PowerShell,
+set `$Source` to that transferred directory and `$App` to this device's existing
+installation. Stop the existing agent with its installed stop script, confirming
+only the matching LabNexus process. Then copy the code and scripts:
+
+```powershell
+$Source = 'C:\LabNexus-Update\lab-agent' # extracted update folder
+$App = Join-Path $env:LOCALAPPDATA 'LabNexus\agents\EXAMPLE-LAP-01'
+& (Join-Path $App 'Stop-LabNexus.ps1')
+& (Join-Path $App 'Status-LabNexus.ps1')
+# Continue only after the existing agent has stopped.
+Copy-Item (Join-Path $Source 'agent.py'),(Join-Path $Source 'advanced.py'),(Join-Path $Source 'windows_activity.py'),(Join-Path $Source 'application_icons.py'),(Join-Path $Source 'client.py'),(Join-Path $Source 'checks.py'),(Join-Path $Source 'config.py') -Destination $App -Force
+Copy-Item (Join-Path $Source 'windows\*.ps1') -Destination $App -Force
+$Python = Join-Path $App '.venv\Scripts\python.exe'
+& $Python -c 'import PIL'  # Check that the existing environment has Pillow.
+if ($LASTEXITCODE -ne 0) { throw 'Install the reviewed Pillow requirement in this environment before continuing.' }
+# With separate device-owner permission, opt in interactively (type ENABLE).
+& $Python (Join-Path $App 'agent.py') --config (Join-Path $App 'config.json') --configure-application-icons
+& (Join-Path $App 'Start-LabNexus.ps1')
+& (Join-Path $App 'Status-LabNexus.ps1')
+```
+
+Use the actual installation folder if its spelling differs. Keep the existing
+virtual environment and configuration. No enrollment or package reinstall is
+needed. After the next heartbeat, check the device's activity and compare a
+known open and closed application on Windows. The central backend must run the
+updated telemetry schema to display the new explanations.
+
+If the Pillow check fails, install the agent's reviewed requirements in its existing virtual
+environment before enabling icons. The separate icon prompt does not enable
+extended monitoring; that setting must also be authorized. New Windows
+installations offer separate icon consent after extended monitoring is enabled.
+The Monitoring Pilot reports Windows icon collection status and counts when the
+updated agent sends a snapshot. Older snapshots cannot establish whether icons
+were disabled or extraction/upload failed.

@@ -12,6 +12,8 @@ from app.models.repair import Repair
 from app.models.user import User
 from app.models.monitoring_session import MonitoringOperatorSession
 from app.models.agent_enrollment import AgentEnrollment
+from app.models.monitoring_telemetry import AgentMonitoringCapability, MonitoringSnapshot, ResourceSample
+from app.models.monitoring_icons import ComputerIcon, MonitoringIcon
 
 __all__ = [
     "Base",
@@ -26,4 +28,11 @@ __all__ = [
     "User",
     "MonitoringOperatorSession",
     "AgentEnrollment",
+    "MonitoringSnapshot",
+    "AgentMonitoringCapability",
+    "ResourceSample",
+    "ComputerIcon", "MonitoringIcon",
 ]
+
+from app.models.complaint import Complaint, StaffAccount, StaffLab, StaffSession
+__all__ += ["Complaint", "StaffAccount", "StaffLab", "StaffSession"]

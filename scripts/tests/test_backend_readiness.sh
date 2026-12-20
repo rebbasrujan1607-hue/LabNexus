@@ -227,7 +227,7 @@ pass "frontend readiness retries and accepts only a healthy proxied API response
 
 # The heartbeat source must use the directory record timestamp, not just its
 # derived Online flag.
-curl() {
+ln_device_directory() {
   printf '{"items":[{"pc_code":"OTHER","connection_status":"online","last_seen_at":"2026-12-04T00:00:00+00:00"},{"pc_code":"DEV-MAC-01","connection_status":"online","last_seen_at":"2026-12-04T00:00:00.123456+00:00"}]}\n'
   return 0
 }

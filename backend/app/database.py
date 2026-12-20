@@ -23,7 +23,7 @@ def create_database_engine(database_url: str | None = None) -> Engine:
             database_parent = Path(database_path).expanduser().resolve().parent
             if not database_parent.exists():
                 database_parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True, hide_parameters=True)
 
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
@@ -78,6 +78,7 @@ def initialize_database(database_engine: Engine = engine, *, demo_mode: bool = F
         _add_computer_deleted_at_column(database_engine)
         _add_monitoring_metric_data_column(database_engine)
         _install_sqlite_integrity_triggers(database_engine)
+        _install_complaint_scope_triggers(database_engine)
 
         if demo_mode:
             from app.services.seed_data import seed_demo_data
@@ -335,3 +336,26 @@ def _add_computer_deleted_at_column(database_engine: Engine) -> None:
     if "deleted_at" not in columns:
         with database_engine.begin() as connection:
             connection.exec_driver_sql("ALTER TABLE computers ADD COLUMN deleted_at DATETIME NULL")
+
+
+def _install_complaint_scope_triggers(database_engine: Engine) -> None:
+    """Keep the lab and computer references consistent even for direct SQLite writes."""
+    if database_engine.dialect.name != "sqlite":
+        return
+    statements = (
+        """CREATE TRIGGER IF NOT EXISTS complaint_lab_computer_insert
+           BEFORE INSERT ON student_complaints
+           WHEN NOT EXISTS (SELECT 1 FROM computers c WHERE c.id = NEW.computer_id AND c.lab_id = NEW.lab_id)
+           BEGIN SELECT RAISE(ABORT, 'complaint computer must belong to laboratory'); END""",
+        """CREATE TRIGGER IF NOT EXISTS complaint_lab_computer_update
+           BEFORE UPDATE OF lab_id, computer_id ON student_complaints
+           WHEN NOT EXISTS (SELECT 1 FROM computers c WHERE c.id = NEW.computer_id AND c.lab_id = NEW.lab_id)
+           BEGIN SELECT RAISE(ABORT, 'complaint computer must belong to laboratory'); END""",
+        """CREATE TRIGGER IF NOT EXISTS computers_preserve_complaint_lab
+           BEFORE UPDATE OF lab_id ON computers
+           WHEN EXISTS (SELECT 1 FROM student_complaints c WHERE c.computer_id = OLD.id AND c.lab_id <> NEW.lab_id)
+           BEGIN SELECT RAISE(ABORT, 'computer has complaints in its laboratory'); END""",
+    )
+    with database_engine.begin() as connection:
+        for statement in statements:
+            connection.exec_driver_sql(statement)

@@ -9,5 +9,7 @@
   "academic_python_executable": null,
   "network_test_host": "1.1.1.1",
   "network_test_port": 53,
-  "report_hostname": false
+  "report_hostname": false,
+  "extended_monitoring_enabled": false,
+  "application_icons_enabled": false
 }

@@ -31,7 +31,7 @@ def token_digest(token: str) -> str:
 
 
 def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
-    if get_settings().app_env.lower() in {"production", "prod"}:
+    if not get_settings().is_local_runtime:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring ingestion is disabled in hosted preview environments."})
     if not token:
         raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
@@ -42,7 +42,7 @@ def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
 
 
 def require_operator(settings: Settings, token: str | None) -> None:
-    if settings.app_env.lower() in {"production", "prod"}:
+    if not settings.is_local_runtime:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring is disabled in hosted preview environments."})
     configured = settings.monitoring_operator_token
     if not configured:
@@ -113,7 +113,7 @@ def create_monitoring_operator_session(db: Session, request, settings: Settings,
 
 
 def validate_monitoring_operator_session(db: Session, raw_session_id: str | None, settings: Settings, *, touch: bool = False, mark_revoked: bool = True) -> MonitoringOperatorSession | None:
-    if settings.app_env.lower() in {"production", "prod"} or not settings.monitoring_operator_token or not raw_session_id:
+    if not settings.is_local_runtime or not settings.monitoring_operator_token or not raw_session_id:
         return None
     digest = hashlib.sha256(raw_session_id.encode("utf-8")).hexdigest()
     session = db.scalar(select(MonitoringOperatorSession).where(MonitoringOperatorSession.session_id_hash == digest))
@@ -130,7 +130,7 @@ def validate_monitoring_operator_session(db: Session, raw_session_id: str | None
 
 
 def require_monitoring_session_access(db: Session, request, settings: Settings) -> MonitoringOperatorSession:
-    if settings.app_env.lower() in {"production", "prod"}:
+    if not settings.is_local_runtime:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring is disabled in hosted preview environments."})
     raw_session_id = request.cookies.get(MONITORING_SESSION_COOKIE)
     if not raw_session_id:
@@ -156,7 +156,7 @@ def require_local_device_directory(request, settings: Settings) -> None:
     the backend port. The host check is paired with the actual proxy peer address;
     it is not treated as authentication for any internet-facing deployment.
     """
-    if settings.app_env.lower() not in {"development", "dev", "test"}:
+    if not settings.is_local_runtime:
         raise HTTPException(status_code=503, detail={
             "code": "monitoring_directory_disabled",
             "message": "The registered-device directory is available only in the local monitoring installation.",

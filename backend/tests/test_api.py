@@ -315,7 +315,9 @@ def test_production_mode_disables_demo_mutations(api, monkeypatch, db_session):
     from app.routes import dependencies
     from app.config import Settings
 
-    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(_env_file=None, demo_mode=True, app_env="production"))
+    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(
+        _env_file=None, demo_mode=True, app_env="production", preview_auth_enabled=True,
+        preview_auth_username="preview", preview_auth_password="test-only-password"))
     computer = demo_computer(db_session, "PC-23")
     response = api("POST", "/api/faults", json={"computer_id": computer.id, "title": "No production demo write", "description": "x", "reported_symptoms": "x"}, headers={"X-Demo-Actor-Id": str(demo_actor(db_session, "faculty"))})
     assert response.status_code == 403 and response.json()["error"]["code"] == "demo_mutations_disabled"

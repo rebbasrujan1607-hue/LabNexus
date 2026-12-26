@@ -202,6 +202,24 @@ The agent package is not installed into the backend `.venv` by design.
 
 ## API and database configuration
 
+### Runtime profiles (Cloud Mode foundation)
+
+`APP_MODE` is optional and defaults to `local`, unless the existing hosted
+preview flags select `demo`. Existing local/LAN startup and SQLite data are
+unchanged. `DEMO_MODE` still controls fictional seeding, not the runtime profile.
+
+| `APP_MODE` | Requirements |
+| --- | --- |
+| `local` | `APP_ENV=development`, `dev` or `test`; SQLite; no hosted preview flags. |
+| `demo` | `APP_ENV=production` (or `prod`), `DEMO_MODE=true`, SQLite, exactly one of `PUBLIC_DEMO_ENABLED` or `PREVIEW_AUTH_ENABLED`. Existing Vercel/Render boundaries still apply. |
+| `cloud` | Reserved and always rejected before database engine initialization. Future configuration requires production, PostgreSQL, no demo/preview or local LAN/operator settings, and external AI disabled. |
+
+Cloud Mode cannot yet serve requests. Do not use development settings to bypass
+the guard, copy local credentials into a hosted service, or point either preview
+at an institutional database. The existing isolated preview deployment settings
+remain supported; `APP_MODE=demo` may be set explicitly. No database migration or
+cloud deployment is part of this phase.
+
 ### Optional protected Render preview
 
 An optional single-service Render preview is prepared on the local `deploy/render-preview` branch. It serves the built React app and FastAPI from one container, requires server-side HTTP Basic credentials for all routes except `GET /api/health`, and runs with `APP_ENV=production` so demo writes and real-device monitoring remain disabled. It uses fictional sample records and no OpenAI credentials. The service has not been deployed by Codex. See [the Render preview guide](docs/RENDER_PREVIEW_GUIDE.md) for configuration and its non-persistent SQLite limitations on a free instance.

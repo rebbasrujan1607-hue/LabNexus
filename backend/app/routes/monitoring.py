@@ -361,7 +361,7 @@ def update_monitoring_device(computer_id: int, payload: MonitoringDeviceUpdateRe
 def enroll_agent(payload: AgentEnrollmentRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     settings = get_settings()
     require_agent_transport(request, settings)
-    if settings.app_env.lower() in {"production", "prod"}:
+    if not settings.is_local_runtime:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device enrollment is disabled in hosted environments."})
     now = utc_now()
     grant_hash = sha256(payload.enrollment_token.get_secret_value().encode("utf-8")).hexdigest()

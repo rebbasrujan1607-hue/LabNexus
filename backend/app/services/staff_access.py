@@ -50,7 +50,7 @@ def validate_groq_consent_session(db: Session, token: str, reference: str | None
 
 def local_only(request: Request):
     settings = get_settings()
-    if settings.app_env.lower() not in {"development", "dev", "test"}:
+    if not settings.is_local_runtime:
         raise HTTPException(403, "This operation is available only on the local installation.")
     try:
         loopback = ip_address(request.client.host).is_loopback if request.client else False

@@ -6,6 +6,7 @@ services:
       APP_NAME: ${APP_NAME:-LabNexus}
       APP_VERSION: ${APP_VERSION:-0.1.0}
       APP_ENV: ${APP_ENV:-development}
+      APP_MODE: ${APP_MODE:-local}
       DEMO_MODE: ${DEMO_MODE:-true}
       LOCAL_TRUSTED_PROXY: frontend
       APP_PUBLIC_BASE_URL: ${APP_PUBLIC_BASE_URL:-http://localhost:8080}

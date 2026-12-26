@@ -26,7 +26,7 @@ def demo_actor_dependency(*allowed_roles: str) -> Callable:
     def get_demo_actor(request: Request, db: Session = Depends(get_db)) -> User:
         from app.services.staff_access import current_staff
         settings = get_settings()
-        if not settings.demo_mode or settings.app_env.lower() in {"production", "prod"}:
+        if not settings.demo_mode or not settings.is_local_runtime:
             raise HTTPException(403, {"code": "demo_mutations_disabled", "message": "Demo actor mutations are disabled."})
         if request.url.hostname not in {"localhost", "127.0.0.1", "::1", "testserver"}:
             raise HTTPException(403, {"code": "demo_mutations_local_only", "message": "Demo mutations are available only on the local installation."})
@@ -51,7 +51,7 @@ def guard_existing_api(request: Request, db: Session = Depends(get_db)):
     from app.models.base import utc_now
 
     settings = get_settings()
-    if settings.app_env.lower() in {"production", "prod"} and (settings.preview_auth_enabled or settings.public_demo_enabled):
+    if settings.is_hosted_demo:
         return
     if request.url.path.startswith("/api/agent/"):
         return  # Agent credentials remain authoritative.

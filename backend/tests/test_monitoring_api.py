@@ -217,7 +217,8 @@ def test_registered_directory_uses_client_address_as_well_as_local_host():
 
 
 def test_registered_directory_is_disabled_in_production(api, monkeypatch):
-    production = Settings(_env_file=None, app_env="production")
+    production = Settings(_env_file=None, app_env="production", preview_auth_enabled=True,
+                          preview_auth_username="preview", preview_auth_password="test-only-password")
     monkeypatch.setattr(monitoring_routes, "get_settings", lambda: production)
     response = api("GET", "/api/monitoring/devices")
     assert response.status_code == 503
@@ -257,7 +258,8 @@ def test_device_specific_status_requires_operator_auth_and_filters_to_selected_c
 
 def test_production_monitoring_ingestion_is_disabled_even_with_valid_agent_credential(api, db_session, monkeypatch):
     _computer, token = create_pilot_computer(db_session)
-    production = Settings(_env_file=None, app_env="production")
+    production = Settings(_env_file=None, app_env="production", preview_auth_enabled=True,
+                          preview_auth_username="preview", preview_auth_password="test-only-password")
     monkeypatch.setattr(monitoring_service, "get_settings", lambda: production)
     response = api("POST", "/api/agent/heartbeat", headers={"Authorization": f"Bearer {token}"}, json={})
     assert response.status_code == 503
@@ -434,7 +436,8 @@ def test_monitoring_sessions_are_disabled_without_operator_credential_and_in_pro
     unavailable = api("POST", "/api/monitoring/session", headers={"Origin": "http://localhost"}, json={"operator_token": "anything"})
     assert unavailable.status_code == 503
 
-    production = Settings(_env_file=None, app_env="production", monitoring_operator_token="operator-secret")
+    production = Settings(_env_file=None, app_env="production", monitoring_operator_token="operator-secret",
+                          preview_auth_enabled=True, preview_auth_username="preview", preview_auth_password="test-only-password")
     monkeypatch.setattr(monitoring_routes, "get_settings", lambda: production)
     disabled = api("GET", "/api/monitoring/session")
     assert disabled.status_code == 503

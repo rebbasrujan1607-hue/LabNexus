@@ -4,12 +4,14 @@ from functools import lru_cache
 from ipaddress import ip_address, AddressValueError
 import os
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+RuntimeMode = Literal["local", "cloud", "demo"]
 
 
 def _default_public_base_url() -> str:
@@ -23,6 +25,9 @@ class Settings(BaseSettings):
     app_name: str = "LabNexus"
     app_version: str = "0.1.0"
     app_env: str = "development"
+    # Unset preserves existing installations: preview flags select demo;
+    # otherwise the default is local. Never infer institutional cloud mode.
+    app_mode: RuntimeMode | None = None
     demo_mode: bool = True
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data' / 'labnexus.db').as_posix()}"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
@@ -83,6 +88,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     @field_validator("app_public_base_url")
@@ -94,7 +100,12 @@ class Settings(BaseSettings):
         return value.rstrip("/")
 
     @model_validator(mode="after")
-    def require_preview_credentials(self):
+    def validate_runtime_profile(self):
+        if self.app_mode is None:
+            self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
+        if self.app_mode == "cloud":
+            self._reject_unimplemented_cloud()
+
         if self.monitoring_lan_enabled:
             if self.app_env.lower() not in {"development", "dev", "test"}:
                 raise ValueError("LAN agent monitoring is available only in local development and test environments.")
@@ -121,6 +132,7 @@ class Settings(BaseSettings):
                 if not Path(certificate_path).is_file():
                     raise ValueError("LAN monitoring TLS files are missing; run ./configure-labnexus-lan.sh again.")
         is_vercel = os.environ.get("VERCEL", "").lower() not in {"", "0", "false"} or bool(os.environ.get("VERCEL_URL"))
+        is_render = os.environ.get("RENDER", "").lower() not in {"", "0", "false"} or bool(os.environ.get("RENDER_EXTERNAL_URL"))
         if self.public_demo_enabled and not is_vercel:
             raise ValueError("PUBLIC_DEMO_ENABLED=true is allowed only on Vercel.")
         if self.public_demo_enabled:
@@ -151,7 +163,58 @@ class Settings(BaseSettings):
                 raise ValueError("PREVIEW_AUTH_USERNAME is required when PREVIEW_AUTH_ENABLED=true.")
             if self.preview_auth_password is None or not self.preview_auth_password.get_secret_value().strip():
                 raise ValueError("PREVIEW_AUTH_PASSWORD is required when PREVIEW_AUTH_ENABLED=true.")
+
+        if is_render and self.app_env.lower() not in {"production", "prod"}:
+            raise ValueError("APP_ENV=production is required on Render.")
+        if self.app_mode == "local":
+            if is_vercel or is_render or self.public_demo_enabled or self.preview_auth_enabled:
+                raise ValueError("APP_MODE=local cannot be combined with hosted deployment or preview settings.")
+            if not self.is_local_runtime:
+                raise ValueError("APP_MODE=local requires APP_ENV=development, dev, or test; production must select a safe preview or the blocked cloud profile.")
+        elif self.app_mode == "demo":
+            if not self.is_hosted_demo:
+                raise ValueError("APP_MODE=demo requires APP_ENV=production and exactly one of PUBLIC_DEMO_ENABLED or PREVIEW_AUTH_ENABLED.")
+            if not self.demo_mode:
+                raise ValueError("DEMO_MODE=true is required for hosted fictional previews.")
+            if self.monitoring_lan_enabled or self.local_trusted_proxy:
+                raise ValueError("Local LAN monitoring and trusted proxy settings are not allowed in hosted previews.")
+
+        database_scheme = urlsplit(self.database_url).scheme
+        if database_scheme != "sqlite" and not database_scheme.startswith("sqlite+"):
+            raise ValueError("Local and demo profiles require SQLite; PostgreSQL support is not implemented yet.")
         return self
+
+    def _reject_unimplemented_cloud(self) -> None:
+        """Validate the future institutional boundary, then reject ALL cloud startup.
+
+        This runs before the database engine is created. No configuration or
+        feature flag can turn this phase into a live institutional service.
+        """
+        if self.app_env.lower() not in {"production", "prod"}:
+            raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
+        if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
+            raise ValueError("APP_MODE=cloud requires DEMO_MODE=false and both preview flags disabled.")
+        if any((self.monitoring_lan_enabled, self.monitoring_lan_address, self.monitoring_lan_server_hostname,
+                self.monitoring_lan_certificate_path, self.monitoring_lan_private_key_path,
+                self.monitoring_lan_ca_certificate_path, self.local_trusted_proxy, self.monitoring_operator_token)):
+            raise ValueError("APP_MODE=cloud cannot reuse local LAN, proxy, TLS or monitoring operator configuration.")
+        if (self.ai_provider.lower() != "disabled" or self.ai_troubleshooting_enabled
+                or self.groq_troubleshooting_enabled or self.groq_developer_demo_enabled
+                or self.groq_local_development_enabled or self.ai_api_key or self.gemini_api_key or self.groq_api_key):
+            raise ValueError("External AI and provider keys must be disabled in APP_MODE=cloud.")
+        database = urlsplit(self.database_url)
+        if database.scheme not in {"postgresql", "postgresql+psycopg"} or not database.hostname or not database.path.strip("/"):
+            raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for future integration.")
+        raise ValueError("Cloud Mode is not available until PostgreSQL and cloud authentication are implemented.")
+
+    @property
+    def is_local_runtime(self) -> bool:
+        return self.app_mode == "local" and self.app_env.lower() in {"development", "dev", "test"}
+
+    @property
+    def is_hosted_demo(self) -> bool:
+        return (self.app_mode == "demo" and self.app_env.lower() in {"production", "prod"}
+                and self.public_demo_enabled != self.preview_auth_enabled)
 
     @property
     def allowed_origins(self) -> list[str]:

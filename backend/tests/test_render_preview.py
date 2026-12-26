@@ -36,7 +36,7 @@ def test_preview_protects_frontend_and_api_but_keeps_health_public(api, monkeypa
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets" / "app.js").write_text("window.labnexusPreview = true")
     monkeypatch.setattr("app.main.settings", Settings(
-        _env_file=None, preview_auth_enabled=True, preview_auth_username="preview",
+        _env_file=None, app_env="production", preview_auth_enabled=True, preview_auth_username="preview",
         preview_auth_password="correct horse battery staple", frontend_dist_dir=str(tmp_path),
     ))
     monkeypatch.setattr(health_route, "check_database_connection", lambda: True)

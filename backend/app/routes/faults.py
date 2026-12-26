@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -69,7 +70,7 @@ def get_fault(
     fault = db.scalar(
         select(Fault)
         .options(joinedload(Fault.computer).joinedload(Computer.lab), joinedload(Fault.reported_by))
-        .where(Fault.id == fault_id, Fault.is_demo.is_(True))
+        .where(Fault.id == fault_id, Fault.is_demo.is_(demo_scope(db)))
     )
     if fault is None:
         get_demo_fault_or_404(db, fault_id)

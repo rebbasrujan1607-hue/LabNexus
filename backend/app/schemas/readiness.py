@@ -51,7 +51,7 @@ class ReadinessResponse(APIModel):
     profile: dict
     laboratory: dict
     assessment_at: datetime
-    data_scope: Literal["demo_sample"] = "demo_sample"
-    is_demo: Literal[True] = True
+    data_scope: Literal["demo_sample", "institutional"] = "demo_sample"
+    is_demo: bool = True
     summary: ReadinessSummary
     computers: list[ComputerReadiness]

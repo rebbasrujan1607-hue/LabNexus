@@ -79,6 +79,10 @@ def same_origin(request: Request):
 
 
 def current_staff(request: Request, db: Session = Depends(get_db)) -> StaffAccount:
+    settings = get_settings()
+    if settings.is_cloud_runtime:
+        from app.services.cloud_access import cloud_staff
+        return cloud_staff(request, db, settings)
     local_only(request)
     token = request.cookies.get(COOKIE, "")
     if not token or len(token) > 128:
@@ -107,6 +111,10 @@ def permitted_labs(db: Session, staff: StaffAccount):
 
 
 def check_lab(db: Session, staff: StaffAccount, lab_id: int):
+    if db.info.get("cloud_staff"):
+        from app.models import Laboratory
+        if db.scalar(select(Laboratory.id).where(Laboratory.id == lab_id, Laboratory.is_demo.is_(False))) is None:
+            raise HTTPException(404, "Laboratory not found.")
     if staff.role != "admin" and db.get(StaffLab, (staff.id, lab_id)) is None:
         raise HTTPException(403, "This laboratory is outside your assigned scope.")
 

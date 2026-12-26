@@ -13,7 +13,7 @@ from app.models import User
 
 
 def require_demo_mode() -> None:
-    if not get_settings().demo_mode:
+    if not get_settings().demo_mode and not get_settings().is_cloud_runtime:
         raise HTTPException(
             status_code=403,
             detail={"code": "demo_mode_disabled", "message": "Institutional data APIs are disabled until authentication is configured."},
@@ -26,6 +26,12 @@ def demo_actor_dependency(*allowed_roles: str) -> Callable:
     def get_demo_actor(request: Request, db: Session = Depends(get_db)) -> User:
         from app.services.staff_access import current_staff
         settings = get_settings()
+        if settings.is_cloud_runtime:
+            from app.services.cloud_access import staff_actor
+            staff = current_staff(request, db)
+            if staff.role not in allowed_roles:
+                raise HTTPException(403, "This role cannot perform this operation.")
+            return staff_actor(db, staff)
         if not settings.demo_mode or not settings.is_local_runtime:
             raise HTTPException(403, {"code": "demo_mutations_disabled", "message": "Demo actor mutations are disabled."})
         if request.url.hostname not in {"localhost", "127.0.0.1", "::1", "testserver"}:
@@ -52,6 +58,16 @@ def guard_existing_api(request: Request, db: Session = Depends(get_db)):
 
     settings = get_settings()
     if settings.is_hosted_demo:
+        return
+    if settings.is_cloud_runtime:
+        from app.services.cloud_access import cloud_staff
+        if request.url.path.startswith("/api/agent/"):
+            raise HTTPException(403, "Cloud agent operations are disabled until Phase 5.")
+        staff = cloud_staff(request, db, settings)
+        if request.url.path == "/api/users" and staff.role != "admin":
+            raise HTTPException(403, "User management requires an administrator.")
+        if request.url.path.startswith("/api/monitoring/devices") and request.method not in {"GET", "HEAD"} and staff.role not in {"admin", "lab_assistant"}:
+            raise HTTPException(403, "Device management is not permitted.")
         return
     if request.url.path.startswith("/api/agent/"):
         return  # Agent credentials remain authoritative.

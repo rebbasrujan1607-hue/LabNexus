@@ -143,6 +143,12 @@ def require_monitoring_session_access(db: Session, request, settings: Settings) 
 
 def authorize_monitoring_request(db: Session, request, settings: Settings, legacy_bearer_token: str | None) -> None:
     """Accept a valid persistent browser session, or retain legacy bearer access for local integrations."""
+    if settings.is_cloud_runtime:
+        from app.services.cloud_access import cloud_staff
+        cloud_staff(request, db, settings)
+        if legacy_bearer_token:
+            raise HTTPException(403, "Shared monitoring credentials are not accepted in Cloud Mode.")
+        return
     if request.cookies.get(MONITORING_SESSION_COOKIE):
         require_monitoring_session_access(db, request, settings)
         return
@@ -156,6 +162,8 @@ def require_local_device_directory(request, settings: Settings) -> None:
     the backend port. The host check is paired with the actual proxy peer address;
     it is not treated as authentication for any internet-facing deployment.
     """
+    if settings.is_cloud_runtime:
+        return  # Cloud routes require the staff dependency, never a local operator token.
     if not settings.is_local_runtime:
         raise HTTPException(status_code=503, detail={
             "code": "monitoring_directory_disabled",

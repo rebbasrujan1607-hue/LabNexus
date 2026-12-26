@@ -1,6 +1,7 @@
 """Lightweight, deterministic retrieval over verified institutional repairs."""
-
 from __future__ import annotations
+
+from app.services.lab_scope import demo_scope, restrict_query
 
 import re
 import unicodedata
@@ -101,7 +102,7 @@ def _latest_diagnostics(session: Session, computer: Computer, application: str |
         return {}, ["No application-specific diagnostic checks are defined for this query."]
     rows = session.scalars(
         select(Diagnostic)
-        .where(Diagnostic.computer_id == computer.id, Diagnostic.is_demo.is_(True), Diagnostic.check_name.in_(checks))
+        .where(Diagnostic.computer_id == computer.id, Diagnostic.is_demo.is_(demo_scope(session)), Diagnostic.check_name.in_(checks))
         .order_by(Diagnostic.check_name, Diagnostic.checked_at.desc(), Diagnostic.id.desc())
     ).all()
     latest: dict[str, Diagnostic] = {}
@@ -227,18 +228,18 @@ def search_solutions(session: Session, request: SolutionSearchRequest) -> dict:
     """Rank eligible demo repairs without writes or external provider calls."""
     current = None
     if request.computer_id is not None:
-        current = session.scalar(select(Computer).options(joinedload(Computer.lab)).where(Computer.id == request.computer_id, Computer.is_demo.is_(True)))
+        current = session.scalar(select(Computer).options(joinedload(Computer.lab)).where(Computer.id == request.computer_id, Computer.is_demo.is_(demo_scope(session))))
         if current is None:
             raise HTTPException(status_code=404, detail={"code": "computer_not_found", "message": "The selected demonstration computer was not found."})
         if request.laboratory_id is not None and current.lab_id != request.laboratory_id:
             raise HTTPException(status_code=400, detail={"code": "computer_lab_mismatch", "message": "The selected computer does not belong to the supplied laboratory."})
     elif request.laboratory_id is not None:
         lab = session.get(Laboratory, request.laboratory_id)
-        if lab is None or not lab.is_demo:
+        if lab is None or lab.is_demo != demo_scope(session):
             raise HTTPException(status_code=404, detail={"code": "laboratory_not_found", "message": "The selected demonstration laboratory was not found."})
 
     if request.fault_id is not None:
-        fault = session.scalar(select(Fault).options(joinedload(Fault.computer)).where(Fault.id == request.fault_id, Fault.is_demo.is_(True)))
+        fault = session.scalar(select(Fault).options(joinedload(Fault.computer)).where(Fault.id == request.fault_id, Fault.is_demo.is_(demo_scope(session))))
         if fault is None:
             raise HTTPException(status_code=404, detail={"code": "fault_not_found", "message": "The selected demonstration fault was not found."})
         if current is not None and fault.computer_id != current.id:
@@ -253,7 +254,7 @@ def search_solutions(session: Session, request: SolutionSearchRequest) -> dict:
     app_value = request.application or next((name for name in APP_ALIASES if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", normalize_text(query))), None)
     if request.computer_id:
         app_value = app_value or next((value for value in APP_ALIASES if value in normalize_text(query)), None)
-    base = eligible_demo_knowledge_query()
+    base = eligible_demo_knowledge_query(demo_scope(session))
     if request.laboratory_id is not None:
         base = base.where(Computer.lab_id == request.laboratory_id)
     entries = session.scalars(
@@ -282,7 +283,7 @@ def search_solutions(session: Session, request: SolutionSearchRequest) -> dict:
         elif compatibility["status"] == "insufficient_evidence":
             limitations.append("Current diagnostics do not confirm that this historical cause applies. Treat it as a troubleshooting reference only.")
         if info["location"] == "another_laboratory":
-            limitations.append("This is a demonstration record from another laboratory; check local configuration and policy before applying it.")
+            limitations.append("This record is from another laboratory; check local configuration and policy before applying it.")
         raw.update({
             "source_computer_id": source.id,
             "source_location": info["location"],
@@ -298,5 +299,5 @@ def search_solutions(session: Session, request: SolutionSearchRequest) -> dict:
         "total": len(ranked),
         "limit": request.limit,
         "no_results_message": None if items else "No sufficiently relevant verified repair was found. Check the computer diagnostics or escalate the issue to a lab assistant.",
-        "demo_data": True,
+        "demo_data": demo_scope(session),
     }

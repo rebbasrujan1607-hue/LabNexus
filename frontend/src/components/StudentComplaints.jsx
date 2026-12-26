@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { GlassPanel } from './GlassPanel.jsx'
 import { getComplaintComputers, getComplaintLabs, getComplaints, signInStaff, solveComplaint, submitComplaint } from '../services/complaints.js'
-import { requestJson } from '../services/api.js'
+import { requestJson, isCloudMode } from '../services/api.js'
 
 const roleNames = { admin: 'Admin', faculty: 'Lab Faculty', lab_assistant: 'Lab Assistant' }
 const date = (value) => value ? new Date(value).toLocaleString() : '—'
@@ -59,7 +59,7 @@ export function StaffManagement() {
   }
   return <GlassPanel className="complaint-panel"><h1>Manage staff users</h1><form className="complaint-form" onSubmit={submit}>
     <label>Username<input required minLength={3} pattern="[a-zA-Z0-9_.-]+" value={form.username} onChange={e => setForm({ ...form, username: e.target.value })} /></label>
-    <label>Initial password<input required type="password" autoComplete="new-password" minLength={12} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} /></label>
+    <label>Initial password<input required type="password" autoComplete="new-password" minLength={isCloudMode() ? 14 : 12} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} /></label>
     <label>Role<select value={form.role} onChange={e => setForm({ ...form, role: e.target.value, lab_ids: [] })}>{Object.entries(roleNames).map(([v, label]) => <option key={v} value={v}>{label}</option>)}</select></label>
     {form.role !== 'admin' && <fieldset><legend>Assigned laboratories</legend>{labs.map(l => <label className="complaint-check" key={l.id}><input type="checkbox" checked={form.lab_ids.includes(l.id)} onChange={e => setForm({ ...form, lab_ids: e.target.checked ? [...form.lab_ids, l.id] : form.lab_ids.filter(id => id !== l.id) })} />{l.name}</label>)}</fieldset>}
     <button className="button button--primary" disabled={busy}>Create staff account</button>
@@ -72,7 +72,18 @@ export function StaffManagement() {
     </form>}</GlassPanel>
 }
 
-export function StudentComplaints({ staff, role }) {
+export function StudentComplaints({ staff, role, cloudMode = false }) {
+  const privateStudent = cloudMode && !staff
+  const [accessInput, setAccessInput] = useState('')
+  const [accessCode, setAccessCode] = useState('')
+  async function unlock(event) {
+    event.preventDefault(); setError(''); setLabs([]); setAccessCode(''); setForm(null)
+    try {
+      const code = accessInput.trim()
+      setLabs(await getComplaintLabs(code))
+      setAccessCode(code); setAccessInput('')
+    } catch (err) { setError(err.message) }
+  }
   const [filters, setFilters] = useState({ category: '', status: '' })
   const [rows, setRows] = useState([])
   const [labs, setLabs] = useState([])
@@ -86,12 +97,13 @@ export function StudentComplaints({ staff, role }) {
   const generation = useRef(0)
   const refresh = useCallback(async () => {
     const current = ++generation.current
+    if (privateStudent) { setRows([]); setLoading(false); return }
     try {
       const data = await getComplaints(staff, filters)
       if (current === generation.current) { setRows(data); setError('') }
     } catch (e) { if (current === generation.current) setError(e.message) }
     finally { if (current === generation.current) setLoading(false) }
-  }, [staff, filters])
+  }, [staff, filters, privateStudent])
   useEffect(() => {
     refresh()
     const timer = window.setInterval(refresh, 15000)
@@ -99,21 +111,21 @@ export function StudentComplaints({ staff, role }) {
   }, [refresh])
   useEffect(() => {
     let active = true
-    if (!staff) getComplaintLabs().then(data => { if (active) setLabs(data) }).catch(e => { if (active) setError(e.message) })
+    if (!staff && !privateStudent) getComplaintLabs().then(data => { if (active) setLabs(data) }).catch(e => { if (active) setError(e.message) })
     return () => { active = false }
-  }, [staff])
+  }, [staff, privateStudent])
   const labId = form?.lab_id
   useEffect(() => {
     let active = true
     setComputers([])
-    if (labId) getComplaintComputers(labId).then(data => { if (active) setComputers(data) }).catch(e => { if (active) setError(e.message) })
+    if (labId) getComplaintComputers(labId, accessCode || undefined).then(data => { if (active) setComputers(data) }).catch(e => { if (active) setError(e.message) })
     return () => { active = false }
-  }, [labId])
+  }, [labId, accessCode])
   async function submit(e) {
     e.preventDefault(); if (busy || !form) return
     setBusy(true); setError(''); setMessage('')
     try {
-      await submitComplaint({ ...form, lab_id: Number(form.lab_id), computer_id: Number(form.computer_id) })
+      await submitComplaint({ ...form, lab_id: Number(form.lab_id), computer_id: Number(form.computer_id) }, accessCode || undefined)
       setForm(null); setMessage('Complaint submitted successfully.'); await refresh()
     } catch (err) { setError(err.message) } finally { setBusy(false) }
   }
@@ -125,7 +137,9 @@ export function StudentComplaints({ staff, role }) {
   }
   return <section className="complaints-page">
     <div className="page-heading"><div><p className="eyebrow">LABNEXUS</p><h1>Student Complaints</h1><p className="page-description">Anonymous reports of laboratory computer problems.</p></div>
-      {!staff && !form && <button className="button button--primary" onClick={() => { setForm({ lab_id: '', computer_id: '', category: '', description: '' }); setError(''); setMessage('') }}>Add Complaint</button>}</div>
+      {!staff && !form && (!privateStudent || accessCode) && <button className="button button--primary" onClick={() => { setForm({ lab_id: '', computer_id: '', category: '', description: '' }); setError(''); setMessage('') }}>Add Complaint</button>}</div>
+    {privateStudent && !accessCode && <GlassPanel className="complaint-panel"><h2>Laboratory access</h2><form className="complaint-form" onSubmit={unlock}><label>Laboratory access code<input type="password" required autoComplete="off" value={accessInput} onChange={e => setAccessInput(e.target.value)} /></label><button className="button button--primary">Continue</button></form></GlassPanel>}
+    {privateStudent && accessCode && <button className="button button--quiet" onClick={() => { setAccessCode(''); setLabs([]); setForm(null); setMessage(''); setError('') }}>Change access code</button>}
     {message && <p className="complaint-success" role="status">{message}</p>}
     {error && <p className="inline-error" role="alert">{error}</p>}
     {form && <GlassPanel className="complaint-panel"><h2>Add Complaint</h2><p>Anonymous submission. Do not include names, roll numbers, contact details or other personal information.</p>
@@ -136,7 +150,7 @@ export function StudentComplaints({ staff, role }) {
         <label>Problem Description<textarea required minLength={3} maxLength={1000} rows={4} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></label>
         <div className="complaint-actions"><button className="button button--primary" disabled={busy}>{busy ? 'Submitting…' : 'Submit Complaint'}</button><button type="button" className="button button--quiet" disabled={busy} onClick={() => setForm(null)}>Cancel</button></div>
       </form></GlassPanel>}
-    <GlassPanel className="complaint-panel">
+    {!privateStudent && <GlassPanel className="complaint-panel">
       <div className="complaint-filters"><label>Category<select value={filters.category} onChange={e => setFilters({ ...filters, category: e.target.value })}><option value="">All</option><option value="software">Software</option><option value="hardware">Hardware</option></select></label>
       <label>Status<select value={filters.status} onChange={e => setFilters({ ...filters, status: e.target.value })}><option value="">All</option><option value="pending">Pending</option><option value="solved">Solved</option></select></label></div>
       {loading && <p role="status">Loading complaints…</p>}
@@ -146,12 +160,21 @@ export function StudentComplaints({ staff, role }) {
         <p>{row.description}</p><small>{row.category === 'software' ? 'Software' : 'Hardware'} · Reported {date(row.reported_at)}{row.resolved_at && ` · Resolved ${date(row.resolved_at)}`}</small>
         {role === 'lab_assistant' && row.status === 'pending' && <button className="button button--quiet" onClick={() => { setConfirm(row.id); setError(''); setMessage('') }}>Mark as Solved</button>}
       </article>)}</div>
-    </GlassPanel>
+    </GlassPanel>}
     {confirm && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setConfirm(null) }}><section className="detail-modal" role="alertdialog" aria-modal="true" aria-labelledby="solve-title"><h2 id="solve-title">Mark complaint #{confirm} as solved?</h2><p>Confirm only after the problem has been resolved.</p><div className="complaint-actions"><button className="button button--quiet" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button><button className="button button--primary" disabled={busy} onClick={solve}>Confirm</button></div></section></div>}
   </section>
 }
 
 export function LabManagement({ role }) {
+  const [grant, setGrant] = useState(null)
+  async function studentGrant(id, revoke = false) {
+    setGrant(null); setMessage('')
+    try {
+      const data = await requestJson(`/api/staff/labs/${id}/student-access`, revoke ? { method: 'DELETE' } : { method: 'POST', body: { expires_in_minutes: 60 } })
+      if (revoke) setMessage('Student access revoked.')
+      else setGrant(data)
+    } catch (err) { setMessage(err.message) }
+  }
   const [labs, setLabs] = useState([])
   const [lab, setLab] = useState({ lab_code: '', name: '', location: '' })
   const [computer, setComputer] = useState({ lab_id: '', pc_code: '' })
@@ -193,7 +216,9 @@ export function LabManagement({ role }) {
       <label>Computer code<input required maxLength={32} value={computer.pc_code} onChange={e => setComputer({ ...computer, pc_code: e.target.value })} /></label>
       <button className="button button--primary" disabled={busy}>Add computer</button></form>
     {message && <p role="status">{message}</p>}
+    {grant && <div role="status"><p>One-time display. Share only with authorized students in this laboratory.</p><code>{grant.access_code}</code><p>Expires {date(grant.expires_at)}</p><button className="button button--quiet" onClick={() => setGrant(null)}>Hide code</button></div>}
     <h2>Assigned laboratories</h2>{labs.map(l => <div key={l.id}><p>{l.name} · {l.location} <button className="button button--quiet" onClick={() => setEdit({ kind: 'lab', id: l.id, name: l.name, location: l.location })}>Edit lab</button></p>
+      {isCloudMode() && role === 'admin' && <div className="complaint-actions"><button className="button button--quiet" onClick={() => studentGrant(l.id)}>Issue student access (1 hour)</button><button className="button button--quiet" onClick={() => studentGrant(l.id, true)}>Revoke student access</button></div>}
       <details><summary>{l.computers.length} computers</summary>{l.computers.map(c => <p key={c.id}>{c.pc_code} <button className="button button--quiet" onClick={() => setEdit({ kind: 'computer', id: c.id, display_name: c.display_name || '' })}>Edit display name</button></p>)}</details>
     </div>)}
     {edit && <form className="complaint-form" onSubmit={saveEdit}><h2>Edit {edit.kind}</h2>

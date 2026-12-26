@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 import logging
 from ipaddress import ip_address, AddressValueError
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -53,22 +54,24 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
 
 
 settings = get_settings()
+if settings.is_cloud_runtime:
+    logging.getLogger("uvicorn.access").disabled = True
 public_query_limiter = PublicQueryRateLimiter()
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     description="Campus laboratory health and exam readiness foundation API.",
     lifespan=make_lifespan(engine, demo_mode=settings.demo_mode),
-    docs_url=None if settings.public_demo_enabled else "/docs",
-    redoc_url=None if settings.public_demo_enabled else "/redoc",
-    openapi_url=None if settings.public_demo_enabled else "/openapi.json",
+    docs_url=None if settings.public_demo_enabled or settings.is_cloud_runtime else "/docs",
+    redoc_url=None if settings.public_demo_enabled or settings.is_cloud_runtime else "/redoc",
+    openapi_url=None if settings.public_demo_enabled or settings.is_cloud_runtime else "/openapi.json",
 )
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_credentials=settings.is_cloud_runtime,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"] if settings.is_cloud_runtime else ["GET", "POST", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-LabNexus-Student-Access"] if settings.is_cloud_runtime else ["Content-Type", "Authorization"],
 )
 
 
@@ -154,6 +157,77 @@ async def protect_lan_monitoring_boundary(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def protect_cloud_boundary(request: Request, call_next):
+    current = get_settings()
+    if not current.is_cloud_runtime:
+        return await call_next(request)
+
+    def rejected(code, message):
+        return JSONResponse(status_code=code, content={"error": {"code": "cloud_boundary", "message": message}})
+
+    # Phase 4 allows direct TLS from an isolated test peer only. No reverse
+    # proxy is trusted yet, and no forwarded headers can assert identity.
+    host = urlsplit(current.app_public_base_url).netloc.lower()
+    peer = request.client.host if request.client else ""
+    forwarded = any(key.lower() == "forwarded" or key.lower().startswith("x-forwarded-")
+                    or key.lower() in {"x-real-ip", "x-original-url", "x-rewrite-url"} for key in request.headers)
+    try:
+        peer_local = ip_address(peer).is_loopback
+    except ValueError:
+        peer_local = False
+    origins = request.headers.getlist("origin")
+    unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
+    if (not peer_local or forwarded or request.url.scheme != "https" or
+            [value.lower() for value in request.headers.getlist("host")] != [host]):
+        response = rejected(403, "Cloud transport is not trusted.")
+    elif (origins and origins != [current.app_public_base_url.rstrip("/")]) or (unsafe and not origins):
+        response = rejected(403, "A trusted HTTPS origin is required.")
+    elif request.headers.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}:
+        response = rejected(403, "Cross-site request rejected.")
+    elif request.url.path.startswith("/api/agent/"):
+        response = rejected(403, "Cloud agent operations are disabled until Phase 5.")
+    elif (request.method not in {"GET", "HEAD", "OPTIONS"} and
+          (request.url.path == "/api/monitoring/session" or
+           request.url.path == "/api/monitoring/devices" or
+           request.url.path.endswith("/setup") or request.url.path.endswith("/revoke")) and
+          request.url.path.startswith("/api/monitoring/")):
+        response = rejected(403, "Cloud device enrollment and shared operator sessions are disabled.")
+    elif unsafe and (request.headers.get("transfer-encoding") or
+                     len(request.headers.getlist("content-length")) > 1 or
+                     not request.headers.get("content-length", "0").isdigit() or
+                     len(request.headers.get("content-length", "0")) > 8 or
+                     int(request.headers.get("content-length", "0")) > 65536):
+        response = rejected(413, "Request body is too large or has an unsupported framing.")
+    else:
+        # Bound actual bytes too; Content-Length is not proof of body size.
+        try:
+            chunks = []
+            size = 0
+            if unsafe:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > 65536:
+                        break
+                    chunks.append(chunk)
+            if size > 65536:
+                response = rejected(413, "Request body is too large.")
+            else:
+                if unsafe:
+                    request._body = b"".join(chunks)
+                response = await call_next(request)
+        except Exception:
+            logging.getLogger("labnexus.api").warning("Cloud request failed")
+            response = rejected(500, "The request could not be completed.")
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Vary"] = "Cookie, Origin, Authorization"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
+
 app.include_router(health_router)
 app.include_router(staff_router)
 app.include_router(complaints_router)
@@ -178,11 +252,14 @@ def _api_error(status_code: int, code: str, message: str, details: list[dict] | 
     error: dict = {"code": code, "message": message}
     if details:
         error["details"] = details
-    return JSONResponse(status_code=status_code, content={"error": error})
+    headers = {"Cache-Control": "private, no-store", "Pragma": "no-cache"} if get_settings().is_cloud_runtime else None
+    return JSONResponse(status_code=status_code, content={"error": error}, headers=headers)
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(_request: Request, exc: RequestValidationError):
+    if get_settings().is_cloud_runtime:
+        return _api_error(422, "validation_error", "The request contains invalid fields.")
     if _request.url.path == "/api/voice/interpret":
         details = safe_voice_validation_details(exc.errors())
         first = details[0]
@@ -216,20 +293,26 @@ async def integrity_error_handler(_request: Request, _exc: IntegrityError):
 
 @app.exception_handler(SQLAlchemyError)
 async def database_error_handler(_request: Request, exc: SQLAlchemyError):
-    logging.getLogger("labnexus.api").exception("Database operation failed", exc_info=exc)
+    if get_settings().is_cloud_runtime:
+        logging.getLogger("labnexus.api").warning("Cloud database operation failed")
+    else:
+        logging.getLogger("labnexus.api").exception("Database operation failed", exc_info=exc)
     return _api_error(503, "database_unavailable", "The database operation could not be completed.")
 
 
 @app.exception_handler(Exception)
 async def unexpected_error_handler(_request: Request, exc: Exception):
-    logging.getLogger("labnexus.api").exception("Unexpected API error", exc_info=exc)
+    if get_settings().is_cloud_runtime:
+        logging.getLogger("labnexus.api").warning("Cloud request failed")
+    else:
+        logging.getLogger("labnexus.api").exception("Unexpected API error", exc_info=exc)
     return _api_error(500, "internal_error", "The request could not be completed.")
 
 
 @app.get("/{frontend_path:path}", include_in_schema=False)
 def serve_preview_frontend(frontend_path: str):
     """Serve built frontend files and React Router deep links in hosted previews."""
-    if not (settings.preview_auth_enabled or settings.public_demo_enabled):
+    if not (settings.preview_auth_enabled or settings.public_demo_enabled or settings.is_cloud_runtime):
         return _api_error(404, "not_found", "The requested resource was not found.")
     if frontend_path == "api" or frontend_path.startswith("api/"):
         return _api_error(404, "not_found", "The requested API route was not found.")

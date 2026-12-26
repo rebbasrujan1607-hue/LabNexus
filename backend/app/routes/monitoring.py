@@ -42,6 +42,12 @@ def _private_response(response: Response) -> None:
 
 def _require_operator(request: Request, db: Session, settings, *, mutation: bool = False) -> None:
     require_local_device_directory(request, settings)
+    if settings.is_cloud_runtime:
+        from app.services.cloud_access import cloud_staff
+        staff = cloud_staff(request, db, settings)
+        if mutation and staff.role not in {"admin", "lab_assistant"}:
+            raise HTTPException(403, "Device management is not permitted.")
+        return
     require_monitoring_session_access(db, request, settings)
     if mutation:
         check_same_origin_request(request, settings)
@@ -124,6 +130,10 @@ def create_monitoring_session(payload: MonitoringSessionCreate, request: Request
 def get_monitoring_session(request: Request, response: Response, db: Session = Depends(get_db)):
     settings = get_settings()
     require_local_device_directory(request, settings)
+    if settings.is_cloud_runtime:
+        from app.services.cloud_access import cloud_staff, session_metadata
+        cloud_staff(request, db, settings)
+        return {"authenticated": True, "expires_at": session_metadata(request, db)["session_expires_at"]}
     if not settings.monitoring_operator_token:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Configure MONITORING_OPERATOR_TOKEN to enable monitoring access."})
     raw_session_id = request.cookies.get(MONITORING_SESSION_COOKIE)
@@ -537,6 +547,8 @@ def monitoring_status(
     )
     if computer_id is not None:
         scope = scope.where(Computer.id == computer_id)
+    from app.services.lab_scope import restrict_query
+    scope = restrict_query(db, scope, Computer)
     total = db.scalar(select(func.count()).select_from(scope.subquery())) or 0
     if computer_id is not None and total == 0:
         raise HTTPException(status_code=404, detail={

@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -59,7 +60,7 @@ def get_repair(
     db: Session = Depends(get_db),
 ):
     repair = db.scalar(
-        select(Repair).options(joinedload(Repair.knowledge_entry)).where(Repair.id == repair_id, Repair.is_demo.is_(True))
+        select(Repair).options(joinedload(Repair.knowledge_entry)).where(Repair.id == repair_id, Repair.is_demo.is_(demo_scope(db)))
     )
     if repair is None:
         get_demo_repair_or_404(db, repair_id)

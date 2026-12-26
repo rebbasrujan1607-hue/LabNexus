@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path
@@ -19,8 +20,8 @@ def check_readiness(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    profile = db.scalar(select(ExaminationProfile).where(ExaminationProfile.id == payload.profile_id, ExaminationProfile.is_demo.is_(True), ExaminationProfile.is_active.is_(True)))
-    lab = db.scalar(select(Laboratory).where(Laboratory.id == payload.lab_id, Laboratory.is_demo.is_(True)))
+    profile = db.scalar(select(ExaminationProfile).where(ExaminationProfile.id == payload.profile_id, ExaminationProfile.is_demo.is_(demo_scope(db)), ExaminationProfile.is_active.is_(True)))
+    lab = db.scalar(select(Laboratory).where(Laboratory.id == payload.lab_id, Laboratory.is_demo.is_(demo_scope(db))))
     if profile is None:
         from fastapi import HTTPException
         raise HTTPException(status_code=404, detail={"code": "exam_profile_not_found", "message": "Active demonstration examination profile not found."})

@@ -51,6 +51,9 @@ def voice_status(request: Request):
 
 def require_voice_access(request: Request, db: Session = Depends(get_db)):
     settings = access_dependencies.get_settings()
+    if settings.is_cloud_runtime:
+        current_staff(request, db)
+        return
     if local_development_configured(settings):
         current_staff(request, db)
         return
@@ -68,6 +71,27 @@ async def interpret_voice(
     _access: None = Depends(require_voice_access),
 ):
     settings = get_settings()
+    if settings.is_cloud_runtime:
+        current_staff(request, db)
+        if payload.external_ai_consent:
+            from fastapi import HTTPException
+            raise HTTPException(403, "External AI is disabled in Cloud Mode.")
+        # Structured resource references must be authorized before interpreting
+        # free text. No fallback to a differently scoped computer.
+        from app.services.resources import get_demo_lab_or_404, get_demo_computer_or_404, get_demo_fault_or_404
+        if payload.laboratory_id is not None:
+            get_demo_lab_or_404(db, payload.laboratory_id)
+        if payload.computer_id is not None:
+            computer = get_demo_computer_or_404(db, payload.computer_id)
+            if payload.laboratory_id is not None and computer.lab_id != payload.laboratory_id:
+                from fastapi import HTTPException
+                raise HTTPException(404, "Computer not found in the selected laboratory.")
+        if payload.fault_id is not None:
+            fault = get_demo_fault_or_404(db, payload.fault_id)
+            if payload.computer_id is not None and fault.computer_id != payload.computer_id:
+                from fastapi import HTTPException
+                raise HTTPException(404, "Fault not found for the selected computer.")
+        return await interpret_utterance(db, payload, settings, allow_real=True)
     full_demo = bool(getattr(request.app.state, "isolated_full_demo", False) and developer_configured(settings))
     # Real records require both staff access and a separate monitoring session.
     allow_real = bool(not full_demo and settings.app_env.lower() not in {"production", "prod"} and

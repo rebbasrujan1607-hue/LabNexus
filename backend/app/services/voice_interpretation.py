@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings
+from app.services.lab_scope import demo_scope
 from app.models import Computer, Diagnostic, ExaminationProfile, Fault, Laboratory
 from app.schemas.voice import VoiceExtraction, VoiceInterpretRequest, VoiceInterpretation
 from app.services.voice_ai import OpenAIResponsesProvider, ProviderFailure, provider_is_configured
@@ -268,7 +269,7 @@ async def interpret_utterance(
     # Never expose real records through the legacy demo mutation workflow.
     from app.services.local_development_groq import local_development_configured
     local_staff_query = groq_authorized and local_development_configured(settings)
-    if not settings.demo_mode and ((not guidance and not local_staff_query) or
+    if not settings.demo_mode and not settings.is_cloud_runtime and ((not guidance and not local_staff_query) or
                                    (guidance and guidance["record_action_requested"])):
         raise HTTPException(403, "Only read-only authorized monitoring enquiries are available.")
     if guidance and not guidance["record_action_requested"] and (
@@ -348,7 +349,7 @@ async def interpret_utterance(
         )
 
     computer_code = extraction.computer_code
-    computers_query = select(Computer).options(joinedload(Computer.lab)).where(Computer.is_demo.is_(True))
+    computers_query = select(Computer).options(joinedload(Computer.lab)).where(Computer.is_demo.is_(demo_scope(db)))
     if request.computer_id:
         computers_query = computers_query.where(Computer.id == request.computer_id)
     if request.laboratory_id:
@@ -371,7 +372,7 @@ async def interpret_utterance(
         unresolved_faults = db.scalars(
             select(Fault)
             .options(joinedload(Fault.computer).joinedload(Computer.lab))
-            .where(Fault.computer_id == selected_computer.id, Fault.is_demo.is_(True), Fault.status.in_(("open", "in_progress", "escalated")))
+            .where(Fault.computer_id == selected_computer.id, Fault.is_demo.is_(demo_scope(db)), Fault.status.in_(("open", "in_progress", "escalated")))
             .order_by(Fault.reported_at.desc(), Fault.id.desc())
         ).all()
     selected_fault = next((fault for fault in unresolved_faults if fault.id == request.fault_id), None)
@@ -451,7 +452,7 @@ async def interpret_utterance(
         history = db.scalars(
             select(Fault)
             .options(joinedload(Fault.computer).joinedload(Computer.lab))
-            .where(Fault.is_demo.is_(True), Fault.status == "resolved", Fault.computer_id != selected_computer.id)
+            .where(Fault.is_demo.is_(demo_scope(db)), Fault.status == "resolved", Fault.computer_id != selected_computer.id)
             .order_by(Fault.reported_at.desc(), Fault.id.desc())
             .limit(100)
         ).all()
@@ -466,7 +467,7 @@ async def interpret_utterance(
 
     status_payload = None
     if selected_computer and "CHECK_PC_STATUS" in intents and (not guidance or guidance["status_scope"] == "full"):
-        latest = db.scalars(select(Diagnostic).where(Diagnostic.computer_id == selected_computer.id, Diagnostic.is_demo.is_(True)).order_by(Diagnostic.checked_at.desc(), Diagnostic.id.desc())).all()
+        latest = db.scalars(select(Diagnostic).where(Diagnostic.computer_id == selected_computer.id, Diagnostic.is_demo.is_(demo_scope(db))).order_by(Diagnostic.checked_at.desc(), Diagnostic.id.desc())).all()
         seen = set()
         checks = []
         for item in latest:
@@ -478,13 +479,13 @@ async def interpret_utterance(
     profile_payload = None
     readiness_assessment = None
     if "CHECK_EXAM_READINESS" in intents and extraction.exam_subject:
-        profiles = db.scalars(select(ExaminationProfile).where(ExaminationProfile.is_demo.is_(True), ExaminationProfile.is_active.is_(True))).all()
+        profiles = db.scalars(select(ExaminationProfile).where(ExaminationProfile.is_demo.is_(demo_scope(db)), ExaminationProfile.is_active.is_(True))).all()
         needle = extraction.exam_subject.lower()
         matches = [profile for profile in profiles if needle in profile.subject.lower() or needle in profile.name.lower()]
         if len(matches) == 1:
             profile = matches[0]
-            labs = db.scalars(select(Laboratory).where(Laboratory.is_demo.is_(True)).order_by(Laboratory.name)).all()
-            selected_lab = db.scalar(select(Laboratory).where(Laboratory.id == request.laboratory_id, Laboratory.is_demo.is_(True))) if request.laboratory_id else None
+            labs = db.scalars(select(Laboratory).where(Laboratory.is_demo.is_(demo_scope(db))).order_by(Laboratory.name)).all()
+            selected_lab = db.scalar(select(Laboratory).where(Laboratory.id == request.laboratory_id, Laboratory.is_demo.is_(demo_scope(db)))) if request.laboratory_id else None
             if request.laboratory_id and selected_lab is None:
                 raise HTTPException(status_code=404, detail={"code": "laboratory_not_found", "message": "The selected demonstration laboratory was not found."})
             if selected_lab is None and extraction.laboratory_name:
@@ -500,7 +501,7 @@ async def interpret_utterance(
             if selected_lab:
                 readiness_assessment = assess_laboratory(db, profile, selected_lab)
                 profile_payload["laboratory"] = {"id": selected_lab.id, "name": selected_lab.name}
-                profile_payload["message"] = "Computed from stored demonstration diagnostic records; this is not a live computer check."
+                profile_payload["message"] = "Computed from stored diagnostic records; this is not a live computer check."
             else:
                 missing.append("laboratory")
                 clarification = clarification or "Which laboratory should I assess? Please name one of the registered laboratories."

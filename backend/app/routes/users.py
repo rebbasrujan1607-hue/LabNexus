@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
@@ -22,7 +23,7 @@ def list_users(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    query = select(User).where(User.is_demo.is_(True))
+    query = select(User).where(User.is_demo.is_(demo_scope(db)))
     if role is not None:
         query = query.where(User.role == role)
     if active is not None:

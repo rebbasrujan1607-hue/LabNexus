@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     # otherwise the default is local. Never infer institutional cloud mode.
     app_mode: RuntimeMode | None = None
     demo_mode: bool = True
+    # Phase 4 permits only a dedicated disposable loopback PostgreSQL test profile.
+    cloud_isolated_test: bool = False
+    cloud_rate_limit_secret: SecretStr | None = None
+    cloud_student_enabled: bool = False
+    cloud_session_seconds: int = Field(default=28800, ge=300, le=28800)
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data' / 'labnexus.db').as_posix()}"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     ai_provider: str = "disabled"
@@ -104,7 +109,8 @@ class Settings(BaseSettings):
         if self.app_mode is None:
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
         if self.app_mode == "cloud":
-            self._reject_unimplemented_cloud()
+            self._validate_cloud()
+            return self
 
         if self.monitoring_lan_enabled:
             if self.app_env.lower() not in {"development", "dev", "test"}:
@@ -181,15 +187,11 @@ class Settings(BaseSettings):
 
         database_scheme = urlsplit(self.database_url).scheme
         if database_scheme != "sqlite" and not database_scheme.startswith("sqlite+"):
-            raise ValueError("Local and demo profiles require SQLite; PostgreSQL is available only for offline integration until cloud authorization is implemented.")
+            raise ValueError("Local and demo profiles require SQLite; PostgreSQL is available only for isolated cloud integration.")
         return self
 
-    def _reject_unimplemented_cloud(self) -> None:
-        """Validate the future institutional boundary, then reject ALL cloud startup.
-
-        This runs before the database engine is created. No configuration or
-        feature flag can turn this phase into a live institutional service.
-        """
+    def _validate_cloud(self) -> None:
+        """Allow security-equivalent tests only; no hosted activation in Phase 4."""
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
@@ -205,7 +207,26 @@ class Settings(BaseSettings):
         database = urlsplit(self.database_url)
         if database.scheme not in {"postgresql", "postgresql+psycopg"} or not database.hostname or not database.path.strip("/"):
             raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for cloud integration.")
-        raise ValueError("Cloud Mode is not available until cloud authentication and authorization are implemented.")
+        # A production environment name alone must never enable hosted traffic.
+        if (not self.cloud_isolated_test or any(os.environ.get(k) for k in
+                ("VERCEL", "VERCEL_URL", "RENDER", "RENDER_EXTERNAL_URL"))
+                or database.hostname not in {"127.0.0.1", "::1", "localhost"}
+                or not database.path.startswith("/labnexus_test_")):
+            raise ValueError("Hosted Cloud Mode is unavailable; only a dedicated isolated PostgreSQL test database is allowed.")
+        origin = urlsplit(self.app_public_base_url)
+        if (origin.scheme != "https" or origin.path not in {"", "/"} or
+                self.allowed_origins != [self.app_public_base_url.rstrip("/")]):
+            raise ValueError("Cloud Mode requires one explicit HTTPS application origin and matching CORS_ORIGINS.")
+        if not self.cloud_rate_limit_secret or len(self.cloud_rate_limit_secret.get_secret_value()) < 32:
+            raise ValueError("Cloud Mode requires an independently generated rate-limit secret of at least 32 characters.")
+        if not self.ai_fallback_enabled:
+            raise ValueError("Cloud Mode requires local rule-based voice fallback.")
+        if self.preview_auth_username or self.preview_auth_password:
+            raise ValueError("Cloud Mode cannot reuse preview credentials.")
+
+    @property
+    def is_cloud_runtime(self) -> bool:
+        return self.app_mode == "cloud" and self.cloud_isolated_test
 
     @property
     def is_local_runtime(self) -> bool:

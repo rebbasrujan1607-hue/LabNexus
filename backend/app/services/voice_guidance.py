@@ -347,9 +347,9 @@ def build_guidance(db, request, settings, allow_real=False):
                   limitations=[],
                   record_action_requested=bool(re.search(r"\b(?:report|log) (?:a |the )?(?:fault|issue|problem)\b|\b(?:log|document) (?:a |the )?repair\b", text, re.I)))
     if c and re.search(r"\b(ready|readiness)\b", text, re.I):
-        if c.is_demo:
+        if c.is_demo or settings.is_cloud_runtime:
             profiles = db.scalars(select(ExaminationProfile).where(
-                ExaminationProfile.is_demo.is_(True), ExaminationProfile.is_active.is_(True))).all()
+                ExaminationProfile.is_demo.is_(c.is_demo), ExaminationProfile.is_active.is_(True))).all()
             profiles = [p for p in profiles if re.search(rf"\b{re.escape(p.subject)}\b", text, re.I)]
             if len(profiles) == 1:
                 from app.services.exam_readiness import assess_laboratory
@@ -357,7 +357,7 @@ def build_guidance(db, request, settings, allow_real=False):
                 item = assessment["computers"][0]
                 result["readiness"] = {"profile": profiles[0].name, "status": item["readiness_status"],
                     "checks_passed": item["checks_passed"], "checks_required": item["checks_required"],
-                    "is_demo": True, "main_issue": item["main_issue"]}
+                    "is_demo": c.is_demo, "main_issue": item["main_issue"]}
         else:
             result["limitations"].append("A live examination readiness assessment is not available for this device.")
     if (code or named_code or request.computer_id) and not computers:

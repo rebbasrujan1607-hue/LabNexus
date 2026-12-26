@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -34,8 +35,8 @@ def list_diagnostics(
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
 
     scope = select(Diagnostic).join(Computer).where(
-        Diagnostic.is_demo.is_(True),
-        Computer.is_demo.is_(True),
+        Diagnostic.is_demo.is_(demo_scope(db)),
+        Computer.is_demo.is_(demo_scope(db)),
     )
     if computer_id is not None:
         scope = scope.where(Diagnostic.computer_id == computer_id)
@@ -52,7 +53,7 @@ def list_diagnostics(
                 ).label("rank"),
             )
             .join(Computer)
-            .where(Diagnostic.is_demo.is_(True), Computer.is_demo.is_(True))
+            .where(Diagnostic.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)))
         )
         if computer_id is not None:
             ranked = ranked.where(Diagnostic.computer_id == computer_id)
@@ -70,6 +71,7 @@ def list_diagnostics(
     if data_source is not None:
         query = query.where(Diagnostic.data_source == data_source)
 
+    query = restrict_query(db, query, Diagnostic)
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     rows = db.scalars(query.order_by(Diagnostic.checked_at.desc(), Diagnostic.id.desc()).limit(limit).offset(offset)).all()
     return {"items": rows, "total": total, "limit": limit, "offset": offset}
@@ -81,7 +83,7 @@ def get_diagnostic(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    diagnostic = db.scalar(select(Diagnostic).where(Diagnostic.id == diagnostic_id, Diagnostic.is_demo.is_(True)))
+    diagnostic = db.scalar(select(Diagnostic).where(Diagnostic.id == diagnostic_id, Diagnostic.is_demo.is_(demo_scope(db))))
     if diagnostic is None:
         from fastapi import HTTPException
 

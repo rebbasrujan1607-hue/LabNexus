@@ -1,10 +1,20 @@
 const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || ''
+let cloudCsrf = null
+let cloudMode = import.meta.env?.VITE_CLOUD_MODE === 'true'
+export const isCloudMode = () => cloudMode
 
-export async function requestJson(path, { method = 'GET', body, actorId, accessToken, signal } = {}) {
+
+export async function requestJson(path, { method = 'GET', body, actorId, accessToken, studentAccess, signal } = {}) {
+  if (cloudMode && API_BASE_URL && typeof window !== 'undefined' &&
+      new URL(API_BASE_URL, window.location.href).origin !== window.location.origin) {
+    throw new Error('Cloud Mode requires a same-origin API.')
+  }
   const headers = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
-  if (actorId) headers['X-Demo-Actor-Id'] = String(actorId)
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`
+  if (actorId && !cloudMode) headers['X-Demo-Actor-Id'] = String(actorId)
+  if (studentAccess) headers['X-LabNexus-Student-Access'] = studentAccess
+  if (cloudCsrf && !['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())) headers['X-CSRF-Token'] = cloudCsrf
+  if (accessToken && !cloudMode) headers.Authorization = `Bearer ${accessToken}`
 
   let response
   try {
@@ -27,7 +37,8 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
   }
 
   if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/api/staff/session') && (!path.startsWith('/api/monitoring/') || payload?.error?.message === 'Staff sign-in required.') && typeof window !== 'undefined') {
+    if (response.status === 401 && !studentAccess) cloudCsrf = null
+    if (response.status === 401 && !studentAccess && !path.startsWith('/api/staff/session') && (!path.startsWith('/api/monitoring/') || payload?.error?.message === 'Staff sign-in required.') && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('labnexus:staff-expired'))
     }
     const message = payload?.error?.message || payload?.detail?.message || payload?.detail || `The API returned HTTP ${response.status}.`
@@ -36,6 +47,11 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
     error.payload = payload
     throw error
   }
+  if (payload?.runtime_mode === 'cloud') {
+    cloudMode = true
+    if (path.startsWith('/api/staff/session') && payload.csrf_token) cloudCsrf = payload.csrf_token
+  }
+  if (path.startsWith('/api/staff/session') && method === 'DELETE') cloudCsrf = null
   return payload
 }
 
@@ -47,6 +63,7 @@ export async function getHealth() {
         state: 'connected',
         label: 'Backend connected',
         detail: `Database connected · API ${payload.version ?? 'version unavailable'}`,
+        ...(payload.runtime_mode === 'cloud' ? { runtimeMode: 'cloud' } : {}),
       }
     }
     if (payload?.database === 'unavailable' || payload?.status === 'degraded') {

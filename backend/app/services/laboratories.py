@@ -1,4 +1,5 @@
 """Laboratory read queries and computer status aggregates."""
+from app.services.lab_scope import demo_scope, restrict_query
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -8,7 +9,7 @@ from app.schemas.laboratory import LaboratoryRead, StatusCounts
 
 
 def laboratory_page(session: Session, *, search: str | None, limit: int, offset: int):
-    query = select(Laboratory).where(Laboratory.is_demo.is_(True))
+    query = restrict_query(session, select(Laboratory).where(Laboratory.is_demo.is_(demo_scope(session))), Laboratory)
     if search:
         needle = f"%{search.strip()}%"
         query = query.where(
@@ -21,7 +22,7 @@ def laboratory_page(session: Session, *, search: str | None, limit: int, offset:
     lab_ids = [lab.id for lab in rows]
     status_rows = session.execute(
         select(Computer.lab_id, Computer.status, func.count())
-        .where(Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids))
+        .where(Computer.is_demo.is_(demo_scope(session)), Computer.lab_id.in_(lab_ids))
         .group_by(Computer.lab_id, Computer.status)
     ).all() if lab_ids else []
     counts: dict[int, dict[str, int]] = {lab_id: {} for lab_id in lab_ids}
@@ -40,7 +41,7 @@ def laboratory_page(session: Session, *, search: str | None, limit: int, offset:
                 description=lab.description,
                 computer_count=sum(statuses.values()),
                 computer_status_counts=StatusCounts(**statuses),
-                is_demo=True,
+                is_demo=demo_scope(session),
             )
         )
     return items, total
@@ -49,7 +50,7 @@ def laboratory_page(session: Session, *, search: str | None, limit: int, offset:
 def laboratory_read(session: Session, lab: Laboratory) -> LaboratoryRead:
     status_rows = session.execute(
         select(Computer.status, func.count())
-        .where(Computer.is_demo.is_(True), Computer.lab_id == lab.id)
+        .where(Computer.is_demo.is_(demo_scope(session)), Computer.lab_id == lab.id)
         .group_by(Computer.status)
     ).all()
     statuses = dict(status_rows)
@@ -61,5 +62,5 @@ def laboratory_read(session: Session, lab: Laboratory) -> LaboratoryRead:
         description=lab.description,
         computer_count=sum(statuses.values()),
         computer_status_counts=StatusCounts(**statuses),
-        is_demo=True,
+        is_demo=demo_scope(session),
     )

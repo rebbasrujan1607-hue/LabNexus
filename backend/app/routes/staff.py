@@ -2,6 +2,9 @@
 import secrets
 import time
 from collections import deque
+from functools import lru_cache
+from datetime import timedelta
+from sqlalchemy import delete
 from threading import Lock
 from typing import Literal
 
@@ -11,6 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.config import get_settings
+from app.models import CloudStaffIdentity, CloudStudentGrant, User
+from app.models.base import utc_now
+from app.services import cloud_access as cloud
 from app.models import Laboratory, StaffAccount, StaffLab, StaffSession
 from app.services.staff_access import (
     COOKIE, SESSION_SECONDS, check_password, consent_session_metadata, create_session, current_staff,
@@ -23,6 +30,11 @@ _attempts = deque()
 _lock = Lock()
 # Fixed dummy hash prevents an unknown username from skipping password derivation.
 _dummy = hash_password(secrets.token_urlsafe(32))
+
+
+@lru_cache(maxsize=1)
+def _cloud_dummy():
+    return cloud.cloud_password_hash(secrets.token_urlsafe(32))
 
 
 class StrictModel(BaseModel):
@@ -50,6 +62,21 @@ def profile(db, staff):
 
 @router.post("/session")
 def login(payload: Login, request: Request, response: Response, db: Session = Depends(get_db)):
+    settings = get_settings()
+    if settings.is_cloud_runtime:
+        cloud.enforce_origin(request, settings)
+        username = cloud.normalize_username(payload.username)
+        cloud.rate_limit(db, settings, ("auth-global", 60))
+        cloud.rate_limit(db, settings, (f"auth-name:{username}", 8))
+        staff = db.scalar(select(StaffAccount).join(CloudStaffIdentity, CloudStaffIdentity.staff_id == StaffAccount.id)
+                          .where(StaffAccount.username == username).with_for_update(of=StaffAccount))
+        valid = cloud.cloud_password_valid(payload.password, staff.password_hash if staff else _cloud_dummy())
+        if not valid or not staff or not staff.active:
+            raise HTTPException(401, "Invalid staff credentials.")
+        previous = request.cookies.get(cloud.CLOUD_COOKIE)
+        if previous and len(previous) == 43:
+            db.execute(delete(StaffSession).where(StaffSession.token_hash == cloud.hash_token(previous)))
+        return {**profile(db, staff), **cloud.issue_session(db, staff, settings, response)}
     local_only(request)
     same_origin(request)
     with _lock:
@@ -73,11 +100,23 @@ def login(payload: Login, request: Request, response: Response, db: Session = De
 @router.get("/session")
 def session(request: Request, response: Response, staff=Depends(current_staff), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
+    if get_settings().is_cloud_runtime:
+        return {**profile(db, staff), **cloud.session_metadata(request, db)}
     return {**profile(db, staff), **consent_session_metadata(db, request.cookies.get(COOKIE, ""))}
 
 
 @router.delete("/session")
 def logout(request: Request, response: Response, staff=Depends(current_staff), db: Session = Depends(get_db)):
+    if get_settings().is_cloud_runtime:
+        db.scalar(select(StaffAccount).where(StaffAccount.id == staff.id).with_for_update())
+        deleted = db.execute(delete(StaffSession).where(StaffSession.token_hash == cloud.hash_token(request.cookies[cloud.CLOUD_COOKIE])))
+        # If a concurrently authorized rotation already replaced this cookie,
+        # fail closed by revoking the account's sessions rather than leaving a
+        # freshly rotated token valid after sign-out.
+        if deleted.rowcount == 0:
+            db.execute(delete(StaffSession).where(StaffSession.staff_id == staff.id))
+        cloud.revoke_cookie(response)
+        return {"ok": True}
     row = db.get(StaffSession, token_hash(request.cookies.get(COOKIE, "")))
     if row:
         db.delete(row)
@@ -88,21 +127,30 @@ def logout(request: Request, response: Response, staff=Depends(current_staff), d
 
 @router.get("/accounts")
 def accounts(_admin=Depends(require_roles("admin")), db: Session = Depends(get_db)):
-    return [profile(db, staff) for staff in db.scalars(select(StaffAccount).order_by(StaffAccount.username))]
+    query = select(StaffAccount).order_by(StaffAccount.username)
+    if get_settings().is_cloud_runtime:
+        query = query.join(CloudStaffIdentity, CloudStaffIdentity.staff_id == StaffAccount.id)
+    return [profile(db, staff) for staff in db.scalars(query)]
 
 
 @router.post("/accounts", status_code=201)
 def create_account(payload: AccountCreate, _admin=Depends(require_roles("admin")), db: Session = Depends(get_db)):
-    if db.scalar(select(StaffAccount.id).where(StaffAccount.username == payload.username)):
+    is_cloud = get_settings().is_cloud_runtime
+    username = cloud.normalize_username(payload.username) if is_cloud else payload.username
+    if db.scalar(select(StaffAccount.id).where(StaffAccount.username == username)):
         raise HTTPException(409, "Staff username already exists.")
     ids = set(payload.lab_ids)
     found = set(db.scalars(select(Laboratory.id).where(Laboratory.id.in_(ids)))) if ids else set()
     if found != ids or (payload.role != "admin" and not ids):
         raise HTTPException(422, "Select valid laboratory assignments for this staff role.")
-    staff = StaffAccount(username=payload.username, password_hash=hash_password(payload.password), role=payload.role)
-    db.add(staff)
-    db.flush()
+    if is_cloud:
+        staff = cloud.create_cloud_staff(db, username, payload.password, payload.role)
+    else:
+        staff = StaffAccount(username=username, password_hash=hash_password(payload.password), role=payload.role)
+        db.add(staff)
+        db.flush()
     db.add_all(StaffLab(staff_id=staff.id, lab_id=lab_id) for lab_id in ids)
+    db.flush()
     return profile(db, staff)
 
 
@@ -115,7 +163,7 @@ class AccountUpdate(StrictModel):
 @router.patch("/accounts/{staff_id}")
 def update_account(staff_id: int, payload: AccountUpdate, admin=Depends(require_roles("admin")), db: Session = Depends(get_db)):
     from sqlalchemy import delete
-    staff = db.get(StaffAccount, staff_id)
+    staff = db.scalar(select(StaffAccount).where(StaffAccount.id == staff_id).with_for_update()) if get_settings().is_cloud_runtime else db.get(StaffAccount, staff_id)
     if not staff:
         raise HTTPException(404, "Staff account not found.")
     if staff.id == admin.id:
@@ -125,9 +173,17 @@ def update_account(staff_id: int, payload: AccountUpdate, admin=Depends(require_
     if ids != found or (payload.role != "admin" and not ids):
         raise HTTPException(422, "Select valid laboratory assignments for this staff role.")
     staff.role, staff.active = payload.role, payload.active
+    if get_settings().is_cloud_runtime:
+        identity = db.get(CloudStaffIdentity, staff_id)
+        if not identity:
+            raise HTTPException(404, "Staff account not found.")
+        actor = db.get(User, identity.user_id)
+        actor.role, actor.is_active = payload.role, payload.active
+    db.flush()
     db.execute(delete(StaffLab).where(StaffLab.staff_id == staff_id))
     db.execute(delete(StaffSession).where(StaffSession.staff_id == staff_id))
     db.add_all(StaffLab(staff_id=staff_id, lab_id=lab_id) for lab_id in ids)
+    db.flush()
     return profile(db, staff)
 
 
@@ -216,3 +272,62 @@ def update_computer(computer_id: int, payload: ComputerUpdate, staff=Depends(req
     if "description" in payload.model_fields_set:
         computer.description = payload.description
     return {"id": computer.id, "pc_code": computer.pc_code, "display_name": computer.display_name}
+
+
+@router.post("/session/rotate")
+def rotate_session(request: Request, response: Response, staff=Depends(current_staff), db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not settings.is_cloud_runtime:
+        raise HTTPException(404, "Not found.")
+    cloud.rate_limit(db, settings, (f"session-rotate:{staff.id}", 10))
+    locked_staff = db.scalar(select(StaffAccount).where(StaffAccount.id == staff.id, StaffAccount.active.is_(True)).with_for_update())
+    if locked_staff is None:
+        raise HTTPException(401, "Staff sign-in required.")
+    old = db.scalar(select(StaffSession).where(
+        StaffSession.token_hash == cloud.hash_token(request.cookies[cloud.CLOUD_COOKIE]),
+        StaffSession.staff_id == staff.id, StaffSession.expires_at > utc_now()).with_for_update())
+    if old is None:
+        raise HTTPException(401, "Staff sign-in required.")
+    db.delete(old)
+    db.flush()
+    return {**profile(db, staff), **cloud.issue_session(db, staff, settings, response)}
+
+
+@router.delete("/session/all")
+def revoke_all_sessions(request: Request, response: Response, staff=Depends(current_staff), db: Session = Depends(get_db)):
+    if not get_settings().is_cloud_runtime:
+        raise HTTPException(404, "Not found.")
+    db.scalar(select(StaffAccount).where(StaffAccount.id == staff.id).with_for_update())
+    db.execute(delete(StaffSession).where(StaffSession.staff_id == staff.id))
+    cloud.revoke_cookie(response)
+    return {"ok": True}
+
+
+class StudentGrantCreate(StrictModel):
+    expires_in_minutes: int = Field(default=60, ge=5, le=1440)
+
+
+@router.post("/labs/{lab_id}/student-access", status_code=201)
+def rotate_student_access(lab_id: int, payload: StudentGrantCreate, admin=Depends(require_roles("admin")), db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not settings.is_cloud_runtime or not settings.cloud_student_enabled:
+        raise HTTPException(404, "Not found.")
+    lab = db.scalar(select(Laboratory).where(Laboratory.id == lab_id, Laboratory.is_demo.is_(False)).with_for_update())
+    if lab is None:
+        raise HTTPException(404, "Laboratory not found.")
+    token = secrets.token_urlsafe(32)
+    expiry = utc_now() + timedelta(minutes=payload.expires_in_minutes)
+    grant = db.get(CloudStudentGrant, lab_id)
+    if grant:
+        grant.token_hash, grant.expires_at = cloud.hash_token(token), expiry
+    else:
+        db.add(CloudStudentGrant(lab_id=lab_id, token_hash=cloud.hash_token(token), expires_at=expiry))
+    return {"access_code": token, "expires_at": expiry.isoformat(), "lab_id": lab_id}
+
+
+@router.delete("/labs/{lab_id}/student-access")
+def revoke_student_access(lab_id: int, admin=Depends(require_roles("admin")), db: Session = Depends(get_db)):
+    if not get_settings().is_cloud_runtime:
+        raise HTTPException(404, "Not found.")
+    db.execute(delete(CloudStudentGrant).where(CloudStudentGrant.lab_id == lab_id))
+    return {"ok": True}

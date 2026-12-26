@@ -36,3 +36,6 @@ __all__ = [
 
 from app.models.complaint import Complaint, StaffAccount, StaffLab, StaffSession
 __all__ += ["Complaint", "StaffAccount", "StaffLab", "StaffSession"]
+
+from app.models.cloud_access import CloudStaffIdentity, CloudStudentGrant, CloudRateBucket
+__all__ += ["CloudStaffIdentity", "CloudStudentGrant", "CloudRateBucket"]

@@ -5,7 +5,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import KnowledgeBaseEntry
+from app.models import KnowledgeBaseEntry, Computer
+from app.services.lab_scope import demo_scope, restrict_query
 from app.routes.dependencies import require_demo_mode
 from app.schemas.knowledge import KnowledgePage, KnowledgeRead
 from app.services.resources import get_demo_lab_or_404
@@ -27,7 +28,7 @@ def list_knowledge(
 ):
     if lab_id is not None:
         get_demo_lab_or_404(db, lab_id)
-    query = eligible_demo_knowledge_query()
+    query = eligible_demo_knowledge_query(demo_scope(db))
     if application:
         query = query.where(KnowledgeBaseEntry.application.ilike(f"%{application.strip()}%"))
     if lab_id is not None:
@@ -42,6 +43,7 @@ def list_knowledge(
                 KnowledgeBaseEntry.keywords.ilike(needle),
             )
         )
+    query = restrict_query(db, query, KnowledgeBaseEntry)
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     rows = db.scalars(query.order_by(KnowledgeBaseEntry.created_at.desc(), KnowledgeBaseEntry.id.desc()).limit(limit).offset(offset)).unique().all()
     return {"items": [knowledge_read(item) for item in rows], "total": total, "limit": limit, "offset": offset}
@@ -53,7 +55,7 @@ def get_knowledge(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    entry = db.scalar(eligible_demo_knowledge_query().where(KnowledgeBaseEntry.id == solution_id))
+    entry = db.scalar(eligible_demo_knowledge_query(demo_scope(db)).where(KnowledgeBaseEntry.id == solution_id))
     if entry is None:
         from fastapi import HTTPException
 

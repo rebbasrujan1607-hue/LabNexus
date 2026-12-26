@@ -1,4 +1,5 @@
 """Fault creation, filtering and permitted state transitions."""
+from app.services.lab_scope import demo_scope, restrict_query
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
@@ -28,7 +29,7 @@ def fault_list_query(
         select(Fault)
         .join(Fault.computer)
         .options(joinedload(Fault.computer).joinedload(Computer.lab), joinedload(Fault.reported_by))
-        .where(Fault.is_demo.is_(True), Computer.is_demo.is_(True))
+        .where(Fault.is_demo.is_(demo_scope(session)), Computer.is_demo.is_(demo_scope(session)))
     )
     if lab_id is not None:
         query = query.where(Computer.lab_id == lab_id)
@@ -43,6 +44,7 @@ def fault_list_query(
     if search:
         needle = f"%{search.strip()}%"
         query = query.where(or_(Fault.title.ilike(needle), Fault.description.ilike(needle), Fault.reported_symptoms.ilike(needle)))
+    query = restrict_query(session, query, Fault)
     total = session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     return query, total
 
@@ -59,7 +61,7 @@ def create_fault(session: Session, *, computer: Computer, reported_by, fields: d
         status="open",
         input_method=fields["input_method"],
         transcription=fields["transcription"],
-        is_demo=True,
+        is_demo=demo_scope(session),
         computer=computer,
         reported_by=reported_by,
     )

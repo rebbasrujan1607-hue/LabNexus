@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.models import Computer, Fault, KnowledgeBaseEntry, Laboratory, Repair, User
 
 
-def eligible_demo_knowledge_query():
+def eligible_demo_knowledge_query(is_demo: bool = True):
     """Return active, fully verified sample knowledge with source provenance."""
     return (
         select(KnowledgeBaseEntry)
@@ -22,19 +22,19 @@ def eligible_demo_knowledge_query():
             joinedload(KnowledgeBaseEntry.repair).joinedload(Repair.performed_by),
         )
         .where(
-            KnowledgeBaseEntry.is_demo.is_(True),
+            KnowledgeBaseEntry.is_demo.is_(is_demo),
             KnowledgeBaseEntry.is_active.is_(True),
-            Repair.is_demo.is_(True),
+            Repair.is_demo.is_(is_demo),
             Repair.verification_status == "verified",
             Repair.verification_details.is_not(None),
             func.length(func.trim(Repair.verification_details)) > 0,
             Repair.verified_by_id.is_not(None),
             Repair.verified_at.is_not(None),
-            Repair.verified_by.has(User.is_demo.is_(True)),
-            Repair.performed_by.has(User.is_demo.is_(True)),
-            Fault.is_demo.is_(True),
-            Computer.is_demo.is_(True),
-            Computer.lab.has(Laboratory.is_demo.is_(True)),
+            Repair.verified_by.has(User.is_demo.is_(is_demo)),
+            Repair.performed_by.has(User.is_demo.is_(is_demo)),
+            Fault.is_demo.is_(is_demo),
+            Computer.is_demo.is_(is_demo),
+            Computer.lab.has(Laboratory.is_demo.is_(is_demo)),
         )
     )
 

@@ -1,4 +1,5 @@
 """Database-derived demo analytics with explicit period and denominator rules."""
+from app.services.lab_scope import demo_scope, restrict_query
 
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
@@ -24,16 +25,19 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
     start_dt = datetime.combine(start_date, time.min, tzinfo=timezone.utc) if start_date else None
     end_dt = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=timezone.utc) if end_date else None
 
-    lab_scope = [Laboratory.is_demo.is_(True)]
+    lab_scope = [Laboratory.is_demo.is_(demo_scope(db))]
     if lab_id is not None:
         lab_scope.append(Laboratory.id == lab_id)
     lab_rows = db.execute(select(Laboratory.id, Laboratory.name).where(*lab_scope).order_by(Laboratory.name)).all()
     lab_ids = [row.id for row in lab_rows]
+    assigned = db.info.get("staff_lab_ids")
+    if assigned is not None:
+        lab_ids = [item for item in lab_ids if item in assigned]
     if lab_id is not None and not lab_ids:
         from fastapi import HTTPException
         raise HTTPException(status_code=404, detail={"code": "laboratory_not_found", "message": "Demonstration laboratory not found."})
 
-    fault_scope = [Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids)]
+    fault_scope = [Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids)]
     if start_dt:
         fault_scope.append(Fault.reported_at >= start_dt)
     if end_dt:
@@ -68,14 +72,14 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
         select(Laboratory.name, Computer.status, func.count(Computer.id))
         .select_from(Computer)
         .join(Laboratory, Computer.lab_id == Laboratory.id)
-        .where(Computer.is_demo.is_(True), Laboratory.is_demo.is_(True), Laboratory.id.in_(lab_ids))
+        .where(Computer.is_demo.is_(demo_scope(db)), Laboratory.is_demo.is_(demo_scope(db)), Laboratory.id.in_(lab_ids))
         .group_by(Laboratory.name, Computer.status)
     ).all()
     computer_status_by_lab = defaultdict(lambda: defaultdict(int))
     for name, status, count in lab_computer_rows:
         computer_status_by_lab[name][status] = count
 
-    all_fault_scope = [Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids)]
+    all_fault_scope = [Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids)]
     unresolved_rows = db.execute(
         select(Computer.pc_code, Laboratory.name, func.count(Fault.id))
         .select_from(Fault)
@@ -85,7 +89,7 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
         .order_by(func.count(Fault.id).desc(), Computer.pc_code).limit(10)
     ).all()
 
-    repair_scope = [Repair.is_demo.is_(True), Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids)]
+    repair_scope = [Repair.is_demo.is_(demo_scope(db)), Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids)]
     if start_dt:
         repair_scope.append(Repair.created_at >= start_dt)
     if end_dt:
@@ -100,14 +104,14 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
         repair_counts[result] = count
     total_repairs = sum(repair_counts.values())
     verification_rate = round(repair_counts["verified"] * 100 / total_repairs, 1) if total_repairs else 0.0
-    verified_scope = [Repair.is_demo.is_(True), Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids), Repair.verification_status == "verified", Repair.verified_at.is_not(None)]
+    verified_scope = [Repair.is_demo.is_(demo_scope(db)), Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids), Repair.verification_status == "verified", Repair.verified_at.is_not(None)]
     if start_dt:
         verified_scope.append(Repair.verified_at >= start_dt)
     if end_dt:
         verified_scope.append(Repair.verified_at < end_dt)
     verified_during = db.scalar(select(func.count()).select_from(Repair).join(Fault).join(Computer).where(*verified_scope)) or 0
 
-    kb_scope = [KnowledgeBaseEntry.is_demo.is_(True), KnowledgeBaseEntry.is_active.is_(True), Repair.is_demo.is_(True), Repair.verification_status == "verified", Repair.verification_details.is_not(None), Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids)]
+    kb_scope = [KnowledgeBaseEntry.is_demo.is_(demo_scope(db)), KnowledgeBaseEntry.is_active.is_(True), Repair.is_demo.is_(demo_scope(db)), Repair.verification_status == "verified", Repair.verification_details.is_not(None), Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids)]
     kb_total = db.scalar(select(func.count()).select_from(KnowledgeBaseEntry).join(Repair).join(Fault).join(Computer).where(*kb_scope)) or 0
     kb_recent_scope = [*kb_scope]
     if start_dt:
@@ -132,13 +136,13 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
     trend_faults = db.execute(
         select(utc_date(Fault.reported_at), func.count(Fault.id))
         .join(Computer, Fault.computer_id == Computer.id)
-        .where(Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids), Fault.reported_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
+        .where(Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids), Fault.reported_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
         .group_by(utc_date(Fault.reported_at))
     )
     trend_repairs = db.execute(
         select(utc_date(Repair.verified_at), func.count(Repair.id))
         .join(Fault, Repair.fault_id == Fault.id).join(Computer, Fault.computer_id == Computer.id)
-        .where(Repair.is_demo.is_(True), Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids), Repair.verification_status == "verified", Repair.verified_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
+        .where(Repair.is_demo.is_(demo_scope(db)), Fault.is_demo.is_(demo_scope(db)), Computer.is_demo.is_(demo_scope(db)), Computer.lab_id.in_(lab_ids), Repair.verification_status == "verified", Repair.verified_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
         .group_by(utc_date(Repair.verified_at))
     )
     trend_kb = db.execute(
@@ -153,7 +157,7 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
     for day, count in trend_kb: series[str(day)]["knowledge_entries_created"] = count
 
     return {
-        "data_scope": "demo", "is_demo": True, "period": period,
+        "data_scope": "demo" if demo_scope(db) else "institutional", "is_demo": demo_scope(db), "period": period,
         "date_range": {"start_date": start_date.isoformat() if start_date else None, "end_date": end_date.isoformat() if end_date else None, "timezone": "UTC"},
         "generated_at": now,
         "faults": {

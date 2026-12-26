@@ -254,3 +254,22 @@ test('computer QR wrapper requests the QR for the selected registered id', async
   })
   assert.equal((await getComputerQrCode(23)).computer_id, 23)
 })
+
+test('cloud staff session keeps CSRF in memory, omits demo actors and clears it on logout', async (t) => {
+  const cloud = await import('./api.js?cloud-isolation-test')
+  const seen = []
+  mockFetch(t, async (url, options) => {
+    seen.push(options.headers)
+    const data = url === '/api/staff/session' && options.method === 'POST'
+      ? { runtime_mode: 'cloud', csrf_token: 'synthetic-csrf-token' } : { ok: true }
+    return new Response(JSON.stringify(data), { status: 200 })
+  })
+  await cloud.requestJson('/api/staff/session', { method: 'POST', body: {} })
+  await cloud.requestJson('/api/faults', { method: 'POST', actorId: 9, body: {} })
+  assert.equal(seen[1]['X-CSRF-Token'], 'synthetic-csrf-token')
+  assert.equal(seen[1]['X-Demo-Actor-Id'], undefined)
+  await cloud.requestJson('/api/staff/session', { method: 'DELETE' })
+  await cloud.requestJson('/api/complaints', { method: 'POST', studentAccess: 'synthetic-test-code', body: {} })
+  assert.equal(seen[3]['X-CSRF-Token'], undefined)
+  assert.equal(seen[3]['X-LabNexus-Student-Access'], 'synthetic-test-code')
+})

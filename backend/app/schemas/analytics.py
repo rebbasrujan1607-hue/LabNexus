@@ -5,8 +5,8 @@ from app.schemas.common import APIModel
 
 
 class AnalyticsResponse(APIModel):
-    data_scope: Literal["demo"]
-    is_demo: Literal[True]
+    data_scope: Literal["demo", "institutional"]
+    is_demo: bool
     period: str
     date_range: dict
     generated_at: datetime

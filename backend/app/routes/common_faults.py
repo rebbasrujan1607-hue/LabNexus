@@ -26,7 +26,7 @@ def scope(db, staff, lab_id):
 def view(db, staff, request, lab_id=None, search="", category=None, record_scope="all"):
     labs = scope(db, staff, lab_id)
     settings = get_settings()
-    monitoring = validate_monitoring_operator_session(
+    monitoring = settings.is_cloud_runtime or validate_monitoring_operator_session(
         db, request.cookies.get(MONITORING_SESSION_COOKIE), settings, mark_revoked=False) is not None
     return common_fault_view(db, labs, monitoring_access=monitoring, lab_id=lab_id,
                              search=search, category=category, record_scope=record_scope)

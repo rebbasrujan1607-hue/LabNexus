@@ -10,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.config import get_settings
+from app.services import cloud_access as cloud
 from app.models import Complaint, Computer, Laboratory, StaffAccount, StaffSession
 from app.models.base import utc_now
 from app.services.complaints import serialize, submit
@@ -49,6 +51,17 @@ def optional_staff(request, db):
 
 @router.get("/labs")
 def labs(request: Request, response: Response, db: Session = Depends(get_db)):
+    settings = get_settings()
+    if settings.is_cloud_runtime:
+        if request.cookies.get(cloud.CLOUD_COOKIE):
+            staff = current_staff(request, db)
+            query = select(Laboratory).where(Laboratory.is_demo.is_(False)).order_by(Laboratory.name)
+            if staff.role != "admin":
+                query = query.where(Laboratory.id.in_(permitted_labs(db, staff)))
+        else:
+            lab_id = cloud.student_lab(request, db, settings)
+            query = select(Laboratory).where(Laboratory.id == lab_id, Laboratory.is_demo.is_(False))
+        return [{"id": lab.id, "name": lab.name} for lab in db.scalars(query)]
     local_only(request)
     response.headers["Cache-Control"] = "no-store"
     query = select(Laboratory).order_by(Laboratory.name)
@@ -60,6 +73,15 @@ def labs(request: Request, response: Response, db: Session = Depends(get_db)):
 
 @router.get("/labs/{lab_id}/computers")
 def computers(lab_id: int, request: Request, response: Response, db: Session = Depends(get_db)):
+    settings = get_settings()
+    if settings.is_cloud_runtime:
+        if request.cookies.get(cloud.CLOUD_COOKIE):
+            staff = current_staff(request, db)
+            check_lab(db, staff, lab_id)
+        elif cloud.student_lab(request, db, settings) != lab_id:
+            raise HTTPException(404, "Laboratory not found.")
+        return [{"id": c.id, "pc_code": c.pc_code} for c in db.scalars(select(Computer).where(
+            Computer.lab_id == lab_id, Computer.is_demo.is_(False), Computer.deleted_at.is_(None)).order_by(Computer.pc_code))]
     local_only(request)
     staff = optional_staff(request, db)
     if staff:
@@ -89,6 +111,11 @@ def complaint_query(db, category, status, lab_id, scope=None):
 def list_complaints(request: Request, response: Response, category: Category | None = None,
                     status: Status | None = None, lab_id: int | None = Query(None, gt=0),
                     db: Session = Depends(get_db)):
+    if get_settings().is_cloud_runtime:
+        staff = current_staff(request, db)
+        if lab_id:
+            check_lab(db, staff, lab_id)
+        return complaint_query(db, category, status, lab_id, permitted_labs(db, staff))
     local_only(request)
     response.headers["Cache-Control"] = "no-store"
     staff = optional_staff(request, db)
@@ -99,6 +126,20 @@ def list_complaints(request: Request, response: Response, category: Category | N
 
 @router.post("", status_code=201)
 def create(payload: ComplaintCreate, request: Request, response: Response, db: Session = Depends(get_db)):
+    settings = get_settings()
+    if settings.is_cloud_runtime:
+        cloud.enforce_origin(request, settings)
+        lab_id = cloud.student_lab(request, db, settings)
+        cloud.rate_limit(db, settings, ("student-submit-global", 60), (f"student-submit:{lab_id}", 20))
+        if payload.lab_id != lab_id:
+            raise HTTPException(404, "Laboratory or computer not found.")
+        try:
+            submit(db, payload)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            # Do not expose the existence or identifier of another student's complaint.
+        return {"accepted": True, "status": "pending"}
     local_only(request)
     same_origin(request)
     if COOKIE in request.cookies:

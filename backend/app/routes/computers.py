@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated, Literal
 from base64 import b64encode
 from io import BytesIO
@@ -28,7 +29,7 @@ def computer_qr_code(
     db: Session = Depends(get_db),
 ):
     from fastapi import HTTPException
-    computer = db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(True)))
+    computer = db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(demo_scope(db))))
     if computer is None:
         raise HTTPException(status_code=404, detail={"code": "computer_not_found", "message": "Demonstration computer not found."})
     try:
@@ -49,7 +50,7 @@ def computer_qr_code(
         "laboratory": computer.lab.name,
         "destination_url": destination,
         "qr_code_data_url": "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii"),
-        "is_demo": True,
+        "is_demo": computer.is_demo,
     }
 
 
@@ -63,7 +64,7 @@ def list_computers(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    query = select(Computer).where(Computer.is_demo.is_(True))
+    query = restrict_query(db, select(Computer).where(Computer.is_demo.is_(demo_scope(db))), Computer)
     if lab_id is not None:
         query = query.where(Computer.lab_id == lab_id)
     if status is not None:
@@ -84,20 +85,20 @@ def get_computer(
     computer = db.scalar(
         select(Computer)
         .options(joinedload(Computer.lab))
-        .where(Computer.id == computer_id, Computer.is_demo.is_(True))
+        .where(Computer.id == computer_id, Computer.is_demo.is_(demo_scope(db)))
     )
     if computer is None:
         get_demo_computer_or_404(db, computer_id)
     active_count = db.scalar(
         select(func.count()).select_from(Fault).where(
             Fault.computer_id == computer.id,
-            Fault.is_demo.is_(True),
+            Fault.is_demo.is_(demo_scope(db)),
             Fault.status.in_(("open", "in_progress", "escalated")),
         )
     ) or 0
     latest_diagnostics = db.scalars(
         select(Diagnostic)
-        .where(Diagnostic.computer_id == computer.id, Diagnostic.is_demo.is_(True))
+        .where(Diagnostic.computer_id == computer.id, Diagnostic.is_demo.is_(demo_scope(db)))
         .order_by(Diagnostic.check_name, Diagnostic.checked_at.desc(), Diagnostic.id.desc())
     ).all()
     seen: set[str] = set()
@@ -132,9 +133,9 @@ def computer_history(
             joinedload(Fault.reported_by),
             selectinload(Fault.repairs).selectinload(Repair.knowledge_entry),
         )
-        .where(Fault.computer_id == computer_id, Fault.is_demo.is_(True))
+        .where(Fault.computer_id == computer_id, Fault.is_demo.is_(demo_scope(db)))
     )
-    total = db.scalar(select(func.count()).select_from(Fault).where(Fault.computer_id == computer_id, Fault.is_demo.is_(True))) or 0
+    total = db.scalar(select(func.count()).select_from(Fault).where(Fault.computer_id == computer_id, Fault.is_demo.is_(demo_scope(db)))) or 0
     faults = db.scalars(query.order_by(Fault.reported_at.desc(), Fault.id.desc()).limit(limit).offset(offset)).unique().all()
     items = [
         FaultHistory(**fault_read(fault).model_dump(), repairs=[repair_read(repair) for repair in sorted(fault.repairs, key=lambda item: (item.created_at, item.id), reverse=True)])
@@ -155,7 +156,7 @@ def computer_diagnostics(
     db: Session = Depends(get_db),
 ):
     get_demo_computer_or_404(db, computer_id)
-    base_query = select(Diagnostic).where(Diagnostic.computer_id == computer_id, Diagnostic.is_demo.is_(True))
+    base_query = select(Diagnostic).where(Diagnostic.computer_id == computer_id, Diagnostic.is_demo.is_(demo_scope(db)))
     if check_name is not None:
         base_query = base_query.where(Diagnostic.check_name == check_name)
     if result is not None:
@@ -172,7 +173,7 @@ def computer_diagnostics(
                     order_by=(Diagnostic.checked_at.desc(), Diagnostic.id.desc()),
                 ).label("rank"),
             )
-            .where(Diagnostic.computer_id == computer_id, Diagnostic.is_demo.is_(True))
+            .where(Diagnostic.computer_id == computer_id, Diagnostic.is_demo.is_(demo_scope(db)))
             .subquery()
         )
         query = select(Diagnostic).join(ranked, ranked.c.diagnostic_id == Diagnostic.id).where(ranked.c.rank == 1)

@@ -11,4 +11,4 @@ class ComputerQrCode(APIModel):
     laboratory: str
     destination_url: AnyHttpUrl
     qr_code_data_url: str = Field(max_length=300_000, pattern=r"^data:image/png;base64,")
-    is_demo: Literal[True]
+    is_demo: bool

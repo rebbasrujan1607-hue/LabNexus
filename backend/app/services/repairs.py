@@ -1,4 +1,5 @@
 """Repair attempts and atomic human verification workflow."""
+from app.services.lab_scope import demo_scope, restrict_query
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
@@ -16,7 +17,7 @@ def repair_list(session: Session, *, fault_id: int | None, verification_status: 
         .join(Repair.fault)
         .join(Fault.computer)
         .options(joinedload(Repair.knowledge_entry))
-        .where(Repair.is_demo.is_(True), Fault.is_demo.is_(True), Computer.is_demo.is_(True))
+        .where(Repair.is_demo.is_(demo_scope(session)), Fault.is_demo.is_(demo_scope(session)), Computer.is_demo.is_(demo_scope(session)))
     )
     if fault_id is not None:
         query = query.where(Repair.fault_id == fault_id)
@@ -24,6 +25,7 @@ def repair_list(session: Session, *, fault_id: int | None, verification_status: 
         query = query.where(Repair.verification_status == verification_status)
     if lab_id is not None:
         query = query.where(Computer.lab_id == lab_id)
+    query = restrict_query(session, query, Repair)
     total = session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     rows = session.scalars(query.order_by(Repair.created_at.desc(), Repair.id.desc()).limit(limit).offset(offset)).unique().all()
     return rows, total
@@ -31,6 +33,9 @@ def repair_list(session: Session, *, fault_id: int | None, verification_status: 
 
 def create_repair_attempt(session: Session, *, fault_id: int, actor: User, repair_description: str, input_method: str, transcription: str | None) -> Repair:
     fault = get_demo_fault_or_404(session, fault_id)
+    if session.info.get("cloud_staff"):
+        # Serialize competing creation/verification against the same fault.
+        fault = session.scalar(select(Fault).where(Fault.id == fault.id).with_for_update().execution_options(populate_existing=True))
     if fault.status == "resolved":
         raise HTTPException(status_code=409, detail={"code": "fault_already_resolved", "message": "A repair attempt cannot be added to a resolved fault."})
     repair = Repair(
@@ -40,7 +45,7 @@ def create_repair_attempt(session: Session, *, fault_id: int, actor: User, repai
         verification_status="unverified",
         input_method=input_method,
         transcription=transcription,
-        is_demo=True,
+        is_demo=demo_scope(session),
     )
     session.add(repair)
     session.flush()
@@ -51,11 +56,14 @@ def verify_repair(session: Session, *, repair_id: int, actor: User, outcome: str
     repair = session.scalar(
         select(Repair)
         .options(joinedload(Repair.fault).joinedload(Fault.computer))
-        .where(Repair.id == repair_id, Repair.is_demo.is_(True))
+        .where(Repair.id == repair_id, Repair.is_demo.is_(demo_scope(session)))
     )
     if repair is None:
         get_demo_repair_or_404(session, repair_id)
 
+    if session.info.get("cloud_staff"):
+        session.scalar(select(Fault).where(Fault.id == repair.fault_id).with_for_update().execution_options(populate_existing=True))
+        repair = session.scalar(select(Repair).where(Repair.id == repair_id).with_for_update().execution_options(populate_existing=True))
     if repair.verification_status != "unverified":
         raise HTTPException(
             status_code=409,
@@ -64,7 +72,7 @@ def verify_repair(session: Session, *, repair_id: int, actor: User, outcome: str
     fault = repair.fault
     if fault.status == "resolved":
         raise HTTPException(status_code=409, detail={"code": "fault_already_resolved", "message": "The associated fault is already resolved."})
-    if fault.is_demo is not True or not repair.is_demo:
+    if fault.is_demo != demo_scope(session) or repair.is_demo != demo_scope(session):
         raise HTTPException(status_code=404, detail={"code": "repair_not_found", "message": "Repair not found."})
 
     verified_at = utc_now()
@@ -83,7 +91,7 @@ def verify_repair(session: Session, *, repair_id: int, actor: User, outcome: str
             problem_title=fault.title,
             symptoms=fault.reported_symptoms,
             solution=repair.repair_description,
-            keywords=f"{fault.application or ''}, {fault.title}, verified demo repair".strip(", "),
+            keywords=f"{fault.application or ''}, {fault.title}, verified repair".strip(", "),
         )
 
     session.flush()

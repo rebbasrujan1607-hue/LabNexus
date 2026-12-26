@@ -1,3 +1,4 @@
+from app.services.lab_scope import demo_scope, restrict_query
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -20,7 +21,7 @@ def list_exam_profiles(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    query = select(ExaminationProfile).where(ExaminationProfile.is_demo.is_(True))
+    query = select(ExaminationProfile).where(ExaminationProfile.is_demo.is_(demo_scope(db)))
     if active_only:
         query = query.where(ExaminationProfile.is_active.is_(True))
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
@@ -34,7 +35,7 @@ def get_exam_profile(
     _demo: None = Depends(require_demo_mode),
     db: Session = Depends(get_db),
 ):
-    profile = db.scalar(select(ExaminationProfile).where(ExaminationProfile.id == profile_id, ExaminationProfile.is_demo.is_(True)))
+    profile = db.scalar(select(ExaminationProfile).where(ExaminationProfile.id == profile_id, ExaminationProfile.is_demo.is_(demo_scope(db))))
     if profile is None:
         from fastapi import HTTPException
 

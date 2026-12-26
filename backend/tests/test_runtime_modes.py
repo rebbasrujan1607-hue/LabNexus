@@ -162,14 +162,28 @@ class RuntimeModeTests(unittest.TestCase):
 
     def test_other_provider_and_readiness_flags_cannot_enable_cloud(self):
         os.environ.update(CLOUD_AUTH_READY="true", POSTGRES_READY="true")
-        with self.assertRaisesRegex(ValueError, "not available until cloud authentication and authorization") as error:
+        with self.assertRaisesRegex(ValueError, "Hosted Cloud Mode is unavailable") as error:
             self.cloud(database_url="postgresql://test-user:test-only-password@example.invalid/labnexus")
         self.assertNotIn("test-only-password", str(error.exception))
+
+    def test_isolated_cloud_configuration_and_rejections(self):
+        safe = dict(database_url="postgresql://test@127.0.0.1/labnexus_test_phase4?sslmode=disable",
+                    cloud_isolated_test=True, app_public_base_url="https://labnexus.test",
+                    cors_origins="https://labnexus.test", cloud_rate_limit_secret="x" * 32)
+        self.assertTrue(self.cloud(**safe).is_cloud_runtime)
+        for overrides in ({"cloud_isolated_test":False}, {"database_url":"postgresql://test@127.0.0.1/live"},
+                          {"database_url":"postgresql://test@remote.invalid/labnexus_test_phase4"},
+                          {"app_public_base_url":"http://labnexus.test"}, {"cors_origins":"*"},
+                          {"cloud_rate_limit_secret":"short"}, {"ai_fallback_enabled":False}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.cloud(**{**safe, **overrides})
+        with patch.dict(os.environ, {"RENDER":"true"}), self.assertRaisesRegex(ValueError, "Hosted Cloud Mode is unavailable"):
+            self.cloud(**safe)
 
     def test_environment_selects_profile_without_falling_back(self):
         os.environ.update(APP_MODE="cloud", APP_ENV="production", DEMO_MODE="false",
                           DATABASE_URL="postgresql://example.invalid/labnexus")
-        with self.assertRaisesRegex(ValueError, "Cloud Mode is not available"):
+        with self.assertRaisesRegex(ValueError, "Hosted Cloud Mode is unavailable"):
             self.settings()
 
     @unittest.skipUnless(importlib.util.find_spec("sqlalchemy"), "SQLAlchemy not installed")
@@ -182,7 +196,7 @@ class RuntimeModeTests(unittest.TestCase):
             database = Path(directory) / "should-not-exist" / "blocked.db"
             for url, message in ((f"sqlite:///{database}", "requires a PostgreSQL DATABASE_URL"),
                                  ("postgresql+psycopg://user:test-only-password@example.invalid/labnexus",
-                                  "Cloud Mode is not available until cloud authentication and authorization")):
+                                  "Hosted Cloud Mode is unavailable")):
                 with self.subTest(message=message):
                     environment = dict(os.environ, PYTHONPATH=str(isolated_backend), APP_MODE="cloud",
                                        APP_ENV="production", DEMO_MODE="false", DATABASE_URL=url)

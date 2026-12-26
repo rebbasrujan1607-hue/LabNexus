@@ -217,8 +217,9 @@ unchanged. `DEMO_MODE` still controls fictional seeding, not the runtime profile
 Cloud Mode cannot yet serve requests. Do not use development settings to bypass
 the guard, copy local credentials into a hosted service, or point either preview
 at an institutional database. The existing isolated preview deployment settings
-remain supported; `APP_MODE=demo` may be set explicitly. No database migration or
-cloud deployment is part of this phase.
+remain supported; `APP_MODE=demo` may be set explicitly. Cloud authorization
+remains unavailable. For Phase 3's offline PostgreSQL support, see
+[the database migration guide](docs/CLOUD_DATABASE_PHASE3.md).
 
 ### Optional protected Render preview
 

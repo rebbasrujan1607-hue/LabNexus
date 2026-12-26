@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import func, inspect, select, text
+from sqlalchemy import func, insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
@@ -148,7 +148,7 @@ def test_same_pc_code_is_allowed_in_a_different_lab(db_session):
 def test_foreign_key_enforcement_prevents_orphan_computer(db_session, db_engine):
     with pytest.raises(IntegrityError):
         with db_engine.begin() as connection:
-            connection.execute(text("INSERT INTO computers (lab_id, pc_code, status, is_demo) VALUES (99999, 'PC-X', 'unchecked', 0)"))
+            connection.execute(insert(Computer).values(lab_id=99999, pc_code="PC-X", status="unchecked", is_demo=False))
 
 
 def test_lab_computer_relationship_and_demo_status_must_match(db_session):

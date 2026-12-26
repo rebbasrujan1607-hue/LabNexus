@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -161,7 +162,7 @@ class RuntimeModeTests(unittest.TestCase):
 
     def test_other_provider_and_readiness_flags_cannot_enable_cloud(self):
         os.environ.update(CLOUD_AUTH_READY="true", POSTGRES_READY="true")
-        with self.assertRaisesRegex(ValueError, "not available until PostgreSQL and cloud authentication") as error:
+        with self.assertRaisesRegex(ValueError, "not available until cloud authentication and authorization") as error:
             self.cloud(database_url="postgresql://test-user:test-only-password@example.invalid/labnexus")
         self.assertNotIn("test-only-password", str(error.exception))
 
@@ -175,14 +176,17 @@ class RuntimeModeTests(unittest.TestCase):
     def test_cloud_fails_before_database_engine_can_connect(self):
         backend = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
+            isolated_backend = Path(directory) / "backend"
+            shutil.copytree(backend / "app", isolated_backend / "app",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             database = Path(directory) / "should-not-exist" / "blocked.db"
             for url, message in ((f"sqlite:///{database}", "requires a PostgreSQL DATABASE_URL"),
                                  ("postgresql+psycopg://user:test-only-password@example.invalid/labnexus",
-                                  "Cloud Mode is not available until PostgreSQL and cloud authentication")):
+                                  "Cloud Mode is not available until cloud authentication and authorization")):
                 with self.subTest(message=message):
-                    environment = dict(os.environ, PYTHONPATH=str(backend), APP_MODE="cloud",
+                    environment = dict(os.environ, PYTHONPATH=str(isolated_backend), APP_MODE="cloud",
                                        APP_ENV="production", DEMO_MODE="false", DATABASE_URL=url)
-                    process = subprocess.run([sys.executable, "-c", "import app.config; app.config.Settings.model_config.update(env_file=None); import app.database"], env=environment,
+                    process = subprocess.run([sys.executable, "-c", "import app.config; app.config.Settings.model_config.update(env_file=None); import app.database"], env=environment, cwd=isolated_backend,
                                              capture_output=True, text=True, timeout=15)
                     self.assertNotEqual(process.returncode, 0)
                     self.assertIn(message, process.stderr)

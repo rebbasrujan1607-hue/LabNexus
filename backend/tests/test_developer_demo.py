@@ -4,7 +4,7 @@ import json
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from app.config import Settings
 from app.developer_demo import ORIGIN, create_developer_app
@@ -34,7 +34,14 @@ def demo_settings(**overrides):
 def test_developer_gates_fail_closed(override, monkeypatch):
     for name in ("VERCEL", "VERCEL_URL", "RENDER", "RENDER_EXTERNAL_URL"):
         monkeypatch.delenv(name, raising=False)
-    assert not developer_configured(demo_settings(**override))
+    if override.get("app_env") == "production":
+        with pytest.raises(ValidationError, match="APP_MODE=local"):
+            demo_settings(**override)
+    elif override.get("preview_auth_enabled"):
+        with pytest.raises(ValidationError, match="APP_MODE=demo"):
+            demo_settings(**override)
+    else:
+        assert not developer_configured(demo_settings(**override))
 
 
 @pytest.mark.parametrize("marker", ["VERCEL", "VERCEL_URL", "RENDER", "RENDER_EXTERNAL_URL"])

@@ -5,7 +5,7 @@ import json
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import select
 
 from app.config import Settings
@@ -50,7 +50,11 @@ def reply(request):
     {"groq_api_key": None}, {"groq_model": "other"}, {"app_env": "production"},
 ])
 def test_activation_requires_all_gates(override):
-    assert not groq.configured(settings(**override))
+    if override.get("app_env") == "production":
+        with pytest.raises(ValidationError, match="APP_MODE=local"):
+            settings(**override)
+    else:
+        assert not groq.configured(settings(**override))
 
 
 def test_registry_and_context():

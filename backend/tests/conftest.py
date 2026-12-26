@@ -1,5 +1,6 @@
 import pytest
 import asyncio
+import os
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.orm import sessionmaker
 
@@ -44,6 +45,12 @@ def isolate_open_groq_limits(monkeypatch):
 
 @pytest.fixture
 def db_engine(tmp_path):
+    if os.environ.get("LABNEXUS_TEST_BACKEND") == "postgresql":
+        from postgres_test_support import disposable_postgres
+        with disposable_postgres() as engine:
+            initialize_database(engine, demo_mode=False)
+            yield engine
+        return
     engine = create_database_engine(f"sqlite:///{tmp_path / 'api-test.sqlite'}")
     initialize_database(engine, demo_mode=False)
     try:

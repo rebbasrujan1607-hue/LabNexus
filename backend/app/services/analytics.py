@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import median
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Computer, Fault, KnowledgeBaseEntry, Laboratory, Repair
@@ -124,23 +124,28 @@ def analytics_report(db: Session, *, lab_id: int | None, period: str, start_date
     recurrences = _recurrence_signals(faults)
     # The API returns a bounded trend window. Aggregation occurs on complete database rows, never on a paginated frontend slice.
     trend_start = now.date() - timedelta(days=29)
+
+    def utc_date(column):
+        # PostgreSQL DATE(timestamptz) otherwise depends on session timezone.
+        return func.date(func.timezone(literal_column("'UTC'"), column)) if db.get_bind().dialect.name == "postgresql" else func.date(column)
+
     trend_faults = db.execute(
-        select(func.date(Fault.reported_at), func.count(Fault.id))
+        select(utc_date(Fault.reported_at), func.count(Fault.id))
         .join(Computer, Fault.computer_id == Computer.id)
         .where(Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids), Fault.reported_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
-        .group_by(func.date(Fault.reported_at))
+        .group_by(utc_date(Fault.reported_at))
     )
     trend_repairs = db.execute(
-        select(func.date(Repair.verified_at), func.count(Repair.id))
+        select(utc_date(Repair.verified_at), func.count(Repair.id))
         .join(Fault, Repair.fault_id == Fault.id).join(Computer, Fault.computer_id == Computer.id)
         .where(Repair.is_demo.is_(True), Fault.is_demo.is_(True), Computer.is_demo.is_(True), Computer.lab_id.in_(lab_ids), Repair.verification_status == "verified", Repair.verified_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
-        .group_by(func.date(Repair.verified_at))
+        .group_by(utc_date(Repair.verified_at))
     )
     trend_kb = db.execute(
-        select(func.date(KnowledgeBaseEntry.created_at), func.count(KnowledgeBaseEntry.id))
+        select(utc_date(KnowledgeBaseEntry.created_at), func.count(KnowledgeBaseEntry.id))
         .join(Repair).join(Fault).join(Computer)
         .where(*kb_scope, KnowledgeBaseEntry.created_at >= datetime.combine(trend_start, time.min, tzinfo=timezone.utc))
-        .group_by(func.date(KnowledgeBaseEntry.created_at))
+        .group_by(utc_date(KnowledgeBaseEntry.created_at))
     )
     series = defaultdict(lambda: {"faults_reported": 0, "repairs_verified": 0, "knowledge_entries_created": 0})
     for day, count in trend_faults: series[str(day)]["faults_reported"] = count

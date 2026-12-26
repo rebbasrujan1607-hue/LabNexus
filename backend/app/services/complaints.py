@@ -6,6 +6,7 @@ from time import monotonic
 
 from fastapi import HTTPException
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.models import Complaint, Computer, Laboratory
 
@@ -46,13 +47,21 @@ def equivalent(a: str, b: str) -> bool:
 
 
 def submit(db, payload):
-    # SQLite serializes writers before the duplicate read, including across workers.
-    if db.bind.dialect.name != "sqlite":
-        raise HTTPException(503, "Complaint submission requires the configured SQLite transaction boundary.")
-    db.execute(text("BEGIN IMMEDIATE"))
-    computer = db.scalar(select(Computer).join(Laboratory).where(
+    # SQLite serializes writers; PostgreSQL serializes submissions for the
+    # selected computer, including across processes and application instances.
+    dialect = db.get_bind().dialect.name
+    query = select(Computer).join(Laboratory).where(
         Computer.id == payload.computer_id, Computer.lab_id == payload.lab_id,
-        Computer.deleted_at.is_(None)))
+        Computer.deleted_at.is_(None))
+    if dialect == "sqlite":
+        db.execute(text("BEGIN IMMEDIATE"))
+    elif dialect == "postgresql":
+        # READ COMMITTED: after waiting for this lock, the next statement sees
+        # the previous submitter's committed complaint, including fuzzy matches.
+        query = query.with_for_update(of=Computer)
+    else:
+        raise HTTPException(503, "Complaint submission requires a supported transaction boundary.")
+    computer = db.scalar(query)
     if computer is None:
         raise HTTPException(422, "Select a computer registered in the selected laboratory.")
     normalized = normalize(payload.description)
@@ -65,8 +74,16 @@ def submit(db, payload):
         raise HTTPException(409, {"code": "duplicate_complaint", "message": "This complaint already exists."})
     row = Complaint(lab_id=payload.lab_id, computer_id=payload.computer_id, category=payload.category,
                     description=payload.description, normalized=normalized)
-    db.add(row)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError as exc:
+        # The partial unique index remains the last line of defense for exact
+        # duplicates. Roll back the failed insertion without exposing DB details.
+        if dialect == "postgresql" and getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "uq_complaint_pending_normalized_hash":
+            raise HTTPException(409, {"code": "duplicate_complaint", "message": "This complaint already exists."}) from None
+        raise
     return row
 
 

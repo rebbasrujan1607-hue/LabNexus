@@ -1,4 +1,4 @@
-"""Exercise real HTTP routes and independent SQLite transactions on temporary files."""
+"""Exercise real HTTP routes and independent transactions on disposable databases."""
 import asyncio
 from datetime import timedelta
 
@@ -7,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
-from app.database import create_database_engine, get_db, initialize_database
+from app.database import get_db, initialize_database
 from app.main import app
 from app.models import Complaint, Computer, Laboratory, StaffAccount, StaffLab, StaffSession
 from app.models.base import utc_now
@@ -17,9 +17,8 @@ ORIGIN = {"Origin": "http://localhost"}
 
 
 @pytest.fixture
-def installation(tmp_path):
-    engine = create_database_engine(f"sqlite:///{tmp_path / 'complaints.db'}")
-    initialize_database(engine)
+def installation(db_engine):
+    engine = db_engine
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     with factory.begin() as db:
         labs = [Laboratory(lab_code=f"L{i}", name=f"Lab {i}", location="Test") for i in range(2)]
@@ -45,7 +44,6 @@ def installation(tmp_path):
     app.dependency_overrides[get_db] = override
     yield factory, ids
     app.dependency_overrides.pop(get_db, None)
-    engine.dispose()
 
 
 def run(coro):

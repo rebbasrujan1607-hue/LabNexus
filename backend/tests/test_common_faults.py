@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from app.config import Settings
-from app.database import create_database_engine, get_db, initialize_database
+from app.database import get_db
 from app.main import app
 from app.models import (AgentCredential, Complaint, Computer, Diagnostic, Fault, Laboratory,
                         MonitoringOperatorSession, ResourceSample, StaffAccount, StaffLab, StaffSession, User)
@@ -69,15 +69,14 @@ def test_direct_checks_require_fresh_relevant_recovery():
 
 
 @pytest.fixture
-def installation(tmp_path, monkeypatch):
+def installation(db_engine, monkeypatch):
     from app.routes import common_faults as routes
     from app.services import common_faults as service
     from app.services import monitoring
     cfg = Settings(_env_file=None, app_env="test", monitoring_operator_token="test-only-operator")
     monkeypatch.setattr(routes, "get_settings", lambda: cfg)
     monkeypatch.setattr(service, "get_settings", lambda: cfg)
-    engine = create_database_engine(f"sqlite:///{tmp_path / 'common.sqlite'}")
-    initialize_database(engine, demo_mode=False)
+    engine = db_engine
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     now = utc_now()
     with factory.begin() as db:
@@ -133,7 +132,6 @@ def installation(tmp_path, monkeypatch):
             client.close()
     finally:
         app.dependency_overrides.pop(get_db, None)
-        engine.dispose()
 
 
 def test_scoped_groups_deduplicate_and_require_monitoring_session(installation):

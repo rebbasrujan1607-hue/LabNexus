@@ -32,7 +32,7 @@ def test_vercel_config_keeps_frontend_routing_inside_fastapi():
 
     assert config["framework"] == "fastapi"
     assert "installCommand" not in config
-    assert config["functions"]["main.py"]["includeFiles"] == "frontend/dist/**"
+    assert config["functions"]["main.py"]["includeFiles"] == "{frontend/dist/**,backend/app/db_migrations/**}"
     excluded = config["functions"]["main.py"]["excludeFiles"]
     assert "lab-agent/**" in excluded and "LabNexus_Video/**" in excluded
     assert "backend/tests/**" in excluded and "frontend/src/**" in excluded

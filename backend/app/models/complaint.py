@@ -38,7 +38,10 @@ class Complaint(Base):
         CheckConstraint("status IN ('pending','solved')", name="complaint_status"),
         CheckConstraint("(status = 'pending' AND resolved_at IS NULL) OR (status = 'solved' AND resolved_at IS NOT NULL)", name="complaint_resolution"),
         Index("uq_complaint_pending_normalized", "lab_id", "computer_id", "category", "normalized",
-              unique=True, sqlite_where=text("status = 'pending'"), postgresql_where=text("status = 'pending'")),
+              unique=True, sqlite_where=text("status = 'pending'")).ddl_if(dialect="sqlite"),
+        Index("uq_complaint_pending_normalized_hash", "lab_id", "computer_id", "category",
+              text("sha256(CAST(replace(normalized, chr(92), chr(92) || chr(92)) AS BYTEA))"),
+              unique=True, postgresql_where=text("status = 'pending'")).ddl_if(dialect="postgresql"),
         Index("ix_complaints_status_lab", "status", "lab_id"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -46,7 +49,7 @@ class Complaint(Base):
     computer_id: Mapped[int] = mapped_column(ForeignKey("computers.id", ondelete="RESTRICT"), nullable=False)
     category: Mapped[str] = mapped_column(String(16), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
-    normalized: Mapped[str] = mapped_column(String(1000), nullable=False)
+    normalized: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     reported_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
     resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())

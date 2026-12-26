@@ -181,7 +181,7 @@ class Settings(BaseSettings):
 
         database_scheme = urlsplit(self.database_url).scheme
         if database_scheme != "sqlite" and not database_scheme.startswith("sqlite+"):
-            raise ValueError("Local and demo profiles require SQLite; PostgreSQL support is not implemented yet.")
+            raise ValueError("Local and demo profiles require SQLite; PostgreSQL is available only for offline integration until cloud authorization is implemented.")
         return self
 
     def _reject_unimplemented_cloud(self) -> None:
@@ -204,8 +204,8 @@ class Settings(BaseSettings):
             raise ValueError("External AI and provider keys must be disabled in APP_MODE=cloud.")
         database = urlsplit(self.database_url)
         if database.scheme not in {"postgresql", "postgresql+psycopg"} or not database.hostname or not database.path.strip("/"):
-            raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for future integration.")
-        raise ValueError("Cloud Mode is not available until PostgreSQL and cloud authentication are implemented.")
+            raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for cloud integration.")
+        raise ValueError("Cloud Mode is not available until cloud authentication and authorization are implemented.")
 
     @property
     def is_local_runtime(self) -> bool:

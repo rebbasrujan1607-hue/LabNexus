@@ -190,6 +190,21 @@ class ResourceSampleView(APIModel):
     checked_at: datetime
     cpu_percent: float | None
     ram_percent: float | None
+    cpu_min: float | None = None
+    cpu_max: float | None = None
+    cpu_average: float | None = None
+    ram_min: float | None = None
+    ram_max: float | None = None
+    ram_average: float | None = None
+    storage_percent: float | None = None
+    storage_min: float | None = None
+    storage_max: float | None = None
+    storage_average: float | None = None
+    battery_percent: float | None = None
+    battery_min: float | None = None
+    battery_max: float | None = None
+    battery_average: float | None = None
+    sample_count: int = Field(default=1, ge=1)
 
 
 DiagnosticBatchRequest.model_rebuild()

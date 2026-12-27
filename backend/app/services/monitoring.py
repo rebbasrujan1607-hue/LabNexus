@@ -16,7 +16,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings, get_settings
-from app.models import AgentCredential, AgentEnrollment, Computer, Diagnostic, Laboratory, MonitoringOperatorSession
+from app.models import AgentCredential, AgentEnrollment, Computer, Diagnostic, DiagnosticState, Laboratory, MonitoringOperatorSession
 from app.models.base import utc_now
 
 MONITORING_SESSION_COOKIE = "labnexus_monitoring_session"
@@ -306,16 +306,14 @@ def device_credential_status(db: Session, computer: Computer, now=None) -> str:
 
 
 def latest_cloud_diagnostics(db, computer_ids, *, max_age_seconds=None):
-    """One database-side latest-per-check query for already authorized devices."""
+    """Read one current-state row per check without scanning diagnostic history."""
     if not computer_ids:
         return {}
-    query = select(Diagnostic).where(Diagnostic.computer_id.in_(computer_ids),
-        Diagnostic.is_demo.is_(False), Diagnostic.data_source == "agent")
+    query = select(DiagnosticState).where(DiagnosticState.computer_id.in_(computer_ids),
+        DiagnosticState.is_demo.is_(False), DiagnosticState.data_source == "agent")
     if max_age_seconds is not None:
-        query = query.where(Diagnostic.checked_at >= utc_now() - timedelta(seconds=max_age_seconds))
-    # Cloud is PostgreSQL-only. DISTINCT ON avoids transferring historic rows.
-    query = query.distinct(Diagnostic.computer_id, Diagnostic.check_name).order_by(
-        Diagnostic.computer_id, Diagnostic.check_name, Diagnostic.checked_at.desc(), Diagnostic.id.desc())
+        query = query.where(DiagnosticState.last_observed_at >= utc_now() - timedelta(seconds=max_age_seconds))
+    query = query.order_by(DiagnosticState.computer_id, DiagnosticState.check_name)
     grouped = defaultdict(list)
     for row in db.scalars(query):
         grouped[row.computer_id].append(row)

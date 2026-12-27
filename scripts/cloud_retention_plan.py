@@ -5,7 +5,7 @@ from sqlalchemy import func, select, text
 
 from app.config import get_settings
 from app.database import SessionLocal
-from app.models import CloudAgentReport, Diagnostic, ResourceSample
+from app.models import CloudAgentReport, Diagnostic, DiagnosticState, ResourceSample, ResourceSampleBucket
 from app.models.base import utc_now
 from datetime import timedelta
 
@@ -16,7 +16,9 @@ def assess_retention(db, settings, now=None):
     # never records authorized for deletion.
     policies = (
         ("agent_diagnostics_archive_review", Diagnostic, Diagnostic.checked_at, settings.cloud_retention_diagnostic_days),
+        ("diagnostic_current_state_review", DiagnosticState, DiagnosticState.last_observed_at, settings.cloud_retention_diagnostic_days),
         ("resource_sample_review", ResourceSample, ResourceSample.checked_at, settings.cloud_retention_resource_days),
+        ("resource_bucket_review", ResourceSampleBucket, ResourceSampleBucket.latest_observed_at, settings.cloud_retention_resource_days),
         ("receipt_review", CloudAgentReport, CloudAgentReport.received_at, settings.cloud_retention_receipt_days),
     )
     result = {}

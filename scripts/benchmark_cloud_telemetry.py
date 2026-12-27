@@ -1,4 +1,4 @@
-"""Compare Phase 5 and Phase 6 using synthetic device workloads on loopback only.
+"""Compare Cloud telemetry versions using synthetic loopback-only workloads.
 
 Run against a fresh, dedicated isolated Cloud Mode API/DB. For the baseline,
 set PYTHONPATH to the Phase 5 checkout's backend and pass --variant baseline.
@@ -19,17 +19,18 @@ from uuid import uuid4
 
 import httpx
 import psutil
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect, select, text
 
 from app.config import get_settings
 from app.database import SessionLocal
-from app.models import AgentCredential, CloudAgentReport, Computer, Diagnostic, Laboratory, ResourceSample, StaffLab
+from app.models import (AgentCredential, CloudAgentReport, Computer, Diagnostic, DiagnosticState,
+                        Laboratory, ResourceSample, ResourceSampleBucket, StaffLab)
 from app.models.base import utc_now
 from app.models.constants import DIAGNOSTIC_CHECK_NAMES
 from app.services.cloud_access import create_cloud_staff
 
 SCALES = (2, 10, 50, 100, 500)
-ROUNDS = 3
+ROUNDS = 20
 SOFTWARE_COUNT = 120
 CONCURRENCY = 8
 
@@ -48,13 +49,26 @@ def db_measurement(ids):
         report_count = db.scalar(select(func.count()).select_from(CloudAgentReport).where(CloudAgentReport.computer_id.in_(ids)))
         diag_count = db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id.in_(ids)))
         samples = db.scalar(select(func.count()).select_from(ResourceSample).where(ResourceSample.computer_id.in_(ids)))
+        states = db.scalar(select(func.count()).select_from(DiagnosticState).where(DiagnosticState.computer_id.in_(ids)))
+        buckets = db.scalar(select(func.count()).select_from(ResourceSampleBucket).where(ResourceSampleBucket.computer_id.in_(ids)))
         # pg_column_size(row) captures logical row bytes (not relation/index
         # allocation); whole-database allocated growth is measured separately.
         sizes = {}
-        for table in ("diagnostics", "cloud_agent_reports", "resource_samples", "monitoring_snapshots"):
+        tables = ("diagnostics", "diagnostic_states", "cloud_agent_reports", "resource_samples",
+                  "resource_sample_buckets", "monitoring_snapshots")
+        existing = set(inspect(db.get_bind()).get_table_names())
+        relation_bytes, index_bytes = {}, {}
+        for table in tables:
+            if table not in existing:
+                continue
             sizes[table] = db.scalar(text(f"SELECT coalesce(sum(pg_column_size(t)),0) FROM {table} AS t WHERE computer_id = ANY(:ids)"), {"ids":ids})
-        return {"diagnostics":diag_count,"receipts":report_count,"resource_samples":samples,
-                "logical_bytes":sum(sizes.values()),"row_bytes_by_table":sizes}
+            relation_bytes[table] = db.scalar(text("SELECT pg_relation_size(CAST(:name AS regclass))"), {"name":table})
+            index_bytes[table] = db.scalar(text("SELECT pg_indexes_size(CAST(:name AS regclass))"), {"name":table})
+        return {"diagnostics":diag_count,"diagnostic_states":states,"receipts":report_count,
+                "resource_samples":samples,"resource_buckets":buckets,
+                "logical_bytes":sum(sizes.values()),"row_bytes_by_table":sizes,
+                "relation_bytes_by_table":relation_bytes,"index_bytes_by_table":index_bytes,
+                "index_storage_bytes":sum(index_bytes.values())}
 
 
 def seed(count):
@@ -74,7 +88,7 @@ def seed(count):
 
 
 def payload(round_index, device_index, software):
-    now=utc_now().isoformat()
+    now=(utc_now()-timedelta(minutes=ROUNDS-round_index-1)).isoformat()
     checks=[]
     for name in sorted(DIAGNOSTIC_CHECK_NAMES):
         item={"check_name":name,"check_category":"synthetic","result":"passed","checked_at":now}
@@ -140,7 +154,7 @@ async def run_size(count, variant, origin, context, process):
                 result=await request(path,token,body)
                 if result["accepted"]!=len(checks):
                     raise RuntimeError("Incorrect accepted diagnostic count")
-                if variant=="optimized":
+                if variant in {"optimized", "intelligent"}:
                     inventory_acks[i]=result["inventory_digest"]
                 # Actual replay of one acknowledgement per workload.
                 if round_index==1 and i==0:
@@ -168,8 +182,15 @@ async def run_size(count, variant, origin, context, process):
     cpu_seconds=sum(process.cpu_times()[:2])-cpu_start
     peak_rss=max(peak_rss,process.memory_info().rss)
     measured=db_measurement(ids)
-    if measured["diagnostics"]!=count*ROUNDS*len(DIAGNOSTIC_CHECK_NAMES) or measured["receipts"]!=count*ROUNDS or not replays:
+    if measured["receipts"]!=count*ROUNDS or not replays:
         raise RuntimeError("Diagnostic, receipt or replay invariant failed")
+    if variant == "intelligent":
+        if measured["diagnostic_states"] != count*len(DIAGNOSTIC_CHECK_NAMES) or measured["diagnostics"] > count*ROUNDS*len(DIAGNOSTIC_CHECK_NAMES):
+            raise RuntimeError("Current state or event compression invariant failed")
+        if not count <= measured["resource_buckets"] <= count*ROUNDS or measured["resource_samples"]:
+            raise RuntimeError("Resource aggregation invariant failed")
+    elif measured["diagnostics"] != count*ROUNDS*len(DIAGNOSTIC_CHECK_NAMES):
+        raise RuntimeError("Append-only diagnostic baseline invariant failed")
     return {"agents":count,"rounds":ROUNDS,"checks_per_report":len(DIAGNOSTIC_CHECK_NAMES),
             "requests":request_count,"body_bytes":body_bytes,"ingest_p50_ms":round(percentile(timings,.5),2),
             "ingest_p95_ms":round(percentile(timings,.95),2),"ingest_wall_s":round(ingest_wall,2),
@@ -180,7 +201,7 @@ async def run_size(count, variant, origin, context, process):
 
 async def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("--variant",choices=("baseline","optimized"),required=True)
+    parser.add_argument("--variant",choices=("baseline","optimized","intelligent"),required=True)
     parser.add_argument("--api-pid",type=int,required=True)
     parser.add_argument("--ca",required=True)
     parser.add_argument("--output",required=True)

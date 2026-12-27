@@ -52,15 +52,24 @@ function ResourceHistory({ samples }) {
     <div className="monitoring-history__heading"><h3>Resource utilization history</h3><span>Recorded observations · up to 24 hours</span></div>
     <svg ref={chart} viewBox={`0 0 ${width} 137`} role="img" aria-label="CPU and RAM utilization over time, from recorded agent observations">
       {[0, 50, 100].map(n => <g key={n}><line x1="36" x2={width - 16} y1={y(n)} y2={y(n)} className="monitoring-history__grid" /><text x="30" y={y(n) + 4} textAnchor="end">{n}%</text></g>)}
+      {['cpu_percent', 'ram_percent'].map(key => points.filter(row => isPercent(row[`${key.replace('_percent', '')}_min`]) && isPercent(row[`${key.replace('_percent', '')}_max`]) && row[`${key.replace('_percent', '')}_min`] !== row[`${key.replace('_percent', '')}_max`]).map((row, i) => {
+        const metric = key.replace('_percent', '')
+        return <line key={`${key}-range-${i}`} x1={x(row.time)} x2={x(row.time)} y1={y(row[`${metric}_min`])} y2={y(row[`${metric}_max`])} className={`monitoring-history__range monitoring-history__${key}`} />
+      }))}
       {['cpu_percent', 'ram_percent'].map(key => segments(key).map((segment, i) => segment.length === 1
         ? <circle key={key + i} cx={segment[0][0]} cy={segment[0][1]} r="3" className={`monitoring-history__${key}`} />
         : <polyline key={key + i} points={segment.map(pair => pair.join(',')).join(' ')} className={`monitoring-history__${key}`} />))}
+      {['cpu_average', 'ram_average'].map(key => segments(key).filter(segment => segment.length > 1).map((segment, i) =>
+        <polyline key={`${key}-${i}`} points={segment.map(pair => pair.join(',')).join(' ')} className={`monitoring-history__average monitoring-history__${key}`} />))}
       <text x="36" y="132">{new Date(start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</text>
       {end !== start && <text x={width - 16} y="132" textAnchor="end">{new Date(end).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</text>}
     </svg>
-    <div className="monitoring-history__legend"><span>CPU</span><span>RAM</span></div>
-    <details><summary>View recorded values</summary><div className="monitoring-history__table"><table><thead><tr><th>Recorded</th><th>CPU</th><th>RAM</th></tr></thead>
-      <tbody>{points.map((row, i) => <tr key={row.checked_at + i}><td>{new Date(row.time).toLocaleString()}</td><td>{formatPercent(row.cpu_percent)}</td><td>{formatPercent(row.ram_percent)}</td></tr>)}</tbody>
+    <div className="monitoring-history__legend"><span>CPU · RAM latest and average</span><span>Vertical marks show bucket minimum and maximum</span></div>
+    <details><summary>View recorded values and bucket ranges</summary><div className="monitoring-history__table"><table><thead><tr><th>Recorded</th><th>CPU latest · min/avg/max</th><th>RAM latest · min/avg/max</th><th>Storage latest · min/avg/max</th><th>Battery latest · min/avg/max</th><th>Samples</th></tr></thead>
+      <tbody>{points.map((row, i) => {
+        const values = key => `${formatPercent(row[key])} · ${formatPercent(row[`${key.replace('_percent', '')}_min`])} / ${formatPercent(row[`${key.replace('_percent', '')}_average`])} / ${formatPercent(row[`${key.replace('_percent', '')}_max`])}`
+        return <tr key={row.checked_at + i}><td>{new Date(row.time).toLocaleString()}</td><td>{values('cpu_percent')}</td><td>{values('ram_percent')}</td><td>{values('storage_percent')}</td><td>{values('battery_percent')}</td><td>{row.sample_count ?? 1}</td></tr>
+      })}</tbody>
     </table></div></details>
   </section>
 }

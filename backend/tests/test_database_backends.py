@@ -97,7 +97,7 @@ def test_migration_head_schema_and_trigger_catalog(db_engine):
     with db_engine.connect() as connection:
         inspector = inspect(connection)
         assert set(inspector.get_table_names()) == set(Base.metadata.tables) | {"alembic_version"}
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0004_cloud_telemetry"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0005_intelligent_storage"
         statement = ("SELECT name FROM sqlite_master WHERE type='trigger'" if db_engine.dialect.name == "sqlite"
                      else "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal")
         assert set(connection.scalars(text(statement))) == {rule[0] for rule in RULES}
@@ -119,6 +119,55 @@ def test_migration_head_schema_and_trigger_catalog(db_engine):
             assert connection.scalar(text("SHOW transaction_isolation")) == "read committed"
     initialize_database(db_engine)
     assert check_database_connection(db_engine)
+
+
+def test_phase_0005_backfills_current_state_without_removing_history(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+    from pathlib import Path
+    from app.models import DiagnosticState, ResourceSample
+    from app.models.base import utc_now
+
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'phase-0005.db'}")
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "app" / "db_migrations"))
+    try:
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "0004_cloud_telemetry")
+        when = utc_now() - timedelta(minutes=3)
+        with Session(engine) as db, db.begin():
+            lab = Laboratory(lab_code="MIGRATION", name="Migration fixture", location="Disposable")
+            db.add(lab); db.flush()
+            computer = Computer(lab_id=lab.id, pc_code="MIGRATION-01")
+            db.add(computer); db.flush()
+            db.add_all([
+                Diagnostic(computer_id=computer.id, check_name="mysql_service_running", check_category="database",
+                           result="passed", data_source="agent", checked_at=when, received_at=when),
+                Diagnostic(computer_id=computer.id, check_name="mysql_service_running", check_category="database",
+                           result="failed", data_source="agent", checked_at=when + timedelta(minutes=1),
+                           received_at=when + timedelta(minutes=1)),
+                ResourceSample(computer_id=computer.id, checked_at=when, cpu_percent=91, ram_percent=55),
+            ])
+            computer_id = computer.id
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+        with Session(engine) as db:
+            history = db.scalars(select(Diagnostic).where(Diagnostic.computer_id == computer_id)
+                                 .order_by(Diagnostic.checked_at)).all()
+            state = db.scalar(select(DiagnosticState).where(DiagnosticState.computer_id == computer_id))
+            assert len(history) == 2 and [row.result for row in history] == ["passed", "failed"]
+            assert state.result == "failed" and state.observation_count == 1
+            assert state.first_observed_at == when and state.last_observed_at == when + timedelta(minutes=1)
+            assert db.scalar(select(func.count()).select_from(ResourceSample).where(
+                ResourceSample.computer_id == computer_id)) == 1
+        with engine.connect() as connection:
+            indexes = {row["name"] for row in inspect(connection).get_indexes("diagnostics")}
+            assert "ix_diagnostics_agent_latest" not in indexes
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0005_intelligent_storage"
+    finally:
+        engine.dispose()
 
 
 def test_json_binary_utc_analytics_and_repeated_seed(db_engine, records):
@@ -277,7 +326,10 @@ def test_legacy_sqlite_adoption_preserves_records_and_credentials(tmp_path):
         # Represent an existing unversioned installation, as before Phase 3.
         with engine.begin() as connection:
             connection.exec_driver_sql("DROP TABLE alembic_version")
-            connection.exec_driver_sql("DROP INDEX ix_diagnostics_agent_latest")
+            connection.exec_driver_sql("DROP INDEX IF EXISTS ix_diagnostics_agent_latest")
+            connection.exec_driver_sql("DROP TABLE diagnostic_states")
+            connection.exec_driver_sql("DROP TABLE resource_sample_buckets")
+            connection.exec_driver_sql("ALTER TABLE monitoring_snapshots DROP COLUMN telemetry_digest")
             connection.exec_driver_sql("ALTER TABLE monitoring_snapshots DROP COLUMN software_payload")
             connection.exec_driver_sql("ALTER TABLE monitoring_snapshots DROP COLUMN software_digest")
             for table in ("cloud_staff_identities", "cloud_student_grants", "cloud_rate_buckets", "cloud_agent_reports"):

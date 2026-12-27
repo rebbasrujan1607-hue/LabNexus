@@ -24,7 +24,7 @@ from sqlalchemy import delete, func, select, update
 from app.config import get_settings
 from app.database import SessionLocal, initialize_database
 from app.models import (AgentCredential, AgentEnrollment, CloudAgentReport, CloudRateBucket,
-                        Computer, Diagnostic, Laboratory, StaffLab)
+                        Computer, Diagnostic, DiagnosticState, Laboratory, ResourceSampleBucket, StaffLab)
 from app.models.base import utc_now
 from app.services.cloud_access import create_cloud_staff, provision_initial_admin
 
@@ -86,7 +86,7 @@ def signed(role="assistant"):
 
 
 def package(response):
-    assert response.status_code in (200,201), response.status_code
+    assert response.status_code in (200,201), (response.status_code, response.text)
     assert "no-store" in response.headers["cache-control"]
     with ZipFile(BytesIO(response.content)) as z:
         names = z.namelist()
@@ -214,6 +214,49 @@ def test_concurrent_enrollment_and_idempotent_report(labs):
         assert db.scalar(select(func.count()).select_from(CloudAgentReport).where(CloudAgentReport.computer_id==pc))==1
 
 
+def test_diagnostic_state_deduplication_recurrence_and_sustained_fault(labs):
+    from app.services.common_faults import sustained_state_condition
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    base=utc_now()-timedelta(minutes=13)
+    def send(at, cpu_result="warning", cpu_value=90):
+        data=report()
+        for item in data["diagnostics"]:
+            item["checked_at"]=at.isoformat()
+        data["diagnostics"][0].update(result=cpu_result, measured_value=cpu_value,
+                                      metric_data={"utilization_percent":cpu_value,"warning_threshold":85})
+        result=post("diagnostics",token,data)
+        assert result.status_code==200, result.status_code
+    for minute in range(6):
+        send(base+timedelta(minutes=minute))
+    with SessionLocal() as db:
+        events=db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==pc))
+        cpu=db.scalar(select(DiagnosticState).where(DiagnosticState.computer_id==pc,
+                                                    DiagnosticState.check_name=="cpu_usage"))
+        assert events==2
+        assert cpu.observation_count==6 and cpu.state_started_at==base
+        assert cpu.last_observed_at==base+timedelta(minutes=5)
+        assert sustained_state_condition(cpu,90,utc_now(),settings) == base
+    send(base+timedelta(minutes=6),"failed",94)
+    send(base+timedelta(minutes=7),"passed",30)
+    send(base+timedelta(minutes=8),"failed",96)
+    for minute in range(9,14):
+        send(base+timedelta(minutes=minute),"failed",96)
+    with SessionLocal.begin() as db:
+        cpu=db.scalar(select(DiagnosticState).where(DiagnosticState.computer_id==pc,
+                                                    DiagnosticState.check_name=="cpu_usage"))
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==pc))==5
+        assert cpu.first_observed_at==base and cpu.result=="failed"
+        assert cpu.observation_count==6 and cpu.state_started_at==base+timedelta(minutes=8)
+        assert sustained_state_condition(cpu,90,utc_now(),settings)==base+timedelta(minutes=8)
+        cpu.last_event_at=utc_now()-timedelta(days=2)
+        before=db.scalar(select(func.count()).select_from(Diagnostic).where(
+            Diagnostic.computer_id==pc,Diagnostic.check_name=="cpu_usage"))
+    send(base+timedelta(minutes=12),"failed",96)  # Delayed identical data cannot create a checkpoint duplicate.
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(
+            Diagnostic.computer_id==pc,Diagnostic.check_name=="cpu_usage"))==before
+
+
 def test_permissions_rotation_revocation_and_history(labs):
     values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
     assert heartbeat(token).status_code==200
@@ -269,9 +312,14 @@ def test_privacy_icons_and_staleness(labs):
         assert c.get(f"/api/monitoring/icons/{pc}/{digest}").status_code==404
     with SessionLocal.begin() as db:
         db.execute(update(Computer).where(Computer.id==pc).values(last_seen_at=utc_now()-timedelta(days=1)))
-        # Diagnostics are append-only; add a separate older supported observation.
-        db.add(Diagnostic(computer_id=pc, check_name="disk_space", check_category="hardware", result="unsupported",
-                          data_source="agent", is_demo=False, checked_at=utc_now()-timedelta(hours=2)))
+    assert heartbeat(token,True,True,True).status_code==200
+    stale=report()
+    stale["extended_monitoring_enabled"]=True
+    stale["diagnostics"].append({"check_name":"disk_space","check_category":"hardware","result":"unsupported",
+                                 "checked_at":(utc_now()-timedelta(hours=2)).isoformat()})
+    assert post("diagnostics",token,stale).status_code==200
+    with SessionLocal.begin() as db:
+        db.execute(update(Computer).where(Computer.id==pc).values(last_seen_at=utc_now()-timedelta(days=1)))
     with signed("faculty") as c:
         device=next(row for row in c.get(f"/api/monitoring/status?computer_id={pc}").json()["items"] if row["computer_id"]==pc)
         assert device["connection_status"]=="offline"
@@ -378,7 +426,7 @@ def test_combined_inventory_delta_and_legacy_interoperation(labs):
     assert duplicate.status_code==200 and duplicate.json()["received_at"]==r.json()["received_at"]
     with SessionLocal() as db:
         assert db.get(Computer,pc).last_seen_at==before
-        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==pc))==4
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==pc))==2
     with signed("faculty") as c:
         device=c.get(f"/api/monitoring/status?computer_id={pc}").json()["items"][0]
         assert device["advanced"]["data"]["software"][0]["name"]=="Synthetic Desktop"
@@ -431,6 +479,37 @@ def test_combined_concurrent_replay_preserves_history(labs):
         assert db.scalar(select(func.count()).select_from(CloudAgentReport).where(CloudAgentReport.computer_id==pc))==1
 
 
+def test_concurrent_distinct_reports_merge_resource_bucket_idempotently(labs):
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    now=utc_now()
+    bucket_start=now.replace(second=0,microsecond=0)-timedelta(minutes=now.minute%5)
+    reports=[]
+    for offset,value in enumerate((70,80,90,100)):
+        body=_combined(values)
+        checked_at=(bucket_start+timedelta(seconds=offset+1)).isoformat()
+        for item in body["diagnostics"]:
+            item["checked_at"]=checked_at
+        body["diagnostics"][0].update(
+            result="passed" if value==70 else "failed" if value==100 else "warning",
+            measured_value=value,metric_data={"utilization_percent":value,"warning_threshold":85})
+        reports.append(body)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses=list(pool.map(lambda body:post("report",token,body),reports))
+    assert all(response.status_code==200 for response in responses), [response.status_code for response in responses]
+    assert post("report",token,reports[-1]).status_code==200
+    with SessionLocal() as db:
+        state=db.scalar(select(DiagnosticState).where(DiagnosticState.computer_id==pc,
+                                                      DiagnosticState.check_name=="cpu_usage"))
+        bucket=db.scalar(select(ResourceSampleBucket).where(ResourceSampleBucket.computer_id==pc))
+        assert state.last_observed_at==bucket_start+timedelta(seconds=4) and state.measured_value==100
+        assert bucket.sample_count==4
+        assert (bucket.cpu_percent,bucket.cpu_min,bucket.cpu_max,bucket.cpu_average)==(100,70,100,85)
+        assert db.scalar(select(func.count()).select_from(CloudAgentReport).where(
+            CloudAgentReport.computer_id==pc))==4
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(
+            Diagnostic.computer_id==pc,Diagnostic.check_name=="cpu_usage"))==4
+
+
 def test_cloud_resource_history_is_not_deleted(labs):
     from app.models import ResourceSample
     values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
@@ -438,7 +517,64 @@ def test_cloud_resource_history_is_not_deleted(labs):
         db.add(ResourceSample(computer_id=pc,checked_at=utc_now()-timedelta(days=30),cpu_percent=19))
     assert post("report",token,_combined(values)).status_code==200
     with SessionLocal() as db:
-        assert db.scalar(select(func.count()).select_from(ResourceSample).where(ResourceSample.computer_id==pc))==2
+        assert db.scalar(select(func.count()).select_from(ResourceSample).where(ResourceSample.computer_id==pc))==1
+        assert db.scalar(select(func.count()).select_from(ResourceSampleBucket).where(
+            ResourceSampleBucket.computer_id==pc))==1
+
+
+def test_cloud_resource_buckets_keep_latest_extrema_average_and_battery(labs):
+    from app.services.monitoring_telemetry import inventory_digest
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    assert heartbeat(token,True).status_code==200
+    telemetry=_inventory()
+    telemetry["battery"]={"state":"available","percent":50,"plugged":False,"charging":False}
+    digest=inventory_digest(telemetry["software"])
+    now=utc_now().replace(second=0,microsecond=0)
+    base=now-timedelta(minutes=now.minute%5)+timedelta(seconds=5)
+    for offset,(cpu,ram,storage,battery) in enumerate(((60,40,70,50),(100,45,90,49),(70,50,80,51),(80,55,75,48))):
+        at=base+timedelta(minutes=offset)
+        data=_combined(values,telemetry,digest,True)
+        for item in data["diagnostics"]:
+            item["checked_at"]=at.isoformat()
+        data["diagnostics"][0].update(result="failed" if cpu==100 else "warning",measured_value=cpu,
+            metric_data={"utilization_percent":cpu,"warning_threshold":85})
+        data["diagnostics"][1].update(result="passed",measured_value=ram)
+        data["diagnostics"].append({"check_name":"disk_space","check_category":"resource","result":"warning",
+            "measured_value":storage,"checked_at":at.isoformat(),
+            "metric_data":{"utilization_percent":storage,"scope":"root_volume","total_bytes":1000,
+                           "used_bytes":storage*10,"free_bytes":8*1024**3}})
+        data["telemetry"]["battery"]["percent"]=battery
+        response=post("report",token,data)
+        assert response.status_code==200, response.status_code
+        last=data
+    assert post("report",token,last).status_code==200  # Idempotent replay adds no sample.
+    with SessionLocal() as db:
+        rows=db.scalars(select(ResourceSampleBucket).where(ResourceSampleBucket.computer_id==pc)).all()
+        assert len(rows)==1
+        bucket=rows[0]
+        assert bucket.sample_count==4
+        assert (bucket.cpu_percent,bucket.cpu_min,bucket.cpu_max,bucket.cpu_average)==(80,60,100,77.5)
+        assert (bucket.ram_percent,bucket.ram_min,bucket.ram_max,bucket.ram_average)==(55,40,55,47.5)
+        assert (bucket.storage_percent,bucket.storage_min,bucket.storage_max,bucket.storage_average)==(75,70,90,78.75)
+        assert (bucket.battery_percent,bucket.battery_min,bucket.battery_max,bucket.battery_average)==(48,48,51,49.5)
+    with signed("faculty") as c:
+        device=c.get(f"/api/monitoring/status?computer_id={pc}").json()["items"][0]
+        assert device["diagnostics"]
+        assert len(device["resource_history"])==1
+        assert device["resource_history"][0]["cpu_percent"]==80
+        assert device["resource_history"][0]["cpu_min"]==60
+        assert device["resource_history"][0]["cpu_max"]==100
+        assert device["advanced"]["data"]["battery"]["percent"]==48
+    assert heartbeat(token).status_code==200
+    with signed("faculty") as c:
+        device=c.get(f"/api/monitoring/status?computer_id={pc}").json()["items"][0]
+        assert device["advanced"] is None and device["resource_history"][0]["cpu_percent"]==80
+        assert device["resource_history"][0]["battery_percent"] is None
+    with SessionLocal() as db:
+        # Consent withdrawal redacts optional battery telemetry from reads while
+        # retaining accepted historical measurements in the non-destructive store.
+        bucket=db.scalar(select(ResourceSampleBucket).where(ResourceSampleBucket.computer_id==pc))
+        assert bucket.battery_percent==48
 
 
 def test_combined_icon_consent(labs):
@@ -490,7 +626,7 @@ def test_real_combined_agent_reconnect_and_delta(labs,tmp_path,monkeypatch):
     monkeypatch.setattr(agent,"_post",original)
     assert agent.send_cloud_report(info,report()["diagnostics"],telemetry)["accepted"]==2
     with SessionLocal() as db:
-        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==values["expected_computer_id"]))==4
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==values["expected_computer_id"]))==2
 
 
 def test_retention_assessment_is_read_only(labs):

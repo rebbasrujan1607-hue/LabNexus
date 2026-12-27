@@ -22,7 +22,8 @@ from app.services.monitoring_icons import owned_hashes, save_icons
 from pydantic import ValidationError
 from app.schemas.monitoring import AgentEnrollmentRequest, DiagnosticBatchRequest, DeviceDeletionRequest, DeviceRevocationRequest, EligibleMonitoringComputerPage, HeartbeatRequest, MonitoringDeviceProvisionRequest, MonitoringDeviceUpdateRequest, MonitoringOperatorLabPage, MonitoringSessionCreate, MonitoringSessionStatus, MonitoringStatusResponse, RegisteredMonitoringDirectory
 from app.services.agent_setup import build_agent_setup_package
-from app.services.monitoring_telemetry import inventory_digest, snapshot_data, store_telemetry, telemetry_view
+from app.services.monitoring_telemetry import (inventory_digest, snapshot_data, store_cloud_diagnostics,
+    store_telemetry, telemetry_view)
 from app.services.monitoring import lock_cloud_computer, MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, cloud_directory_credentials, latest_cloud_diagnostics, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
 
 router = APIRouter(tags=["monitoring pilot"])
@@ -662,19 +663,23 @@ def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=Non
         checked = item.checked_at
         if checked.tzinfo is None or checked > now + timedelta(minutes=5) or checked < cutoff:
             raise HTTPException(status_code=422, detail={"code": "invalid_check_time", "message": "Diagnostic timestamps must be timezone-aware and within the previous 24 hours."})
-        db.add(Diagnostic(
-            computer_id=credential.computer_id,
-            check_name=item.check_name,
-            check_category=item.check_category,
-            result=item.result,
-            measured_value=item.measured_value,
-            metric_data=item.metric_data.model_dump(exclude_none=True) if item.metric_data else None,
-            details=item.details,
-            data_source="agent",
-            is_demo=False,
-            checked_at=checked,
-            received_at=now,
-        ))
+    if cloud:
+        store_cloud_diagnostics(db, credential.computer_id, payload.diagnostics, now, get_settings())
+    else:
+        for item in payload.diagnostics:
+            db.add(Diagnostic(
+                computer_id=credential.computer_id,
+                check_name=item.check_name,
+                check_category=item.check_category,
+                result=item.result,
+                measured_value=item.measured_value,
+                metric_data=item.metric_data.model_dump(exclude_none=True) if item.metric_data else None,
+                details=item.details,
+                data_source="agent",
+                is_demo=False,
+                checked_at=item.checked_at,
+                received_at=now,
+            ))
     if cloud:
         db.add(CloudAgentReport(computer_id=credential.computer_id, report_id=report_id,
                                payload_hash=fingerprint, received_at=now))
@@ -795,6 +800,9 @@ def monitoring_status(
             extended_state = ("enabled" if cloud_credential.extended_consent else "disabled") if cloud_credential and computer.last_seen_at else "unknown"
             if not cloud_credential or not cloud_credential.extended_consent:
                 advanced = None
+                resource_history = [{**sample, "battery_percent": None, "battery_min": None,
+                                     "battery_max": None, "battery_average": None}
+                                    for sample in resource_history]
             elif advanced and not cloud_credential.icons_consent:
                 data = dict(advanced["data"])
                 for group in ("software", "activity"):

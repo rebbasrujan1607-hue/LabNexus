@@ -215,6 +215,12 @@ Existing maintenance users and records remain in place.
 
 The additive `monitoring_snapshots` table stores the latest opt-in inventory and activity payload per real enrolled computer. `resource_samples` stores bounded, timestamped CPU and RAM observations with a unique computer/timestamp pair. Both reference `computers`; neither replaces the append-only `diagnostics` history. Resource samples older than 24 hours or beyond the latest 1,440 per device are pruned on ingestion. The monitoring API returns at most 120 recorded samples for a selected device.
 
+Cloud Mode adds `diagnostic_states` and `resource_sample_buckets` in migration `0005_intelligent_storage`. `diagnostic_states` keeps one latest row per real device/check, with first/current-state/last-observed timestamps and observation count. Existing `diagnostics` events remain append-only and are backfilled into current state without changing or deleting any event. New Cloud events are recorded for meaningful changes, fault recurrence/recovery, observation gaps and checkpoints. Current-state reads serve the Cloud dashboard and sustained-fault grouping.
+
+Cloud resource observations are aggregated into five-minute buckets by default. Each bucket keeps latest, minimum, maximum, average and count for CPU, RAM, storage and battery. `CLOUD_RESOURCE_BUCKET_SECONDS` changes the bucket width without changing collection frequency. The old raw `resource_samples` table and historical rows are preserved; Local Mode retains its existing raw-sample behavior. Cloud history reads still enforce extended-monitoring consent.
+
+`CLOUD_DIAGNOSTIC_CHECKPOINT_HOURS` sets the unchanged-state history checkpoint interval. Optional `CLOUD_RETENTION_DIAGNOSTIC_DAYS`, `CLOUD_RETENTION_RESOURCE_DAYS` and `CLOUD_RETENTION_RECEIPT_DAYS` only set ages for a read-only assessment. They do not delete or archive records. Student complaints, faults, repairs, verified knowledge, staff records, credentials and audit history are outside this telemetry optimization.
+
 `monitoring_icons` stores validated, metadata-free 64×64 PNGs keyed by
 SHA-256. `computer_icons` grants access through a composite computer/hash
 primary key and foreign keys to the computer and icon. The tables are added

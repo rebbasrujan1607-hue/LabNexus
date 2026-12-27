@@ -9,7 +9,7 @@ import time
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.models import AgentCredential, Complaint, Computer, Diagnostic, Fault, Laboratory, ResourceSample
+from app.models import AgentCredential, Complaint, Computer, Diagnostic, DiagnosticState, Fault, Laboratory, ResourceSample
 from app.models.base import utc_now
 from app.services.troubleshooting_scenarios import BY_ID, classify, detect_application
 
@@ -167,6 +167,33 @@ def diagnostic_condition(rows, check, now, settings):
     return active
 
 
+def diagnostic_state_condition(state, check, now, settings):
+    """Evaluate Cloud Mode's compact current state without losing sustained duration."""
+    if (now - state.last_observed_at).total_seconds() > settings.monitoring_diagnostic_stale_seconds:
+        return None
+    if check == "disk_space":
+        metric = state.metric_data or {}
+        free = metric.get("free_bytes")
+        if metric.get("scope") != "root_volume" or not isinstance(free, (int, float)) or free < 0:
+            return None
+        low = free < settings.common_fault_storage_free_gib * 1024**3
+        if (low and state.observation_count >= 3 and
+                (state.last_observed_at - state.state_started_at).total_seconds() >= settings.common_fault_sustain_seconds):
+            return state
+        return None
+    return state if state.result == "failed" else None
+
+
+def sustained_state_condition(state, threshold, now, settings):
+    if (state is None or state.measured_value is None
+            or now - state.last_observed_at > timedelta(seconds=settings.monitoring_diagnostic_stale_seconds)
+            or state.measured_value < threshold or state.observation_count < 3):
+        return None
+    if (state.last_observed_at - state.state_started_at).total_seconds() < settings.common_fault_sustain_seconds:
+        return None
+    return state.state_started_at
+
+
 def common_fault_view(db, lab_ids, *, monitoring_access=False, now=None, lab_id=None, search="", category=None,
                       record_scope="all"):
     settings = get_settings()
@@ -210,34 +237,61 @@ def common_fault_view(db, lab_ids, *, monitoring_access=False, now=None, lab_id=
         horizon = max(settings.monitoring_diagnostic_stale_seconds,
                       settings.common_fault_sustain_seconds + settings.common_fault_recovery_seconds
                       + 2 * settings.common_fault_sample_gap_seconds)
-        checks = db.scalars(select(Diagnostic).where(
-            Diagnostic.computer_id.in_(real_ids), Diagnostic.data_source == "agent",
-            Diagnostic.is_demo.is_(False), Diagnostic.check_name.in_(
-                ["disk_space", "mysql_service_running", "mysql_connection", "network_connected"]),
-            Diagnostic.checked_at >= now - timedelta(seconds=horizon), Diagnostic.checked_at <= now,
-            Diagnostic.received_at <= now).order_by(Diagnostic.computer_id, Diagnostic.check_name,
-                                                    Diagnostic.checked_at, Diagnostic.id))
-        for (_, check), rows in groupby(checks, key=lambda row: (row.computer_id, row.check_name)):
-            row = diagnostic_condition(rows, check, now, settings)
-            if row is not None:
-                key, title, cat = _DIAGNOSTIC[check]
-                add(row.computer_id, key, title, cat, "monitoring", row.id, row.checked_at,
-                    "Authenticated agent evidence; sustained normal checks are needed to clear this condition. Cause is unknown.", row.result)
-        # Bounded history: existing resource retention is 24 hours.
-        samples = db.execute(select(ResourceSample.computer_id, ResourceSample.checked_at,
-                                    ResourceSample.cpu_percent, ResourceSample.ram_percent).where(
-                ResourceSample.computer_id.in_(real_ids), ResourceSample.checked_at >= now - timedelta(hours=24),
-                ResourceSample.checked_at <= now).order_by(ResourceSample.computer_id, ResourceSample.checked_at)
-                .execution_options(yield_per=1000))
-        for cid, rows in groupby(samples, key=lambda row: row.computer_id):
-            rows = list(rows)
-            for field, threshold, key, title in (
-                ("cpu_percent", settings.common_fault_cpu_percent, "resource_cpu", "High CPU utilization"),
-                ("ram_percent", settings.common_fault_ram_percent, "resource_ram", "High RAM utilization")):
-                onset = sustained_condition([(r.checked_at, getattr(r, field)) for r in rows], field, threshold, now, settings)
+        if settings.is_cloud_runtime:
+            states = db.scalars(select(DiagnosticState).where(
+                DiagnosticState.computer_id.in_(real_ids), DiagnosticState.data_source == "agent",
+                DiagnosticState.is_demo.is_(False), DiagnosticState.check_name.in_(
+                    ["disk_space", "mysql_service_running", "mysql_connection", "network_connected"]),
+                DiagnosticState.last_observed_at >= now - timedelta(seconds=horizon),
+                DiagnosticState.last_observed_at <= now,
+            ).order_by(DiagnosticState.computer_id, DiagnosticState.check_name))
+            for row in states:
+                check = row.check_name
+                if diagnostic_state_condition(row, check, now, settings) is not None:
+                    key, title, cat = _DIAGNOSTIC[check]
+                    add(row.computer_id, key, title, cat, "monitoring", row.id, row.last_observed_at,
+                        "Authenticated agent evidence; sustained normal checks are needed to clear this condition. Cause is unknown.", row.result)
+            resource_states = db.scalars(select(DiagnosticState).where(
+                DiagnosticState.computer_id.in_(real_ids), DiagnosticState.data_source == "agent",
+                DiagnosticState.is_demo.is_(False), DiagnosticState.check_name.in_(["cpu_usage", "ram_usage"]),
+            ))
+            for state in resource_states:
+                key, title = (("resource_cpu", "High CPU utilization") if state.check_name == "cpu_usage"
+                              else ("resource_ram", "High RAM utilization"))
+                threshold = settings.common_fault_cpu_percent if state.check_name == "cpu_usage" else settings.common_fault_ram_percent
+                onset = sustained_state_condition(state, threshold, now, settings)
                 if onset:
-                    add(cid, key, title, "resource", "monitoring", None, onset,
-                        "Repeated authenticated resource samples exceeded the configured threshold.", "active")
+                    add(state.computer_id, key, title, "resource", "monitoring", state.id, onset,
+                        "Repeated authenticated resource observations exceeded the configured threshold.", "active")
+        else:
+            checks = db.scalars(select(Diagnostic).where(
+                Diagnostic.computer_id.in_(real_ids), Diagnostic.data_source == "agent",
+                Diagnostic.is_demo.is_(False), Diagnostic.check_name.in_(
+                    ["disk_space", "mysql_service_running", "mysql_connection", "network_connected"]),
+                Diagnostic.checked_at >= now - timedelta(seconds=horizon), Diagnostic.checked_at <= now,
+                Diagnostic.received_at <= now).order_by(Diagnostic.computer_id, Diagnostic.check_name,
+                                                        Diagnostic.checked_at, Diagnostic.id))
+            for (_, check), rows in groupby(checks, key=lambda row: (row.computer_id, row.check_name)):
+                row = diagnostic_condition(rows, check, now, settings)
+                if row is not None:
+                    key, title, cat = _DIAGNOSTIC[check]
+                    add(row.computer_id, key, title, cat, "monitoring", row.id, row.checked_at,
+                        "Authenticated agent evidence; sustained normal checks are needed to clear this condition. Cause is unknown.", row.result)
+            # Local Mode keeps its existing bounded, high-resolution samples.
+            samples = db.execute(select(ResourceSample.computer_id, ResourceSample.checked_at,
+                                        ResourceSample.cpu_percent, ResourceSample.ram_percent).where(
+                    ResourceSample.computer_id.in_(real_ids), ResourceSample.checked_at >= now - timedelta(hours=24),
+                    ResourceSample.checked_at <= now).order_by(ResourceSample.computer_id, ResourceSample.checked_at)
+                    .execution_options(yield_per=1000))
+            for cid, rows in groupby(samples, key=lambda row: row.computer_id):
+                rows = list(rows)
+                for field, threshold, key, title in (
+                    ("cpu_percent", settings.common_fault_cpu_percent, "resource_cpu", "High CPU utilization"),
+                    ("ram_percent", settings.common_fault_ram_percent, "resource_ram", "High RAM utilization")):
+                    onset = sustained_condition([(r.checked_at, getattr(r, field)) for r in rows], field, threshold, now, settings)
+                    if onset:
+                        add(cid, key, title, "resource", "monitoring", None, onset,
+                            "Repeated authenticated resource samples exceeded the configured threshold.", "active")
         # A missed heartbeat is a connectivity condition, never proof of device failure.
         if settings.monitoring_lan_enabled and time.monotonic() - _STARTED >= settings.common_fault_startup_grace_seconds:
             for cid in real_ids:

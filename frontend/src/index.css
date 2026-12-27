@@ -500,6 +500,10 @@ circle.monitoring-history__cpu_percent { fill: #7957e8; }
 circle.monitoring-history__ram_percent { fill: #168b83; }
 .monitoring-history__cpu_percent { stroke: #7957e8; }
 .monitoring-history__ram_percent { stroke: #168b83; }
+.monitoring-history__range { stroke-width: 5; stroke-linecap: round; opacity: .28; }
+.monitoring-history__average { fill: none; stroke-dasharray: 3 4; stroke-width: 1.5; opacity: .8; }
+.monitoring-history__cpu_average { stroke: #7957e8; }
+.monitoring-history__ram_average { stroke: #168b83; }
 .monitoring-history__legend { display: flex; gap: 16px; font-size: var(--type-body); color: #596780; }
 .monitoring-history__legend span::before { content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 50%; background: #7957e8; }
 .monitoring-history__legend span + span::before { background: #168b83; }

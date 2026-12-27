@@ -448,12 +448,14 @@ def test_database_initialization_adds_session_table_to_existing_schema_without_l
     # Simulate the original unversioned schema, not a partially downgraded
     # current metadata schema with cloud-only tables and columns already added.
     legacy_tables = [table for table in Base.metadata.sorted_tables
-                     if table.name != MonitoringOperatorSession.__tablename__ and not table.name.startswith("cloud_")]
+                     if table.name not in {MonitoringOperatorSession.__tablename__, "diagnostic_states",
+                                           "resource_sample_buckets"}
+                     and not table.name.startswith("cloud_")]
     Base.metadata.create_all(bind=engine, tables=legacy_tables)
     with engine.begin() as connection:
-        connection.exec_driver_sql("DROP INDEX ix_diagnostics_agent_latest")
         connection.exec_driver_sql("ALTER TABLE monitoring_snapshots DROP COLUMN software_payload")
         connection.exec_driver_sql("ALTER TABLE monitoring_snapshots DROP COLUMN software_digest")
+        connection.exec_driver_sql("ALTER TABLE monitoring_snapshots DROP COLUMN telemetry_digest")
         connection.exec_driver_sql("ALTER TABLE agent_enrollments DROP COLUMN runtime_mode")
         for field in ("runtime_mode", "extended_consent", "icons_consent"):
             connection.exec_driver_sql(f"ALTER TABLE agent_credentials DROP COLUMN {field}")

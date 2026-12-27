@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     # Read horizon only: Phase 6 never expires persistent cloud history.
     cloud_resource_history_hours: int = Field(default=24, ge=1, le=168)
     cloud_resource_history_points: int = Field(default=1440, ge=120, le=10080)
+    # Aggregate incoming observations without changing the agent's collection cadence.
+    cloud_resource_bucket_seconds: int = Field(default=300, ge=60, le=3600)
+    cloud_diagnostic_checkpoint_hours: int = Field(default=24, ge=1, le=720)
     # Optional age thresholds for the read-only retention assessment. None
     # means retain indefinitely; they never authorize DELETE or archival.
     cloud_retention_diagnostic_days: int | None = Field(default=None, ge=1, le=3650)

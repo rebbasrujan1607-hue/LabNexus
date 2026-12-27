@@ -12,7 +12,8 @@ from app.models.repair import Repair
 from app.models.user import User
 from app.models.monitoring_session import MonitoringOperatorSession
 from app.models.agent_enrollment import AgentEnrollment
-from app.models.monitoring_telemetry import AgentMonitoringCapability, CloudAgentReport, MonitoringSnapshot, ResourceSample
+from app.models.monitoring_telemetry import (AgentMonitoringCapability, CloudAgentReport, DiagnosticState,
+    MonitoringSnapshot, ResourceSample, ResourceSampleBucket)
 from app.models.monitoring_icons import ComputerIcon, MonitoringIcon
 
 __all__ = [
@@ -32,6 +33,8 @@ __all__ = [
     "AgentMonitoringCapability",
     "CloudAgentReport",
     "ResourceSample",
+    "DiagnosticState",
+    "ResourceSampleBucket",
     "ComputerIcon", "MonitoringIcon",
 ]
 

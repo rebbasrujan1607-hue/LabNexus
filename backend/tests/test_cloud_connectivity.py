@@ -1,4 +1,6 @@
 """Phase 8B: Render topology simulations and read-only disposable PG checks."""
+import json
+import logging
 import os
 from secrets import token_hex
 from uuid import uuid4
@@ -46,6 +48,136 @@ def test_render_profile_rejects_environment_mismatch(render_environment, monkeyp
     monkeypatch.setenv(key, value)
     with pytest.raises(ValueError, match="Render Free ingress requires"):
         render_settings()
+
+
+def ingress_record(caplog):
+    records = [record for record in caplog.records
+               if record.getMessage().startswith("LabNexus Phase 8B.1 ingress: ")]
+    assert len(records) == 1
+    return json.loads(records[0].getMessage().split(": ", 1)[1])
+
+
+@pytest.mark.parametrize("key", [
+    "RENDER", "RENDER_SERVICE_TYPE", "IS_PULL_REQUEST", "RENDER_CPU_COUNT",
+    "RENDER_EXTERNAL_HOSTNAME", "RENDER_EXTERNAL_URL",
+])
+@pytest.mark.parametrize("value,status", [(None, "missing"), ("", "empty")])
+def test_render_metadata_missing_and_empty(render_environment, monkeypatch, caplog, key, value, status):
+    if value is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="Render Free ingress requires"):
+        render_settings()
+    report = ingress_record(caplog)
+    assert report["matches"] is False
+    assert report["metadata"][key] == status
+    assert {name for name, passed in report["checks"].items() if not passed} == {key}
+
+
+@pytest.mark.parametrize("key,value,status", [
+    ("RENDER", "false", "unexpected:false"),
+    ("RENDER", "TRUE", "malformed_or_undocumented"),
+    ("RENDER_SERVICE_TYPE", "pserv", "unexpected:pserv"),
+    ("RENDER_SERVICE_TYPE", "docker", "malformed_or_undocumented"),
+    ("IS_PULL_REQUEST", "true", "unexpected:true"),
+    ("IS_PULL_REQUEST", "0", "malformed_or_undocumented"),
+    ("RENDER_CPU_COUNT", "1", "unexpected:1"),
+    ("RENDER_CPU_COUNT", "0.5", "unexpected:0.5"),
+    ("RENDER_CPU_COUNT", "0.2", "unexpected_numeric"),
+    ("RENDER_CPU_COUNT", "NaN", "malformed"),
+    ("RENDER_CPU_COUNT", "sNaN", "malformed"),
+    ("RENDER_CPU_COUNT", " 0.1", "malformed"),
+    ("RENDER_CPU_COUNT", "0.1e0", "malformed"),
+    ("RENDER_CPU_COUNT", "0." + "0" * 40 + "1", "malformed"),
+    ("RENDER_EXTERNAL_HOSTNAME", "other.onrender.com", "unexpected"),
+    ("RENDER_EXTERNAL_HOSTNAME", "https://synthetic-pilot.onrender.com", "malformed_or_noncanonical"),
+    ("RENDER_EXTERNAL_URL", "https://other.onrender.com", "unexpected"),
+    ("RENDER_EXTERNAL_URL", "http://synthetic-pilot.onrender.com", "malformed_or_noncanonical"),
+    ("RENDER_EXTERNAL_URL", ORIGIN + "/", "malformed_or_noncanonical"),
+])
+def test_render_metadata_statuses(render_environment, monkeypatch, caplog, key, value, status):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="Render Free ingress requires"):
+        render_settings()
+    report = ingress_record(caplog)
+    assert report["matches"] is False and not report["checks"][key]
+    assert report["metadata"][key] == status
+
+
+@pytest.mark.parametrize("cpu", ["0.1", "0.10"])
+def test_render_metadata_valid_startup(render_environment, monkeypatch, caplog, cpu):
+    monkeypatch.setenv("RENDER_CPU_COUNT", cpu)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        settings = render_settings()
+        # A request-time check uses precisely the same predicates but does
+        # not emit a second report.
+        assert settings.render_free_environment_matches
+    report = ingress_record(caplog)
+    assert report["matches"] is True
+    assert all(report["checks"].values())
+    assert set(report["metadata"]) == set(render_environment)
+    assert set(report["metadata"].values()) == {"match"}
+
+
+def test_render_reports_all_failures_before_other_validation_error(render_environment, monkeypatch, caplog):
+    monkeypatch.delenv("RENDER_CPU_COUNT")
+    monkeypatch.setenv("IS_PULL_REQUEST", "true")
+    with pytest.raises(ValueError, match="cannot be combined with trusted proxy CIDRs"):
+        render_settings(cloud_trusted_proxy_cidrs="192.0.2.10/32",
+                        cors_origins="https://other.onrender.com")
+    report = ingress_record(caplog)
+    assert not report["matches"]
+    assert {name for name, passed in report["checks"].items() if not passed} == {
+        "no_trusted_proxy_cidrs", "matching_cors_origin", "RENDER_CPU_COUNT", "IS_PULL_REQUEST"}
+    assert report["metadata"]["RENDER_CPU_COUNT"] == "missing"
+    assert report["metadata"]["IS_PULL_REQUEST"] == "unexpected:true"
+
+
+@pytest.mark.parametrize("origin,failed_check", [
+    ("https://custom.example.invalid", "canonical_render_hostname"),
+    (ORIGIN + ":443", "canonical_https_origin"),
+])
+def test_render_report_rejects_noncanonical_configured_origin(render_environment, caplog, origin, failed_check):
+    with pytest.raises(ValueError, match="Render Free ingress requires"):
+        render_settings(app_public_base_url=origin, cors_origins=origin)
+    report = ingress_record(caplog)
+    assert not report["matches"] and not report["checks"][failed_check]
+    assert report["checks"]["matching_cors_origin"]
+    assert origin not in caplog.text
+
+
+def test_render_sanitized_diagnostic_never_logs_arbitrary_metadata(render_environment, monkeypatch, caplog):
+    canary = "credential-canary-" + token_hex(12)
+    for key in render_environment:
+        monkeypatch.setenv(key, canary)
+    monkeypatch.setenv("RENDER", canary + "\nINJECTED_LOG_LINE")
+    # These two strings match the provider hostname/URL pattern but still
+    # must not be logged: syntax is not evidence that input is non-sensitive.
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", canary + ".onrender.com")
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://" + canary + ".onrender.com")
+    monkeypatch.setenv("UNRELATED_PRIVATE_TOKEN", canary)
+    with pytest.raises(ValueError, match="Render Free ingress requires") as exc:
+        render_settings(
+            database_url=f"postgresql://synthetic:{canary}@example.invalid/pilot?sslmode=verify-full&sslrootcert=system",
+            cloud_rate_limit_secret=canary,
+        )
+    report = ingress_record(caplog)
+    assert set(report["metadata"]) == set(render_environment)
+    assert not report["matches"]
+    assert report["metadata"]["RENDER_EXTERNAL_HOSTNAME"] == "unexpected"
+    assert report["metadata"]["RENDER_EXTERNAL_URL"] == "unexpected"
+    assert canary not in caplog.text and canary not in str(exc.value)
+    assert "INJECTED_LOG_LINE" not in caplog.text
+    assert "UNRELATED_PRIVATE_TOKEN" not in caplog.text
+    assert "postgresql://" not in caplog.text
+    assert "example.invalid" not in caplog.text
+
+
+def test_ingress_report_not_emitted_without_explicit_opt_in(render_environment, caplog):
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        hosted()
+    assert not any("Phase 8B.1 ingress" in record.getMessage() for record in caplog.records)
 
 
 def test_render_env_markers_alone_never_enable_ingress(render_environment):

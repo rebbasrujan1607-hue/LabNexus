@@ -1,7 +1,9 @@
 """Central application configuration."""
 
 from functools import lru_cache
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+import json
+import logging
 import re
 from ipaddress import ip_address, ip_network, AddressValueError
 import os
@@ -218,6 +220,18 @@ class Settings(BaseSettings):
 
     def _validate_cloud(self) -> None:
         """Require explicit, disjoint isolated and hosted Cloud Mode profiles."""
+        # Emit only the fixed-schema report, before any subsequent validator can
+        # abort startup. Never print Settings, the environment, or raw values.
+        render_checks = None
+        if self.cloud_render_free_ingress:
+            render_checks, metadata = self._render_free_environment_report()
+            matches = all(render_checks.values())
+            logging.getLogger("uvicorn.error").log(
+                logging.INFO if matches else logging.WARNING,
+                "LabNexus Phase 8B.1 ingress: %s",
+                json.dumps({"matches": matches, "checks": render_checks, "metadata": metadata},
+                           sort_keys=True),
+            )
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
@@ -290,7 +304,7 @@ class Settings(BaseSettings):
                 pass
             else:
                 raise ValueError("Hosted Cloud Mode requires a DNS origin, not an IP address.")
-        if self.cloud_render_free_ingress and not self.render_free_environment_matches:
+        if render_checks is not None and not all(render_checks.values()):
             raise ValueError("Render Free ingress requires the explicitly confirmed Free web service and matching canonical Render HTTPS origin.")
         if not self.cloud_rate_limit_secret or len(self.cloud_rate_limit_secret.get_secret_value()) < 32:
             raise ValueError("Cloud Mode requires an independently generated rate-limit secret of at least 32 characters.")
@@ -307,6 +321,87 @@ class Settings(BaseSettings):
     def is_hosted_cloud(self) -> bool:
         return self.is_cloud_runtime and not self.cloud_isolated_test
 
+    def _render_free_environment_report(self) -> tuple[dict[str, bool], dict[str, str]]:
+        """Evaluate the same ingress predicates for startup and request handling.
+
+        Render documents the six fields for all runtimes (including Docker).
+        Only fixed labels and booleans may escape this function: arbitrary
+        environment values, even well-formed hostnames, can contain secrets.
+        """
+        origin = urlsplit(self.app_public_base_url)
+        host = origin.hostname or ""
+        hostname_pattern = r"[a-z0-9][a-z0-9-]*\.onrender\.com"
+
+        def presence(value: str | None) -> str | None:
+            if value is None:
+                return "missing"
+            if value == "":
+                return "empty"
+            return None
+
+        def enum_status(name: str, expected: str, documented: tuple[str, ...]) -> str:
+            value = os.environ.get(name)
+            absent = presence(value)
+            if absent:
+                return absent
+            if value == expected:
+                return "match"
+            # Only explicitly documented constant values may be reported.
+            for option in documented:
+                if value == option:
+                    return f"unexpected:{option}"
+            return "malformed_or_undocumented"
+
+        def origin_status(name: str, expected: str, pattern: str) -> str:
+            value = os.environ.get(name)
+            absent = presence(value)
+            if absent:
+                return absent
+            if not re.fullmatch(pattern, value):
+                return "malformed_or_noncanonical"
+            return "match" if value == expected else "unexpected"
+
+        cpu = os.environ.get("RENDER_CPU_COUNT")
+        cpu_status = presence(cpu)
+        if cpu_status is None:
+            # Render describes decimal string CPU counts. Do not accept NaN,
+            # signs, whitespace, scientific notation or arbitrarily long input.
+            if len(cpu) > 32 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cpu):
+                cpu_status = "malformed"
+            else:
+                allocation = Decimal(cpu)
+                cpu_status = "unexpected_numeric"
+                if allocation == Decimal("0.1"):
+                    cpu_status = "match"
+                else:
+                    # Record only known, documented web compute allocations.
+                    for option in ("0.5", "1", "2", "4", "8", "16", "32"):
+                        if allocation == Decimal(option):
+                            cpu_status = f"unexpected:{option}"
+                            break
+
+        metadata = {
+            "RENDER": enum_status("RENDER", "true", ("true", "false")),
+            "RENDER_SERVICE_TYPE": enum_status(
+                "RENDER_SERVICE_TYPE", "web", ("web", "pserv", "cron", "worker", "static")),
+            "IS_PULL_REQUEST": enum_status("IS_PULL_REQUEST", "false", ("true", "false")),
+            "RENDER_CPU_COUNT": cpu_status,
+            "RENDER_EXTERNAL_HOSTNAME": origin_status(
+                "RENDER_EXTERNAL_HOSTNAME", host, hostname_pattern),
+            "RENDER_EXTERNAL_URL": origin_status(
+                "RENDER_EXTERNAL_URL", self.app_public_base_url, f"https://{hostname_pattern}"),
+        }
+        checks = {
+            "explicit_opt_in": self.cloud_render_free_ingress,
+            "hosted_cloud_profile": self.is_hosted_cloud,
+            "no_trusted_proxy_cidrs": not self.cloud_trusted_proxy_cidrs,
+            "canonical_render_hostname": re.fullmatch(hostname_pattern, host) is not None,
+            "canonical_https_origin": self.app_public_base_url == f"https://{host}",
+            "matching_cors_origin": self.allowed_origins == [self.app_public_base_url.rstrip("/")],
+        }
+        checks.update({name: status == "match" for name, status in metadata.items()})
+        return checks, metadata
+
     @property
     def render_free_environment_matches(self) -> bool:
         """Deployment consistency check, not proof of per-request peer identity.
@@ -315,25 +410,8 @@ class Settings(BaseSettings):
         explicit topology confirmation. A plan or service-type change fails closed.
         Never manufacture or override the provider's runtime environment values.
         """
-        origin = urlsplit(self.app_public_base_url)
-        host = origin.hostname or ""
-        try:
-            free_cpu = Decimal(os.environ.get("RENDER_CPU_COUNT", "")) == Decimal("0.1")
-        except InvalidOperation:
-            free_cpu = False
-        return (
-            self.cloud_render_free_ingress
-            and self.is_hosted_cloud
-            and not self.cloud_trusted_proxy_cidrs
-            and os.environ.get("RENDER") == "true"
-            and os.environ.get("RENDER_SERVICE_TYPE") == "web"
-            and os.environ.get("IS_PULL_REQUEST") == "false"
-            and free_cpu
-            and re.fullmatch(r"[a-z0-9][a-z0-9-]*\.onrender\.com", host) is not None
-            and self.app_public_base_url == f"https://{host}"
-            and os.environ.get("RENDER_EXTERNAL_HOSTNAME") == host
-            and os.environ.get("RENDER_EXTERNAL_URL") == self.app_public_base_url
-        )
+        checks, _ = self._render_free_environment_report()
+        return all(checks.values())
 
     @property
     def trusted_cloud_proxies(self):

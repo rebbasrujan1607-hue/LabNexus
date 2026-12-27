@@ -9,6 +9,180 @@ not deployed. Keep hosted mode, agent access, student access and external AI
 disabled. No migration, provisioning, billing change or hosted database write
 is authorized by this phase.
 
+## Phase 8B.1 — Render startup diagnostic correction
+
+**Authoritative implementation baseline:** `cloud-mode-development` at
+`f8342c2d134eeae2d399b1da3ba39d33c6e89bc1` (accepted Phase 8B, operator-reported
+223 passing tests). The subsequent deploy failed at the Render Free ingress
+validator; the previous Phase 7 deployment remains live. The operator confirms
+the Free Docker web service and canonical application/CORS HTTPS origin.
+The precise failing provider predicate is not known from that error alone.
+
+### Evidence and security decision (official documentation)
+
+Render's [default environment variables](https://render.com/docs/environment-variables)
+describes the following fields under **All runtimes**, available at runtime
+unless explicitly noted. Its Docker section adds no further default variables.
+[Docker on Render](https://render.com/docs/docker#environment-variable-translation)
+also documents runtime availability of configured service variables; these
+are not evidence of the actual values in a particular container.
+
+| Condition | Required value / relationship |
+|---|---|
+| Explicit application opt-in | `CLOUD_RENDER_FREE_INGRESS=true` and hosted Cloud profile, no trusted-proxy CIDRs |
+| RENDER | `true` |
+| RENDER_SERVICE_TYPE | `web`, not `docker` (Docker is the runtime, not a service type) |
+| IS_PULL_REQUEST | `false` for a non-PR deployment |
+| RENDER_CPU_COUNT | Numeric decimal equivalent to `0.1` (see [Free web compute allocation](https://render.com/docs/compute-plans)) |
+| Application origin | Exact canonical `https://<service>.onrender.com`, no port/path suffix; sole matching CORS origin |
+| RENDER_EXTERNAL_HOSTNAME | Exact canonical hostname, no scheme |
+| RENDER_EXTERNAL_URL | Exact canonical HTTPS origin |
+
+All conditions remain mandatory: the official docs supply no justification
+for accepting missing metadata, treating `1` CPU as Free, assuming a missing
+PR flag means false, accepting `docker` as the service type, or relaxing host
+matching. In particular, the documented CPU entitlement does not establish
+what this deployed container actually receives. Ordinary decimal representation
+is accepted (e.g. 0.10); malformed numeric input is rejected. No provider
+variable is manufactured or defaulted. No inference is made from incoming
+forwarding headers. The Free-only topology remains necessary as documented by
+[Free service restrictions](https://render.com/docs/free) and
+[web service ingress](https://render.com/docs/web-services#connecting-from-the-public-internet).
+
+For the explicit Cloud/Render Free profile, startup now writes one fixed-schema
+JSON line to the private Uvicorn service log before later model validation may
+abort:
+
+```text
+LabNexus Phase 8B.1 ingress: {"checks": {...}, "matches": false, "metadata": {...}}
+```
+
+Every check is a boolean; metadata states are fixed labels, never raw values:
+`match`, `missing`, `empty`, `malformed`,
+`malformed_or_undocumented`, `malformed_or_noncanonical`, `unexpected`,
+`unexpected_numeric` or `unexpected:<documented enum or CPU allocation>`.
+Even a correctly shaped but mismatching hostname/URL is withheld.
+Only known Render service types, boolean markers and listed web compute
+allocations may appear as mismatch labels. Logs never contain the Settings
+object, raw environment, arbitrary provider values, DSN, token, secret,
+configured URL or hostname. The diagnostic has no HTTP endpoint and performs
+no database action. The same checks still apply at request time, without
+request-time diagnostic logging. Existing inactive boundary, canonical Host,
+forwarding-header removal, HTTPS, staff/device authentication, CSRF, origin,
+rate limits and isolation are unchanged.
+
+### Exact next deployment — one approved attempt only
+
+1. On the MacBook, verify `git branch --show-current` is
+   `cloud-mode-development`, `git rev-parse HEAD` is
+   `f8342c2d134eeae2d399b1da3ba39d33c6e89bc1`, and the working tree is clean.
+   Run `git apply --check <Phase8B.1 patch>`, then `git apply <Phase8B.1 patch>`
+   and `git diff --check`. The only intended changes are config, connectivity
+   tests and this guide. Run the targeted tests / local Docker smoke test below.
+2. Stop for approval before committing, pushing or deploying. If approved,
+   commit and push only the existing cloud-mode-development branch. Select
+   the exact new commit in **labnexus-cloud-pilot** (not an older preview
+   service), using the existing Free Docker service with Auto-Deploy Off,
+   existing `Dockerfile.cloud`, single port, unchanged command and TCP health
+   check. Do not enable billing, override the Docker command, create any
+   `RENDER_*` or `IS_PULL_REQUEST` setting, or add a second listener.
+3. Verify the existing application settings in the table below. Keep
+   `CLOUD_HOSTED_ENABLED=false`, `CLOUD_AGENT_ENABLED=false`,
+   `CLOUD_STUDENT_ENABLED=false`, `CLOUD_ISOLATED_TEST=false`,
+   `AI_PROVIDER=disabled`. Preserve the existing restricted secret database
+   URL and TLS root; do not print or edit them. For a metadata-only deployment
+   set `CLOUD_CONNECTIVITY_DIAGNOSTIC=false` (no DB access). If the existing
+   Phase 8B read-only Neon diagnostic is also explicitly authorized for this
+   same one deployment, preserve its `true` setting: it cannot run unless all
+   settings validation succeeds, and never changes readiness or writes records.
+4. Trigger exactly one manual deployment **only after approval**. Inspect
+   its private startup log for the single `LabNexus Phase 8B.1 ingress:` line,
+   whether startup succeeds or fails. Share only this sanitized JSON record.
+   Each false check identifies its failed predicate; its metadata state
+   distinguishes missing, malformed, undocumented or mismatched values.
+   An unexpected/missing CPU or other provider field must be investigated
+   with Render support/documentation rather than fabricated or bypassed.
+5. If `matches=false`, startup must fail; keep the previous deployment live,
+   investigate the specific predicates and do not repeatedly deploy or
+   activate. If `matches=true` but startup still fails, investigate the next
+   separately reported validation error without sharing raw secret logs.
+   If startup succeeds, verify public HTTPS health is still 503
+   `cloud_boundary` and `private, no-store`. If the DB diagnostic was
+   authorized/enabled, review its sanitized flags separately as described below.
+   Do not start 8C or enable production access merely because ingress passes.
+
+### Targeted verification
+
+**138 passed, zero failures, three deliberately deselected** (disposable
+PostgreSQL migration/probe cases unrelated to this metadata correction).
+The suites covered Render metadata and secret-redaction canaries, inactive
+startup, forwarding-header and Host/Origin enforcement, cloud configuration,
+Local Mode, Public Demo and protected preview. One existing Starlette/httpx
+deprecation warning was emitted. Exact targeted command from the repository root:
+
+```bash
+PYTHONPATH=backend python -m pytest -q \
+  backend/tests/test_cloud_connectivity.py backend/tests/test_cloud_deployment.py \
+  backend/tests/test_runtime_modes.py backend/tests/test_render_preview.py \
+  backend/tests/test_vercel_preview.py backend/tests/test_public_demo.py \
+  -k 'not real_pg and not real_postgres and not migration_rejects_unversioned_populated_database'
+```
+
+Both valid and invalid Dockerfile-command startup simulations passed.
+No actual container or hosted Render runtime values were verified here.
+No actual Neon connection, database migration or live write was attempted.
+
+### Local Docker smoke test (synthetic values, never use on Render)
+
+Docker is not available in the isolated patch-authoring environment. The
+actual Dockerfile CMD was exercised on the host with a synthetic unreachable
+DSN and disabled DB diagnostic: invalid metadata rejected startup, valid
+metadata started and health remained 503. To verify the actual container on
+the MacBook, build the existing Dockerfile and use **local-only** fixtures:
+
+```bash
+docker build -f Dockerfile.cloud -t labnexus-phase8b1:local .
+smoke=$(mktemp)
+cat > "$smoke" <<'SMOKE'
+APP_MODE=cloud
+APP_ENV=production
+DEMO_MODE=false
+APP_PUBLIC_BASE_URL=https://synthetic-pilot.onrender.com
+CORS_ORIGINS=https://synthetic-pilot.onrender.com
+CLOUD_RATE_LIMIT_SECRET=synthetic-only-test-fixture-not-a-real-secret
+DATABASE_URL=postgresql://synthetic:unused@unreachable.invalid/pilot?sslmode=verify-full&sslrootcert=system
+CLOUD_HOSTED_ENABLED=false
+CLOUD_AGENT_ENABLED=false
+CLOUD_STUDENT_ENABLED=false
+CLOUD_ISOLATED_TEST=false
+CLOUD_RENDER_FREE_INGRESS=true
+CLOUD_CONNECTIVITY_DIAGNOSTIC=false
+AI_PROVIDER=disabled
+RENDER=true
+RENDER_SERVICE_TYPE=web
+IS_PULL_REQUEST=false
+RENDER_CPU_COUNT=0.1
+RENDER_EXTERNAL_HOSTNAME=synthetic-pilot.onrender.com
+RENDER_EXTERNAL_URL=https://synthetic-pilot.onrender.com
+SMOKE
+
+# Expected nonzero exit; sanitized CPU status is malformed.
+docker run --rm --env-file "$smoke" -e RENDER_CPU_COUNT=invalid labnexus-phase8b1:local
+
+# Valid simulated metadata; no DB connection or activation.
+cid=$(docker run --rm -d --env-file "$smoke" -p 127.0.0.1:18080:10000 labnexus-phase8b1:local)
+# Wait until "Application startup complete" appears.
+docker logs "$cid"
+curl -i -H 'Host: synthetic-pilot.onrender.com' http://127.0.0.1:18080/api/health
+# Expected HTTP 503 cloud_boundary and private, no-store.
+docker stop "$cid"
+rm -f "$smoke"
+```
+
+These local fixture variables must never be added to the real Render service.
+Actual provider metadata can only be established from the opt-in hosted
+startup report, not these simulations.
+
 ## Ingress decision
 
 The existing narrow-CIDR ingress is appropriate when the actual reverse proxy
@@ -87,8 +261,9 @@ and [Neon secure connections](https://neon.com/docs/connect/connect-securely).
 
 ### Consolidated approval and subsequent check
 
-1. Check the target checkout and local changes on the MacBook. Apply the
-   Phase 8B integration patch only to the verified checkpoint (or a reviewed
+1. For the accepted Phase 8B checkpoint, follow the Phase 8B.1 procedure above.
+   For earlier Phase 8B integration, check the target checkout and local changes
+   on the MacBook. Apply the original Phase 8B integration patch only to the verified checkpoint (or a reviewed
    descendant with no conflicts). Run `git apply --check` before applying,
    and `git diff --check` afterward. Do not commit or push merely to test it.
 2. Before approving deployment, confirm the existing Render instance is Free,

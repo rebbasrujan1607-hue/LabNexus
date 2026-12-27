@@ -19,7 +19,7 @@ def _icon_identity(group, item):
     return (item.get("name"),)
 
 
-def store_telemetry(db, computer_id, batch, now):
+def store_telemetry(db, computer_id, batch, now, *, cloud=False):
     # A legacy agent that actually submits a snapshot has reported collection
     # enabled, even if it predates the explicit capability field.
     enabled = batch.extended_monitoring_enabled
@@ -53,7 +53,10 @@ def store_telemetry(db, computer_id, batch, now):
         except IntegrityError:
             pass
         # Also expire samples belonging to devices that have gone offline.
-        db.execute(delete(ResourceSample).where(ResourceSample.checked_at < now - HISTORY_AGE))
+        expiry = delete(ResourceSample).where(ResourceSample.checked_at < now - HISTORY_AGE)
+        if cloud:
+            expiry = expiry.where(ResourceSample.computer_id == computer_id)
+        db.execute(expiry)
         keep = select(ResourceSample.id).where(ResourceSample.computer_id == computer_id).order_by(
             ResourceSample.checked_at.desc(), ResourceSample.id.desc()).limit(HISTORY_LIMIT)
         db.execute(delete(ResourceSample).where(ResourceSample.computer_id == computer_id,

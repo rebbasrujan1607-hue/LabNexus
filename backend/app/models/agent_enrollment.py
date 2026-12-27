@@ -16,6 +16,7 @@ class AgentEnrollment(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     computer_id: Mapped[int] = mapped_column(ForeignKey("computers.id", ondelete="RESTRICT"), nullable=False)
+    runtime_mode: Mapped[str] = mapped_column(String(8), nullable=False, default="local", server_default="local")
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     check_interval_seconds: Mapped[int] = mapped_column(default=60, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)

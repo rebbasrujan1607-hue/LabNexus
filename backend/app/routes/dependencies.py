@@ -62,7 +62,12 @@ def guard_existing_api(request: Request, db: Session = Depends(get_db)):
     if settings.is_cloud_runtime:
         from app.services.cloud_access import cloud_staff
         if request.url.path.startswith("/api/agent/"):
-            raise HTTPException(403, "Cloud agent operations are disabled until Phase 5.")
+            if settings.cloud_agent_enabled and request.method == "POST" and request.url.path in {
+                "/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics",
+                "/api/agent/icons/check", "/api/agent/icons",
+            }:
+                return  # Device/grant authentication is performed by the agent route.
+            raise HTTPException(403, "Cloud agent operations are disabled.")
         staff = cloud_staff(request, db, settings)
         if request.url.path == "/api/users" and staff.role != "admin":
             raise HTTPException(403, "User management requires an administrator.")

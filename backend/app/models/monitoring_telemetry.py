@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Float, ForeignKey, Index, JSON, UniqueConstraint
+from sqlalchemy import Float, ForeignKey, Index, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, UTCDateTime, utc_now
@@ -38,3 +38,13 @@ class ResourceSample(Base):
     checked_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now, index=True)
     cpu_percent: Mapped[float | None] = mapped_column(Float)
     ram_percent: Mapped[float | None] = mapped_column(Float)
+
+
+class CloudAgentReport(Base):
+    """Minimal idempotency receipt; no diagnostic payload or secret is duplicated."""
+    __tablename__ = "cloud_agent_reports"
+
+    computer_id: Mapped[int] = mapped_column(ForeignKey("computers.id", ondelete="RESTRICT"), primary_key=True)
+    report_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

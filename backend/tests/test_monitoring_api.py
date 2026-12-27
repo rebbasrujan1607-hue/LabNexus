@@ -445,8 +445,15 @@ def test_monitoring_sessions_are_disabled_without_operator_credential_and_in_pro
 
 def test_database_initialization_adds_session_table_to_existing_schema_without_losing_records(tmp_path):
     engine = create_database_engine(f"sqlite:///{tmp_path / 'legacy-monitoring.sqlite'}")
-    legacy_tables = [table for table in Base.metadata.sorted_tables if table.name != MonitoringOperatorSession.__tablename__]
+    # Simulate the original unversioned schema, not a partially downgraded
+    # current metadata schema with cloud-only tables and columns already added.
+    legacy_tables = [table for table in Base.metadata.sorted_tables
+                     if table.name != MonitoringOperatorSession.__tablename__ and not table.name.startswith("cloud_")]
     Base.metadata.create_all(bind=engine, tables=legacy_tables)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE agent_enrollments DROP COLUMN runtime_mode")
+        for field in ("runtime_mode", "extended_consent", "icons_consent"):
+            connection.exec_driver_sql(f"ALTER TABLE agent_credentials DROP COLUMN {field}")
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory() as session:
         lab = Laboratory(lab_code="PRESERVED-LAB", name="Existing local lab", location="Existing", is_demo=False)

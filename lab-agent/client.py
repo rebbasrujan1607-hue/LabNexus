@@ -4,11 +4,15 @@ from dataclasses import replace
 import base64
 from hashlib import sha256
 import json
+import re
 import logging
 import os
 from pathlib import Path
 import tempfile
 import time
+import ssl
+from uuid import uuid4
+import certifi
 
 import httpx
 
@@ -18,12 +22,26 @@ from config import AgentConfig
 class LabNexusClient:
     def __init__(self, config: AgentConfig):
         self.config = config
-        self.verify = config.ca_bundle or True
+        self.cloud = config.runtime_mode == "cloud"
+        self.verify = (ssl.create_default_context(cafile=config.cloud_test_ca_bundle or certifi.where())
+                       if self.cloud else config.ca_bundle or True)
+        if self.cloud:
+            self.verify.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._pending_diagnostics = None
+        self._pending_started = 0
         self._telemetry_warning_sent = False
         self._confirmed_icons = set()
         self._icons_checked_at = 0
         self._icon_signature = None
         self._icon_full_at = 0
+
+    def _http_client(self):
+        options = {"timeout": self.config.request_timeout_seconds, "verify": self.verify}
+        if self.cloud:
+            # Do not accept environment proxy/CA overrides or follow redirects
+            # (even same-origin redirects must not replay credentials).
+            options.update(trust_env=False, follow_redirects=False)
+        return httpx.Client(**options)
 
     def ensure_enrolled(self, config_path):
         """Exchange an expiring one-use enrollment grant once and persist its device credential."""
@@ -31,21 +49,34 @@ class LabNexusClient:
             return self.config
         if not self.config.enrollment_token:
             raise ValueError("No device credential or enrollment code is configured.")
-        with httpx.Client(timeout=self.config.request_timeout_seconds, verify=self.verify) as client:
+        if self.cloud:
+            from credential_store import require_private_cloud_config
+            require_private_cloud_config(config_path)
+        with self._http_client() as client:
             response = client.post(
                 self.config.server_url.rstrip("/") + "/api/agent/enroll",
                 json={"enrollment_token": self.config.enrollment_token},
             )
             response.raise_for_status()
-            device_token = response.json().get("agent_token")
-        if not isinstance(device_token, str) or len(device_token) < 32:
+            enrolled = response.json()
+            device_token = enrolled.get("agent_token")
+            if self.cloud and (enrolled.get("computer_id") != self.config.expected_computer_id
+                               or enrolled.get("pc_code") != self.config.computer_code):
+                raise ValueError("Enrollment did not match the authorized device.")
+        if not isinstance(device_token, str) or len(device_token) < 32 or (self.cloud and not re.fullmatch(r"[A-Za-z0-9_-]{43}", device_token)):
             raise ValueError("The LabNexus enrollment response was invalid; no credential was saved.")
 
         destination = Path(config_path).expanduser().resolve()
         values = json.loads(destination.read_text(encoding="utf-8"))
         values.pop("enrollment_token", None)
-        values["agent_token"] = device_token
-        values["ca_bundle"] = self.config.ca_bundle
+        if self.cloud:
+            from credential_store import require_private_cloud_config, save_cloud_token
+            require_private_cloud_config(config_path)
+            save_cloud_token(values, device_token)
+            values["credential_origin"] = self.config.server_url.rstrip("/")
+        else:
+            values["agent_token"] = device_token
+            values["ca_bundle"] = self.config.ca_bundle
         destination.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix=".labnexus-agent-", dir=destination.parent)
         try:
@@ -63,13 +94,14 @@ class LabNexusClient:
             except OSError:
                 pass
             raise
-        self.config = replace(self.config, agent_token=device_token, enrollment_token=None)
+        self.config = replace(self.config, agent_token=device_token, enrollment_token=None,
+                              credential_origin=self.config.server_url.rstrip("/") if self.cloud else None)
         return self.config
 
     def _post(self, path, payload):
         if not self.config.agent_token:
             raise ValueError("LABNEXUS_AGENT_TOKEN is not configured; no data was sent.")
-        with httpx.Client(timeout=self.config.request_timeout_seconds, verify=self.verify) as client:
+        with self._http_client() as client:
             response = client.post(self.config.server_url.rstrip("/") + path, json=payload,
                                    headers={"Authorization": f"Bearer {self.config.agent_token}"})
             response.raise_for_status()
@@ -77,7 +109,12 @@ class LabNexusClient:
 
     def send_heartbeat(self, os_info, hostname=None):
         system = f"{os_info['name']} {os_info['version']} ({os_info['architecture']})"
-        return self._post("/api/agent/heartbeat", {"operating_system": system, "hostname": hostname})
+        payload = {"operating_system": system, "hostname": hostname}
+        if self.cloud:
+            payload.update(extended_monitoring_enabled=self.config.extended_monitoring_enabled,
+                           application_icons_enabled=self.config.application_icons_enabled,
+                           hostname_reporting_enabled=self.config.report_hostname)
+        return self._post("/api/agent/heartbeat", payload)
 
     def sync_icons(self, blobs):
         """Send only unconfirmed hashes; artwork never travels in recurring diagnostics."""
@@ -115,13 +152,27 @@ class LabNexusClient:
                     for item in telemetry.get(group, []) if item.get("icon_sha256")]
             if refs:
                 signature = sha256(json.dumps(sorted(refs, key=repr), separators=(",", ":")).encode()).digest()
-            if signature and signature == self._icon_signature and time.monotonic() - self._icon_full_at < 900:
+            if not self.cloud and signature and signature == self._icon_signature and time.monotonic() - self._icon_full_at < 900:
                 payload["telemetry"] = {**telemetry, **{
                     group: [{key: value for key, value in item.items() if key != "icon_sha256"}
                             for item in telemetry[group]] for group in ("software", "activity")}}
                 payload["icon_references_unchanged"] = True
         if extended_monitoring_enabled is not None:
             payload["extended_monitoring_enabled"] = extended_monitoring_enabled
+        if self.cloud:
+            # A single pending in-memory report is retried verbatim after a
+            # lost response. Never persist a telemetry spool or retry with
+            # altered consent/schema; discard very old pending observations.
+            if self._pending_diagnostics is None or time.monotonic() - self._pending_started > 12 * 3600:
+                payload["report_id"] = str(uuid4())
+                self._pending_diagnostics = payload
+                self._pending_started = time.monotonic()
+            pending = self._pending_diagnostics
+            result = self._post("/api/agent/diagnostics", pending)
+            self._pending_diagnostics = None
+            # Cloud reports always carry full icon references. This avoids
+            # reconstructing references across reconnects; batching is Phase 6.
+            return result
         try:
             result = self._post("/api/agent/diagnostics", payload)
             if not payload.get("icon_references_unchanged"):

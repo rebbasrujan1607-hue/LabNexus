@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal
 import re
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, UUID4, field_validator, model_validator
 
 from app.schemas.common import APIModel, reject_inline_credentials
 
@@ -10,6 +10,9 @@ from app.schemas.common import APIModel, reject_inline_credentials
 class HeartbeatRequest(APIModel):
     operating_system: str | None = Field(default=None, max_length=160)
     hostname: str | None = Field(default=None, max_length=255)
+    extended_monitoring_enabled: bool | None = None
+    application_icons_enabled: bool | None = None
+    hostname_reporting_enabled: bool | None = None
 
 
 class DiagnosticMetricData(APIModel):
@@ -51,6 +54,7 @@ class AgentDiagnosticInput(APIModel):
 
 
 class DiagnosticBatchRequest(APIModel):
+    report_id: UUID4 | None = None
     diagnostics: list[AgentDiagnosticInput] = Field(min_length=1, max_length=100)
     telemetry: "AdvancedTelemetry | None" = None
     extended_monitoring_enabled: bool | None = None

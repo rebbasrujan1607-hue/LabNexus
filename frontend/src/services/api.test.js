@@ -273,3 +273,28 @@ test('cloud staff session keeps CSRF in memory, omits demo actors and clears it 
   assert.equal(seen[3]['X-CSRF-Token'], undefined)
   assert.equal(seen[3]['X-LabNexus-Student-Access'], 'synthetic-test-code')
 })
+
+test('cloud provisioning and rotation require the staff CSRF token and private ZIP transport', async (t) => {
+  const cloud = await import('./api.js?cloud-agent-test')
+  let call = 0
+  mockFetch(t, async (url, options) => {
+    call++
+    if (call === 1) {
+      assert.equal(url, '/api/health')
+      return new Response(JSON.stringify({ status: 'healthy', database: 'connected', runtime_mode: 'cloud', cloud_agent_enabled: true }), { status: 200 })
+    }
+    if (call === 2) return new Response(JSON.stringify({ runtime_mode: 'cloud', csrf_token: 'synthetic-csrf' }), { status: 200 })
+    assert.equal(options.headers['X-CSRF-Token'], 'synthetic-csrf')
+    assert.equal(options.headers.Authorization, undefined)
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(url, call === 3 ? '/api/monitoring/devices' : '/api/monitoring/devices/1/rotate')
+    if (call === 4) assert.deepEqual(JSON.parse(options.body), { confirm: true })
+    return new Response(new Blob(['synthetic zip']), { status: 200, headers: { 'X-LabNexus-Computer-Id': '1' } })
+  })
+  assert.equal((await cloud.getHealth()).cloudAgentEnabled, true)
+  await cloud.requestJson('/api/staff/session', { method: 'POST', body: {} })
+  assert.equal((await cloud.provisionMonitoringDevice({ lab_id: 1 })).computerId, '1')
+  assert.equal((await cloud.rotateMonitoringDevice(1)).computerId, '1')
+})

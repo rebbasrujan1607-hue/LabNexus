@@ -14,6 +14,9 @@ class AgentCredential(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     computer_id: Mapped[int] = mapped_column(ForeignKey("computers.id", ondelete="RESTRICT"), nullable=False)
+    runtime_mode: Mapped[str] = mapped_column(String(8), nullable=False, default="local", server_default="local")
+    extended_consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    icons_consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)

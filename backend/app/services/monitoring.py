@@ -30,14 +30,44 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def lock_cloud_computer(db, computer_id):
+    """Serialize cloud credential lifecycle and ingestion on the stable device row."""
+    return db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(False))
+                     .with_for_update(of=Computer).execution_options(populate_existing=True))
+
+
 def authenticate_agent(db: Session, token: str | None) -> AgentCredential:
-    if not get_settings().is_local_runtime:
-        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring ingestion is disabled in hosted preview environments."})
-    if not token:
+    settings = get_settings()
+    cloud = settings.is_cloud_runtime and settings.cloud_agent_enabled
+    if not settings.is_local_runtime and not cloud:
+        raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device monitoring ingestion is disabled."})
+    mode = "cloud" if cloud else "local"
+    def unauthorized():
+        if cloud:
+            from app.services.cloud_access import rate_limit
+            rate_limit(db, settings, ("cloud-agent-invalid", 120))
         raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
-    credential = db.scalar(select(AgentCredential).where(AgentCredential.token_hash == token_digest(token)))
-    if credential is None or not credential.is_active or credential.computer.is_demo or credential.computer.deleted_at is not None or not credential.computer.monitoring_enabled:
-        raise HTTPException(status_code=401, detail={"code": "agent_unauthorized", "message": "A valid monitoring agent credential is required."})
+    if not token or len(token) > 512 or (cloud and not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)):
+        unauthorized()
+    digest = token_digest(token)
+    query = select(AgentCredential).where(AgentCredential.token_hash == digest, AgentCredential.runtime_mode == mode)
+    credential = db.scalar(query)
+    if credential is None:
+        unauthorized()
+    if cloud:
+        # Re-check credential after acquiring the computer lock: rotation or
+        # retirement may have committed while this request was waiting.
+        computer = lock_cloud_computer(db, credential.computer_id)
+        credential = db.scalar(query.execution_options(populate_existing=True))
+        if computer is None or credential is None:
+            unauthorized()
+    if (not credential.is_active or credential.computer.is_demo
+            or credential.computer.lab.is_demo or credential.computer.deleted_at is not None
+            or not credential.computer.monitoring_enabled):
+        unauthorized()
+    if cloud:
+        from app.services.cloud_access import rate_limit
+        rate_limit(db, settings, (f"cloud-agent-device:{credential.computer_id}", 120))
     return credential
 
 
@@ -225,6 +255,11 @@ def require_agent_transport(request, settings: Settings) -> None:
         peer_address = ip_address(peer)
     except (AddressValueError, ValueError):
         peer_address = None
+    if settings.is_cloud_runtime:
+        if (not settings.cloud_agent_enabled or not peer_address or not peer_address.is_loopback
+                or request.url.scheme != "https" or request.url.netloc.lower() != urlsplit(settings.app_public_base_url).netloc.lower()):
+            raise HTTPException(403, "Cloud agent transport is not trusted.")
+        return
     if peer_address and peer_address.is_loopback:
         return
     try:
@@ -257,7 +292,7 @@ def device_credential_status(db: Session, computer: Computer, now=None) -> str:
     if not computer.monitoring_enabled:
         return "deactivated"
     credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
-    if credential is not None:
+    if credential is not None and (credential.is_active or not get_settings().is_cloud_runtime):
         return "active" if credential.is_active else "revoked"
     enrollment = db.scalar(
         select(AgentEnrollment).where(

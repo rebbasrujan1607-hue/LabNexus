@@ -171,6 +171,10 @@ class RuntimeModeTests(unittest.TestCase):
                     cloud_isolated_test=True, app_public_base_url="https://labnexus.test",
                     cors_origins="https://labnexus.test", cloud_rate_limit_secret="x" * 32)
         self.assertTrue(self.cloud(**safe).is_cloud_runtime)
+        self.assertFalse(self.cloud(**safe).cloud_agent_enabled)
+        self.assertTrue(self.cloud(**safe, cloud_agent_enabled=True).cloud_agent_enabled)
+        with self.assertRaises(ValueError):
+            self.settings(cloud_agent_enabled=True)
         for overrides in ({"cloud_isolated_test":False}, {"database_url":"postgresql://test@127.0.0.1/live"},
                           {"database_url":"postgresql://test@remote.invalid/labnexus_test_phase4"},
                           {"app_public_base_url":"http://labnexus.test"}, {"cors_origins":"*"},
@@ -178,7 +182,7 @@ class RuntimeModeTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.cloud(**{**safe, **overrides})
         with patch.dict(os.environ, {"RENDER":"true"}), self.assertRaisesRegex(ValueError, "Hosted Cloud Mode is unavailable"):
-            self.cloud(**safe)
+            self.cloud(**safe, cloud_agent_enabled=True)
 
     def test_environment_selects_profile_without_falling_back(self):
         os.environ.update(APP_MODE="cloud", APP_ENV="production", DEMO_MODE="false",

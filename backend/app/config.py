@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     demo_mode: bool = True
     # Phase 4 permits only a dedicated disposable loopback PostgreSQL test profile.
     cloud_isolated_test: bool = False
+    cloud_agent_enabled: bool = False
     cloud_rate_limit_secret: SecretStr | None = None
     cloud_student_enabled: bool = False
     cloud_session_seconds: int = Field(default=28800, ge=300, le=28800)
@@ -108,6 +109,8 @@ class Settings(BaseSettings):
     def validate_runtime_profile(self):
         if self.app_mode is None:
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
+        if self.cloud_agent_enabled and self.app_mode != "cloud":
+            raise ValueError("CLOUD_AGENT_ENABLED requires the isolated Cloud Mode profile.")
         if self.app_mode == "cloud":
             self._validate_cloud()
             return self
@@ -191,7 +194,7 @@ class Settings(BaseSettings):
         return self
 
     def _validate_cloud(self) -> None:
-        """Allow security-equivalent tests only; no hosted activation in Phase 4."""
+        """Allow security-equivalent tests only; no hosted activation through Phase 5."""
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:

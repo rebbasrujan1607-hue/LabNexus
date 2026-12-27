@@ -33,6 +33,9 @@ def configure_extended_monitoring(config_path):
     values = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(values, dict):
         raise ValueError("The agent configuration must be a JSON object.")
+    if values.get("runtime_mode") == "cloud":
+        from credential_store import require_private_cloud_config
+        require_private_cloud_config(path)
     print("Extended monitoring reports installed software and Python package names/versions,")
     print("process names, window presence and focused application when available, plus hardware metadata.")
     print("It does not collect window titles, contents, screenshots or command lines.")
@@ -41,6 +44,8 @@ def configure_extended_monitoring(config_path):
         print("No configuration changed.")
         return
     values["extended_monitoring_enabled"] = choice == "ENABLE"
+    if values.get("runtime_mode") == "cloud" and choice == "DISABLE":
+        values["application_icons_enabled"] = False
     descriptor, temporary = tempfile.mkstemp(prefix=".agent-config-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
@@ -63,12 +68,17 @@ def configure_application_icons(config_path):
     values = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(values, dict):
         raise ValueError("Invalid agent configuration.")
+    if values.get("runtime_mode") == "cloud":
+        from credential_store import require_private_cloud_config
+        require_private_cloud_config(path)
     print("Application icons will be sent to your LabNexus server with installed software names.")
     print("Confirm device-owner permission and permission to use the application artwork first.")
     choice = input("Type ENABLE or DISABLE (Enter cancels): ").strip()
     if choice not in {"ENABLE", "DISABLE"}:
         print("No configuration changed.")
         return
+    if values.get("runtime_mode") == "cloud" and choice == "ENABLE" and not values.get("extended_monitoring_enabled"):
+        raise ValueError("Enable extended monitoring first with device-owner permission.")
     values["application_icons_enabled"] = choice == "ENABLE"
     descriptor, temporary = tempfile.mkstemp(prefix=".agent-config-", dir=path.parent)
     try:
@@ -109,6 +119,32 @@ def retry_delay(failures, check_interval_seconds):
     """Bounded exponential retry delay; normal cadence resumes on success."""
     exponent = min(max(int(failures), 1), 5)
     return min(check_interval_seconds, 2 ** exponent)
+
+
+def cloud_failure_is_permanent(error):
+    """Stop rather than repeatedly sending credentials to an invalid endpoint."""
+    current, seen = error, set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLError):
+            return True
+        current = current.__cause__ or current.__context__
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code not in {408, 425, 429, 500, 502, 503, 504}
+    return not isinstance(error, (httpx.TransportError, TimeoutError, socket.gaierror))
+
+
+def cloud_retry_delay(failures, check_interval_seconds, error=None):
+    # Exponential bound with jitter; a rate-limit response is honored
+    # without an uncontrolled sleep or a rapid retry storm.
+    base = min(240, max(2, 2 ** min(max(int(failures), 1), 8)))
+    floor = 0
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
+        try:
+            floor = min(300, max(0, int(error.response.headers.get("Retry-After", "60"))))
+        except ValueError:
+            floor = 60
+    return min(300, max(floor, base + random.uniform(0, base / 4)))
 
 
 def _acquire_instance_lock(config_path):
@@ -189,13 +225,18 @@ def main():
         except (OSError, ValueError, EOFError):
             parser.error("Could not update the existing private configuration. Check the file and terminal.")
         return
-    config = load_config(args.config)
+    try:
+        config = load_config(args.config)
+        client = LabNexusClient(config)
+    except (OSError, ValueError, TypeError):
+        logger.error("Agent configuration or TLS trust is invalid. No monitoring data was sent.")
+        return
     if not args.dry_run and not _acquire_instance_lock(args.config):
         logger.info("An agent is already running for this device configuration; no duplicate was started.")
         return
-    client = LabNexusClient(config)
     failures = 0
     while True:
+        failure = None
         os_info, diagnostics = collect_diagnostics(config)
         if args.dry_run:
             print("DRY RUN — NOT SENT; sample output is local to this device:")
@@ -215,16 +256,27 @@ def main():
             except Exception as error:
                 logger.warning("Extended monitoring unavailable (%s); basic diagnostics will continue.", type(error).__name__)
             report = client.send_diagnostics(diagnostics, advanced, config.extended_monitoring_enabled)
-            logger.info("Sent %s checks for %s (server status: %s)", report["accepted"], heartbeat["pc_code"], report["status"])
+            if config.runtime_mode == "cloud":
+                logger.info("Cloud monitoring report acknowledged.")
+            else:
+                logger.info("Sent %s checks for %s (server status: %s)", report["accepted"], heartbeat["pc_code"], report["status"])
             failures = 0
         except Exception as error:
             failures += 1
             category = connection_failure_category(error)
             logger.warning("Monitoring connection issue: %s. Credential and diagnostic contents are not logged.", category)
+            if config.runtime_mode == "cloud":
+                if cloud_failure_is_permanent(error):
+                    logger.error("Cloud agent stopped; verify the authorized endpoint or request a fresh setup from staff.")
+                    return  # Do not trigger endless service restart-on-failure.
+                failure = error
         if args.once:
             return
-        delay = retry_delay(failures, config.check_interval_seconds) if failures else config.check_interval_seconds
-        time.sleep(delay + random.uniform(0, min(1.0, delay / 20)))
+        if config.runtime_mode == "cloud" and failures:
+            time.sleep(cloud_retry_delay(failures, config.check_interval_seconds, failure))
+        else:
+            delay = retry_delay(failures, config.check_interval_seconds) if failures else config.check_interval_seconds
+            time.sleep(delay + random.uniform(0, min(1.0, delay / 20)))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import { CommonFaults } from './components/CommonFaults.jsx'
 import { GlassPanel } from './components/GlassPanel.jsx'
 import { Icon } from './components/Icon.jsx'
 import { MonitoringDevicePanel } from './components/MonitoringDevicePanel.jsx'
-import { downloadExistingAgentSetup, MonitoringDeviceOnboarding } from './components/MonitoringDeviceOnboarding.jsx'
+import { downloadExistingAgentSetup, downloadRotatedAgentSetup, MonitoringDeviceOnboarding } from './components/MonitoringDeviceOnboarding.jsx'
 import { connectionState } from './services/monitoringMetrics.js'
 import { initialMonitoringSession, monitoringSessionReducer } from './services/monitoringSession.js'
 import { initialMonitoringDirectory, monitoringDirectoryReducer, sortMonitoringDevices } from './services/monitoringDirectory.js'
@@ -611,10 +611,10 @@ function useMonitoringDirectory() {
   return { devices: directory.items, loading: directory.loading, error: directory.error, refresh }
 }
 
-function MonitoringDirectoryPage({ isolatedFullDemo = false }) {
+function MonitoringDirectoryPage({ isolatedFullDemo = false, role, cloudAgentEnabled }) {
   if (isPublicDemo) return <MonitoringLocalOnlyNotice />
   if (isolatedFullDemo) return <SampleMonitoringPage />
-  if (isCloudMode()) return <CloudMonitoringDirectoryPage />
+  if (isCloudMode()) return <CloudMonitoringDirectoryPage role={role} enabled={cloudAgentEnabled} />
   return <LocalMonitoringDirectoryPage />
 }
 
@@ -640,11 +640,12 @@ function MonitoringLocalOnlyNotice() {
   return <><PageHeading eyebrow="LOCAL INSTALLATION ONLY" title="Computer monitoring" description="Real-device monitoring is available only in the authorized local LabNexus installation." /><GlassPanel><EmptyState title="Not available in the hosted demonstration" detail={LOCAL_MONITORING_NOTICE} /></GlassPanel></>
 }
 
-function CloudMonitoringDirectoryPage() {
+function CloudMonitoringDirectoryPage({ role, enabled }) {
   const { devices, loading, error, refresh } = useMonitoringDirectory()
-  return <><PageHeading eyebrow="INSTITUTIONAL MONITORING" title="Computer monitoring" description="Review authorized stored device records. Internet enrollment and ingestion remain disabled." />
+  const manageable = enabled && ['admin', 'lab_assistant'].includes(role)
+  return <><PageHeading eyebrow="INSTITUTIONAL MONITORING" title="Computer monitoring" description={enabled ? "Authorized device records and authenticated reports in the isolated Cloud Mode environment." : "Review authorized stored device records. Cloud enrollment is disabled."} action={manageable ? <MonitoringDeviceOnboarding refresh={refresh} /> : undefined} />
     {loading ? <LoadingState /> : error ? <ErrorState error={error} retry={refresh} /> : <GlassPanel>
-      {devices.length ? devices.map(device => <div className="check-row" key={device.computer_id}><Link to={`/monitoring/${device.computer_id}`}>{device.display_name || device.pc_code} · {device.lab_name}</Link><StatusPill value={device.diagnostic_status} /></div>) : <EmptyState title="No registered devices" detail="Cloud agent enrollment will be enabled in a later phase." />}
+      {devices.length ? devices.map(device => <div className="check-row" key={device.computer_id}><Link to={`/monitoring/${device.computer_id}`}>{device.display_name || device.pc_code} · {device.lab_name}</Link><span>{device.awaiting_first_connection ? 'Awaiting connection' : device.connection_status} · {device.diagnostic_data_state}</span><StatusPill value={device.diagnostic_status} /></div>) : <EmptyState title="No registered devices" detail={manageable ? "Register an authorized synthetic device using Add device." : "No devices are registered within your assigned laboratories."} />}
     </GlassPanel>}</>
 }
 
@@ -781,15 +782,21 @@ function MonitoringCredentialManagement({ device, refresh, onRevoked, onDeleted 
       }
     } catch (failure) { setError(failure.message) } finally { setBusy(false) }
   }
-  return <GlassPanel className="monitoring-credential-management"><div><p className="panel-kicker">DEVICE MANAGEMENT</p><strong>{device.credential_status === 'active' ? 'Agent credential active' : device.credential_status === 'awaiting_enrollment' ? 'Awaiting agent enrollment' : device.credential_status === 'enrollment_expired' ? 'Setup package expired' : device.credential_status === 'deactivated' ? 'Device deactivated' : 'Agent credential revoked or unavailable'}</strong><p>Deactivation revokes agent access and stops new reports. Existing diagnostics, faults, repairs and knowledge provenance remain stored.</p></div><form className="monitoring-device-edit" onSubmit={saveMetadata}><label>Display name<input maxLength={120} value={form.display_name} onChange={(event) => setForm({ ...form, display_name: event.target.value })} /></label><label>Operating system<input maxLength={160} value={form.operating_system} onChange={(event) => setForm({ ...form, operating_system: event.target.value })} placeholder="e.g. macOS 15" /></label><label>Description<textarea maxLength={1000} rows={2} value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><button className="button button--quiet" disabled={busy}>Save device details</button></form><div className="monitoring-credential-management__actions"><button className={device.credential_status === 'active' ? 'button button--danger' : 'button button--primary'} onClick={manage} disabled={busy}>{busy ? 'Working…' : device.credential_status === 'active' ? 'Deactivate device and revoke agent' : 'Download Agent Setup'}</button><DeleteMonitoringDeviceButton device={device} onDeleted={onDeleted} /></div>{error && <p role="alert" className="monitoring-onboarding__error">{error}</p>}{message && <p role="status" className="monitoring-credential-management__message">{message}</p>}</GlassPanel>
+  const rotate = async () => {
+    if (!window.confirm(`Replace the credential for ${device.pc_code}? The old agent will stop immediately; install the new private setup package only on this device.`)) return
+    setError(''); setMessage(''); setBusy(true)
+    try { await downloadRotatedAgentSetup(device.computer_id, device.pc_code); await refresh(); setMessage('Credential rotated. Install the new private setup package.') }
+    catch (failure) { setError(failure.message) } finally { setBusy(false) }
+  }
+  return <GlassPanel className="monitoring-credential-management"><div><p className="panel-kicker">DEVICE MANAGEMENT</p><strong>{device.credential_status === 'active' ? 'Agent credential active' : device.credential_status === 'awaiting_enrollment' ? 'Awaiting agent enrollment' : device.credential_status === 'enrollment_expired' ? 'Setup package expired' : device.credential_status === 'deactivated' ? 'Device deactivated' : 'Agent credential revoked or unavailable'}</strong><p>Deactivation revokes agent access and stops new reports. Existing diagnostics, faults, repairs and knowledge provenance remain stored.</p></div><form className="monitoring-device-edit" onSubmit={saveMetadata}><label>Display name<input maxLength={120} value={form.display_name} onChange={(event) => setForm({ ...form, display_name: event.target.value })} /></label><label>Operating system<input maxLength={160} value={form.operating_system} onChange={(event) => setForm({ ...form, operating_system: event.target.value })} placeholder="e.g. macOS 15" /></label><label>Description<textarea maxLength={1000} rows={2} value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><button className="button button--quiet" disabled={busy}>Save device details</button></form><div className="monitoring-credential-management__actions"><button className={device.credential_status === 'active' ? 'button button--danger' : 'button button--primary'} onClick={manage} disabled={busy}>{busy ? 'Working…' : device.credential_status === 'active' ? 'Deactivate device and revoke agent' : 'Download Agent Setup'}</button>{isCloudMode() && device.credential_status === 'active' && <button className="button button--quiet" onClick={rotate} disabled={busy}>Rotate credential</button>}<DeleteMonitoringDeviceButton device={device} onDeleted={onDeleted} /></div>{error && <p role="alert" className="monitoring-onboarding__error">{error}</p>}{message && <p role="status" className="monitoring-credential-management__message">{message}</p>}</GlassPanel>
 }
 
-function MonitoringComputerPage() {
+function MonitoringComputerPage({ role, cloudAgentEnabled }) {
   if (isPublicDemo) return <MonitoringLocalOnlyNotice />
-  return <LocalMonitoringComputerPage />
+  return <LocalMonitoringComputerPage role={role} cloudAgentEnabled={cloudAgentEnabled} />
 }
 
-function LocalMonitoringComputerPage() {
+function LocalMonitoringComputerPage({ role, cloudAgentEnabled }) {
   const { computerId } = useParams()
   const navigate = useNavigate()
   const directory = useMonitoringDirectory()
@@ -904,7 +911,7 @@ function LocalMonitoringComputerPage() {
       {authenticated && <>{error && <p className="helper-note" role="status">{error}</p>}{computer && <MonitoringDevicePanel computer={computer} />}
         <div className="monitoring-detail-actions"><span className="security-note"><Icon name="shield" size={15} /> {isCloudMode() ? "Staff-authorized session" : "Persistent operator session"} · details refresh every 30 seconds</span>{!isCloudMode() && <button className="button button--quiet" onClick={lockMonitoring}>Lock monitoring</button>}</div>
         {!computer && loading && <LoadingState label="Loading authorized computer diagnostics…" />}</>}
-      {authenticated && computer && !isCloudMode() && <MonitoringCredentialManagement device={{ ...selected, ...computer }} refresh={directory.refresh} onRevoked={backToDevices} onDeleted={async (deleted) => { const message = `${deleted.display_name || deleted.pc_code} was removed from the active device registry. Historical records were kept.`; requestController.current?.abort(); dispatch({ type: 'device_changed' }); announceMonitoringDeviceDeletion(deleted, message); await directory.refresh(); navigate('/monitoring', { state: { monitoringNotice: message } }) }} />}
+      {authenticated && computer && (!isCloudMode() || (cloudAgentEnabled && ['admin', 'lab_assistant'].includes(role))) && <MonitoringCredentialManagement device={{ ...selected, ...computer }} refresh={directory.refresh} onRevoked={backToDevices} onDeleted={async (deleted) => { const message = `${deleted.display_name || deleted.pc_code} was removed from the active device registry. Historical records were kept.`; requestController.current?.abort(); dispatch({ type: 'device_changed' }); announceMonitoringDeviceDeletion(deleted, message); await directory.refresh(); navigate('/monitoring', { state: { monitoringNotice: message } }) }} />}
       {!authenticated && !sessionChecked && <LoadingState label="Checking monitoring access…" />}
       {!authenticated && sessionChecked && isCloudMode() && <ErrorState error={error || "Staff monitoring access is required."} />}{!authenticated && sessionChecked && !isCloudMode() && <GlassPanel className="monitoring-device-access"><div><p className="panel-kicker">OPERATOR VERIFICATION</p><h2>Configure monitoring access</h2><p>Registration proves that this device is part of the local directory. Enter the installation-level operator token once to create a persistent, expiring browser session. The device agent token is not used here.</p><form onSubmit={(event) => { event.preventDefault(); verifyAndLoad() }} className="monitoring-access__form"><label>Monitoring operator token<input aria-label="Monitoring operator token" type="password" autoComplete="off" value={token} onChange={(event) => dispatch({ type: 'token_changed', token: event.target.value })} placeholder="Enter configured operator token" /></label><button className="button button--primary" disabled={loading}>{loading ? 'Verifying…' : 'Configure'}</button></form>{error && <ErrorState error={error} retry={() => verifyAndLoad()} />}</div></GlassPanel>}
     </>}
@@ -980,8 +987,8 @@ export default function App() {
     <Route path="/labs" element={<LaboratoriesPage />} />
     <Route path="/computers" element={<ComputersPage />} />
     <Route path="/computers/:computerId" element={<ComputerDetailsPage />} />
-    <Route path="/monitoring" element={isolatedFullDemo === null ? <LoadingState /> : <MonitoringDirectoryPage isolatedFullDemo={isolatedFullDemo} />} />
-    <Route path="/monitoring/:computerId" element={isolatedFullDemo === null ? <LoadingState /> : isolatedFullDemo ? <SampleMonitoringRedirect /> : <MonitoringComputerPage />} />
+    <Route path="/monitoring" element={isolatedFullDemo === null ? <LoadingState /> : <MonitoringDirectoryPage isolatedFullDemo={isolatedFullDemo} role={staff?.role} cloudAgentEnabled={health.cloudAgentEnabled} />} />
+    <Route path="/monitoring/:computerId" element={isolatedFullDemo === null ? <LoadingState /> : isolatedFullDemo ? <SampleMonitoringRedirect /> : <MonitoringComputerPage role={staff?.role} cloudAgentEnabled={health.cloudAgentEnabled} />} />
     <Route path="/faults" element={<FaultsPage actor={actor} />} />
     {!isHostedPreview && <Route path="/common-faults" element={<CommonFaults role={staff?.role} />} />}
     <Route path="/faults/:faultId" element={<FaultRecordPage />} />

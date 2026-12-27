@@ -4,15 +4,16 @@ from datetime import timedelta
 from typing import Annotated
 from hashlib import sha256
 import secrets
+import json
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import AgentCredential, AgentEnrollment, AgentMonitoringCapability, Computer, Diagnostic, Laboratory
+from app.models import AgentCredential, AgentEnrollment, AgentMonitoringCapability, CloudAgentReport, MonitoringSnapshot, Computer, Diagnostic, Laboratory
 from app.models.constants import DIAGNOSTIC_CHECK_NAMES
 from app.models.base import utc_now
 from app.models import ComputerIcon, MonitoringIcon
@@ -22,7 +23,7 @@ from pydantic import ValidationError
 from app.schemas.monitoring import AgentEnrollmentRequest, DiagnosticBatchRequest, DeviceDeletionRequest, DeviceRevocationRequest, EligibleMonitoringComputerPage, HeartbeatRequest, MonitoringDeviceProvisionRequest, MonitoringDeviceUpdateRequest, MonitoringOperatorLabPage, MonitoringSessionCreate, MonitoringSessionStatus, MonitoringStatusResponse, RegisteredMonitoringDirectory
 from app.services.agent_setup import build_agent_setup_package
 from app.services.monitoring_telemetry import store_telemetry, telemetry_view
-from app.services.monitoring import MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
+from app.services.monitoring import lock_cloud_computer, MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
 
 router = APIRouter(tags=["monitoring pilot"])
 
@@ -30,6 +31,8 @@ router = APIRouter(tags=["monitoring pilot"])
 def _agent_server_url(settings) -> str:
     # Existing manually configured installations may not yet have a DNS SAN;
     # newly approved profiles always configure the stable local hostname.
+    if settings.is_cloud_runtime:
+        return settings.app_public_base_url.rstrip("/")
     host = settings.monitoring_lan_server_hostname or settings.monitoring_lan_address
     return f"https://{host}:8000"
 
@@ -54,13 +57,16 @@ def _require_operator(request: Request, db: Session, settings, *, mutation: bool
 
 
 def _new_setup_archive(db: Session, computer: Computer, check_interval_seconds: int, settings) -> bytes:
-    if not settings.monitoring_lan_enabled or not settings.monitoring_lan_address:
+    cloud = settings.is_cloud_runtime and settings.cloud_agent_enabled
+    if not cloud and (not settings.monitoring_lan_enabled or not settings.monitoring_lan_address):
         raise HTTPException(status_code=409, detail={
             "code": "secure_lan_not_configured",
             "message": "Enable secure LAN monitoring with ./configure-labnexus-lan.sh before downloading an agent setup package.",
         })
     if computer.is_demo or computer.lab.is_demo:
         raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "A real registered monitoring device was not found."})
+    if cloud:
+        computer = lock_cloud_computer(db, computer.id)
     credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
     if credential is not None and credential.is_active:
         raise HTTPException(status_code=409, detail={
@@ -75,10 +81,11 @@ def _new_setup_archive(db: Session, computer: Computer, check_interval_seconds: 
     raw_token = secrets.token_urlsafe(32)
     enrollment = AgentEnrollment(
         computer_id=computer.id,
+        runtime_mode="cloud" if cloud else "local",
         token_hash=sha256(raw_token.encode("utf-8")).hexdigest(),
         check_interval_seconds=check_interval_seconds,
         created_at=now,
-        expires_at=now + timedelta(minutes=30),
+        expires_at=now + timedelta(minutes=15 if cloud else 30),
     )
     db.add(enrollment)
     db.flush()
@@ -91,6 +98,8 @@ def _new_setup_archive(db: Session, computer: Computer, check_interval_seconds: 
         server_url=_agent_server_url(settings),
         ca_certificate_path=settings.monitoring_lan_ca_certificate_path,
         check_interval_seconds=check_interval_seconds,
+        cloud=cloud,
+        computer_id=computer.id,
     )
 
 
@@ -190,7 +199,7 @@ def registered_devices(request: Request, response: Response, db: Session = Depen
             "operating_system": computer.operating_system,
             "connection_status": "online" if connected else "offline",
             "awaiting_first_connection": computer.monitoring_enabled and computer.last_seen_at is None,
-            "diagnostic_status": computer.status,
+            "diagnostic_status": ("offline" if not computer.monitoring_enabled else classify_computer(computer, latest_diagnostics(db, computer.id, max_age_seconds=settings.monitoring_diagnostic_stale_seconds), settings, now=now)) if settings.is_cloud_runtime else computer.status,
             "diagnostic_data_state": diagnostic_data_state,
             "last_seen_at": computer.last_seen_at,
             "credential_status": device_credential_status(db, computer, now),
@@ -232,7 +241,7 @@ def eligible_monitoring_computers(request: Request, db: Session = Depends(get_db
 def provision_monitoring_device(payload: MonitoringDeviceProvisionRequest, request: Request, db: Session = Depends(get_db)):
     settings = get_settings()
     _require_operator(request, db, settings, mutation=True)
-    if not settings.monitoring_lan_enabled:
+    if not settings.monitoring_lan_enabled and not (settings.is_cloud_runtime and settings.cloud_agent_enabled):
         raise HTTPException(status_code=409, detail={"code": "secure_lan_not_configured", "message": "Enable secure LAN monitoring with ./configure-labnexus-lan.sh before registering a device for remote setup."})
     if payload.existing_computer_id is not None:
         computer = db.scalar(select(Computer).options(joinedload(Computer.lab)).where(
@@ -240,6 +249,8 @@ def provision_monitoring_device(payload: MonitoringDeviceProvisionRequest, reque
         ))
         if computer is None or computer.lab.is_demo:
             raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "The selected real computer was not found."})
+        if settings.is_cloud_runtime:
+            computer = lock_cloud_computer(db, computer.id)
         existing_credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
         if existing_credential is not None and existing_credential.is_active:
             raise HTTPException(status_code=409, detail={"code": "agent_credential_active", "message": "This computer already has an active agent credential."})
@@ -289,6 +300,8 @@ def download_monitoring_setup(computer_id: int, payload: DeviceRevocationRequest
     ))
     if computer is None or computer.lab.is_demo:
         raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "The selected real computer was not found."})
+    if settings.is_cloud_runtime:
+        computer = lock_cloud_computer(db, computer_id)
     credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
     if credential is not None and credential.is_active:
         raise HTTPException(status_code=409, detail={"code": "agent_credential_active", "message": "Revoke the active agent credential before reprovisioning this device."})
@@ -306,6 +319,10 @@ def revoke_monitoring_device(computer_id: int, payload: DeviceRevocationRequest,
     computer = db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(False), Computer.deleted_at.is_(None)))
     if computer is None:
         raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "A real registered monitoring device was not found."})
+    if settings.is_cloud_runtime:
+        computer = lock_cloud_computer(db, computer_id)
+        if computer is None or computer.deleted_at is not None:
+            raise HTTPException(404, "Device not found.")
     now = utc_now()
     credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
     if credential is not None:
@@ -320,6 +337,30 @@ def revoke_monitoring_device(computer_id: int, payload: DeviceRevocationRequest,
     return {"computer_id": computer.id, "credential_status": "deactivated", "revoked_at": now}
 
 
+@router.post("/api/monitoring/devices/{computer_id}/rotate", summary="Rotate a cloud device credential and issue a new setup")
+def rotate_monitoring_device(computer_id: int, payload: DeviceRevocationRequest, request: Request, db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not settings.is_cloud_runtime or not settings.cloud_agent_enabled:
+        raise HTTPException(403, "Cloud credential rotation is disabled.")
+    _require_operator(request, db, settings, mutation=True)
+    computer = lock_cloud_computer(db, computer_id)
+    if computer is None or computer.deleted_at is not None or computer.lab.is_demo:
+        raise HTTPException(404, "Device not found.")
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer_id,
+                                                          AgentCredential.runtime_mode == "cloud"))
+    if credential is None or not credential.is_active:
+        raise HTTPException(409, "An active cloud credential is required to rotate.")
+    credential.is_active = False
+    credential.extended_consent = credential.icons_consent = False
+    db.flush()
+    archive = _new_setup_archive(db, computer, 60, settings)
+    computer.last_seen_at = None
+    computer.status = "unchecked"
+    computer.monitoring_enabled = True
+    db.commit()
+    return _setup_download(computer, archive, server_url=_agent_server_url(settings))
+
+
 @router.delete("/api/monitoring/devices/{computer_id}", summary="Remove a real device from the active registry while preserving history")
 def delete_monitoring_device(computer_id: int, payload: DeviceDeletionRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     settings = get_settings()
@@ -332,6 +373,10 @@ def delete_monitoring_device(computer_id: int, payload: DeviceDeletionRequest, r
     ))
     if computer is None:
         raise HTTPException(status_code=404, detail={"code": "monitoring_device_not_found", "message": "An active registered monitoring device was not found."})
+    if settings.is_cloud_runtime:
+        computer = lock_cloud_computer(db, computer_id)
+        if computer is None or computer.deleted_at is not None:
+            raise HTTPException(404, "Device not found.")
     has_credential = db.scalar(select(AgentCredential.id).where(AgentCredential.computer_id == computer.id).limit(1))
     has_enrollment = db.scalar(select(AgentEnrollment.id).where(AgentEnrollment.computer_id == computer.id).limit(1))
     if has_credential is None and has_enrollment is None:
@@ -371,14 +416,26 @@ def update_monitoring_device(computer_id: int, payload: MonitoringDeviceUpdateRe
 def enroll_agent(payload: AgentEnrollmentRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     settings = get_settings()
     require_agent_transport(request, settings)
-    if not settings.is_local_runtime:
+    cloud = settings.is_cloud_runtime and settings.cloud_agent_enabled
+    if not settings.is_local_runtime and not cloud:
         raise HTTPException(status_code=503, detail={"code": "monitoring_pilot_disabled", "message": "Real-device enrollment is disabled in hosted environments."})
+    if cloud:
+        from app.services.cloud_access import rate_limit
+        rate_limit(db, settings, ("cloud-agent-enrollment", 60))
+    mode = "cloud" if cloud else "local"
     now = utc_now()
     grant_hash = sha256(payload.enrollment_token.get_secret_value().encode("utf-8")).hexdigest()
-    grant = db.scalar(select(AgentEnrollment).where(AgentEnrollment.token_hash == grant_hash))
+    grant_query = select(AgentEnrollment).where(AgentEnrollment.token_hash == grant_hash, AgentEnrollment.runtime_mode == mode)
+    grant = db.scalar(grant_query)
     if grant is None or grant.consumed_at is not None or grant.revoked_at is not None or grant.expires_at <= now:
         raise HTTPException(status_code=401, detail={"code": "enrollment_invalid", "message": "The setup code is invalid, expired, or already used. Request a new setup package from the LabNexus operator."})
-    computer = db.scalar(select(Computer).where(Computer.id == grant.computer_id, Computer.is_demo.is_(False)))
+    computer = (lock_cloud_computer(db, grant.computer_id) if cloud else
+                db.scalar(select(Computer).where(Computer.id == grant.computer_id, Computer.is_demo.is_(False))))
+    if cloud:
+        grant = db.scalar(grant_query.execution_options(populate_existing=True))
+        now = utc_now()
+        if grant is None or grant.consumed_at is not None or grant.revoked_at is not None or grant.expires_at <= now:
+            raise HTTPException(401, "The setup code is invalid, expired, or already used.")
     if computer is None or computer.lab.is_demo or computer.deleted_at is not None or not computer.monitoring_enabled:
         raise HTTPException(status_code=401, detail={"code": "enrollment_invalid", "message": "The setup code is invalid, expired, or already used."})
     credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id))
@@ -397,14 +454,24 @@ def enroll_agent(payload: AgentEnrollmentRequest, request: Request, response: Re
     raw_agent_token = secrets.token_urlsafe(32)
     token_hash = sha256(raw_agent_token.encode("utf-8")).hexdigest()
     if credential is None:
-        db.add(AgentCredential(computer_id=computer.id, token_hash=token_hash, is_active=True))
+        db.add(AgentCredential(computer_id=computer.id, token_hash=token_hash, is_active=True, runtime_mode=mode))
     else:
         credential.token_hash = token_hash
         credential.is_active = True
         credential.last_used_at = None
+        credential.runtime_mode = mode
+        if cloud:
+            credential.extended_consent = credential.icons_consent = False
+            credential.created_at = now
+    if cloud:
+        computer.last_seen_at = None
+        computer.status = "unchecked"
+    result = {"computer_id": computer.id, "pc_code": computer.pc_code, "agent_token": raw_agent_token}
+    if cloud:
+        db.commit()
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Pragma"] = "no-cache"
-    return {"computer_id": computer.id, "pc_code": computer.pc_code, "agent_token": raw_agent_token}
+    return result
 
 
 @router.post("/api/agent/heartbeat", summary="Record an authenticated computer heartbeat")
@@ -419,6 +486,30 @@ def heartbeat(
     credential = authenticate_agent(db, token)
     now = utc_now()
     computer = credential.computer
+    if get_settings().is_cloud_runtime:
+        extended, icons = payload.extended_monitoring_enabled, payload.application_icons_enabled
+        if (extended is None or icons is None or payload.hostname_reporting_enabled is None
+                or (icons and not extended) or (payload.hostname and not payload.hostname_reporting_enabled)):
+            raise HTTPException(422, "Explicit device collection settings are required.")
+        credential.extended_consent, credential.icons_consent = extended, icons
+        if not payload.hostname_reporting_enabled:
+            computer.hostname = None
+        if not extended:
+            db.execute(delete(MonitoringSnapshot).where(MonitoringSnapshot.computer_id == computer.id))
+            capability = db.get(AgentMonitoringCapability, computer.id)
+            if capability:
+                capability.extended_enabled = False
+                capability.reported_at = now
+        elif not icons:
+            snapshot = db.get(MonitoringSnapshot, computer.id)
+            if snapshot:
+                data = dict(snapshot.payload)
+                for group in ("software", "activity"):
+                    data[group] = [{k: v for k, v in item.items() if k != "icon_sha256"} for item in data.get(group, [])]
+                data["icon_collection"] = None
+                snapshot.payload = data
+        if not icons:
+            db.execute(delete(ComputerIcon).where(ComputerIcon.computer_id == computer.id))
     computer.last_seen_at = now
     if payload.operating_system:
         computer.operating_system = payload.operating_system
@@ -426,13 +517,19 @@ def heartbeat(
         computer.hostname = payload.hostname
     credential.last_used_at = now
     computer.status = classify_computer(computer, latest_diagnostics(db, computer.id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds), get_settings(), now=now)
-    return {"computer_id": computer.id, "pc_code": computer.pc_code, "received_at": now}
+    result = {"computer_id": computer.id, "pc_code": computer.pc_code, "received_at": now}
+    if get_settings().is_cloud_runtime:
+        db.commit()
+    return result
 
 
 def _icon_agent(request, authorization, db):
     require_agent_transport(request, get_settings())
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
-    return authenticate_agent(db, token)
+    credential = authenticate_agent(db, token)
+    if get_settings().is_cloud_runtime and not (credential.extended_consent and credential.icons_consent):
+        raise HTTPException(403, "Application icon collection is not authorized.")
+    return credential
 
 
 @router.post("/api/agent/icons/check", summary="Check the authenticated device's cached icon hashes")
@@ -442,10 +539,7 @@ def check_icons(payload: IconCheckRequest, request: Request,
     return {"missing": sorted(set(payload.hashes) - owned_hashes(db, credential.computer_id, payload.hashes))}
 
 
-@router.post("/api/agent/icons", summary="Upload validated application icons for the authenticated device")
-async def upload_icons(request: Request, authorization: Annotated[str | None, Header()] = None,
-                       db: Session = Depends(get_db)):
-    credential = _icon_agent(request, authorization, db)
+async def _icon_payload(request: Request):
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
@@ -455,7 +549,22 @@ async def upload_icons(request: Request, authorization: Annotated[str | None, He
         payload = IconUploadRequest.model_validate_json(body)
     except ValidationError:
         raise HTTPException(422, {"code": "invalid_icon_upload", "message": "Invalid icon upload."}) from None
-    save_icons(db, credential.computer_id, payload.icons)
+    return payload
+
+
+@router.post("/api/agent/icons", summary="Upload validated application icons for the authenticated device")
+async def upload_icons(request: Request, authorization: Annotated[str | None, Header()] = None,
+                       db: Session = Depends(get_db)):
+    # Authenticate before reading the body (including malformed unauthenticated
+    # uploads). Keep PostgreSQL row-lock waits off the event loop.
+    from starlette.concurrency import run_in_threadpool
+    credential = await run_in_threadpool(_icon_agent, request, authorization, db)
+    payload = await _icon_payload(request)
+    def persist():
+        save_icons(db, credential.computer_id, payload.icons)
+        if get_settings().is_cloud_runtime:
+            db.commit()
+    await run_in_threadpool(persist)
     return {"accepted": len(payload.icons)}
 
 
@@ -471,6 +580,12 @@ def read_icon(computer_id: int, digest: str, request: Request,
     if (computer is None or computer.is_demo or computer.deleted_at is not None or
             (allowed_labs is not None and computer.lab_id not in allowed_labs)):
         raise HTTPException(404, "Icon not found.")
+    if settings.is_cloud_runtime:
+        credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer_id,
+            AgentCredential.runtime_mode == "cloud", AgentCredential.is_active.is_(True),
+            AgentCredential.extended_consent.is_(True), AgentCredential.icons_consent.is_(True)))
+        if not credential:
+            raise HTTPException(404, "Icon not found.")
     if len(digest) != 64 or not owned_hashes(db, computer_id, [digest]):
         raise HTTPException(404, "Icon not found.")
     icon = db.get(MonitoringIcon, digest)
@@ -495,6 +610,28 @@ def ingest_diagnostics(
     credential = authenticate_agent(db, token)
     now = utc_now()
     cutoff = now - timedelta(days=1)
+    cloud = get_settings().is_cloud_runtime
+    if cloud:
+        if payload.report_id is None or payload.extended_monitoring_enabled is None:
+            raise HTTPException(422, "Cloud diagnostics require a report identifier and explicit collection setting.")
+        if payload.extended_monitoring_enabled != credential.extended_consent:
+            raise HTTPException(403, "Send current device collection settings before diagnostics.")
+        if payload.telemetry and not credential.extended_consent:
+            raise HTTPException(403, "Extended monitoring is not authorized.")
+        if payload.telemetry and (
+            payload.icon_references_unchanged or any(item.icon_sha256 for item in payload.telemetry.software + payload.telemetry.activity)
+        ) and not credential.icons_consent:
+            raise HTTPException(403, "Application icon collection is not authorized.")
+        if len({item.check_name for item in payload.diagnostics}) != len(payload.diagnostics):
+            raise HTTPException(422, "Duplicate diagnostic check in report.")
+        report_id = str(payload.report_id)
+        fingerprint = sha256(json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        receipt = db.get(CloudAgentReport, (credential.computer_id, report_id))
+        if receipt:
+            if receipt.payload_hash != fingerprint:
+                raise HTTPException(409, "Report identifier already used for different observations.")
+            return {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id,
+                    "received_at": receipt.received_at, "status": credential.computer.status}
     inventory_at = payload.telemetry.inventory_checked_at if payload.telemetry else None
     if inventory_at is not None and (inventory_at.tzinfo is None or inventory_at < cutoff or inventory_at > now + timedelta(minutes=5)):
         raise HTTPException(status_code=422, detail={"code": "invalid_inventory_time", "message": "Inventory timestamps must be timezone-aware and within the previous 24 hours."})
@@ -517,13 +654,19 @@ def ingest_diagnostics(
             checked_at=checked,
             received_at=now,
         ))
+    if cloud:
+        db.add(CloudAgentReport(computer_id=credential.computer_id, report_id=report_id,
+                               payload_hash=fingerprint, received_at=now))
     credential.last_used_at = now
     credential.computer.last_seen_at = now
-    store_telemetry(db, credential.computer_id, payload, now)
+    store_telemetry(db, credential.computer_id, payload, now, cloud=cloud)
     db.flush()
     current = latest_diagnostics(db, credential.computer_id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds)
     credential.computer.status = classify_computer(credential.computer, current, get_settings(), now=now)
-    return {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id, "received_at": now, "status": credential.computer.status}
+    result = {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id, "received_at": now, "status": credential.computer.status}
+    if cloud:
+        db.commit()
+    return result
 
 
 @router.get("/api/monitoring/status", response_model=MonitoringStatusResponse, summary="Get live agent data for the local monitoring pilot")
@@ -562,7 +705,7 @@ def monitoring_status(
     for computer in computers:
         historical = latest_diagnostics(db, computer.id, max_age_seconds=None)
         current = latest_diagnostics(db, computer.id, max_age_seconds=settings.monitoring_diagnostic_stale_seconds)
-        status = classify_computer(computer, current, settings)
+        status = "offline" if settings.is_cloud_runtime and not computer.monitoring_enabled else classify_computer(computer, current, settings)
         now = utc_now()
         heartbeat_age = now - computer.last_seen_at if computer.last_seen_at else None
         connection_status = (
@@ -573,6 +716,19 @@ def monitoring_status(
         )
         advanced, resource_history = telemetry_view(db, computer.id, now, settings.monitoring_diagnostic_stale_seconds) if computer_id is not None else (None, [])
         capability = db.get(AgentMonitoringCapability, computer.id) if computer_id is not None else None
+        extended_state = ("enabled" if capability.extended_enabled else "disabled") if capability else "unknown"
+        if settings.is_cloud_runtime and computer_id is not None:
+            cloud_credential = db.scalar(select(AgentCredential).where(AgentCredential.computer_id == computer.id,
+                AgentCredential.runtime_mode == "cloud", AgentCredential.is_active.is_(True)))
+            extended_state = ("enabled" if cloud_credential.extended_consent else "disabled") if cloud_credential and computer.last_seen_at else "unknown"
+            if not cloud_credential or not cloud_credential.extended_consent:
+                advanced = None
+            elif advanced and not cloud_credential.icons_consent:
+                data = dict(advanced["data"])
+                for group in ("software", "activity"):
+                    data[group] = [{k:v for k,v in item.items() if k != "icon_sha256"} for item in data.get(group, [])]
+                data["icon_collection"] = None
+                advanced = {**advanced, "data": data}
         output.append({
             "computer_id": computer.id,
             "pc_code": computer.pc_code,
@@ -586,7 +742,7 @@ def monitoring_status(
             "last_seen_at": computer.last_seen_at,
             "latest_diagnostic_at": max((d.received_at for d in historical), default=None),
             "advanced": advanced,
-            "extended_monitoring_state": ("enabled" if capability.extended_enabled else "disabled") if capability else "unknown",
+            "extended_monitoring_state": extended_state,
             "resource_history": resource_history,
             "diagnostics": [{
                 "id": row.id, "check_name": row.check_name, "check_category": row.check_category,

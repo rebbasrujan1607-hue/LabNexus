@@ -1,16 +1,18 @@
 """Build narrowly scoped, sensitive onboarding bundles for authorized local agents."""
 
 import io
+import hashlib
 import json
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.config import BACKEND_DIR
 
 
 def build_agent_setup_package(*, pc_code: str, display_name: str, operating_system: str,
-                              enrollment_token: str, server_url: str, ca_certificate_path: str,
-                              check_interval_seconds: int) -> bytes:
+                              enrollment_token: str, server_url: str, ca_certificate_path: str | None,
+                              check_interval_seconds: int, cloud: bool = False, computer_id: int | None = None) -> bytes:
     """Package only the read-only agent, one-use enrollment config and public TLS CA."""
     agent_root = BACKEND_DIR.parent / "lab-agent"
     config = {
@@ -23,14 +25,27 @@ def build_agent_setup_package(*, pc_code: str, display_name: str, operating_syst
         "application_icons_enabled": False,
         "ca_bundle": "labnexus-ca.pem",
     }
+    if cloud:
+        if computer_id is None or not server_url.startswith("https://"):
+            raise ValueError("Cloud setup requires an HTTPS origin and a registered device.")
+        config.pop("ca_bundle")
+        if urlsplit(server_url).hostname in {"127.0.0.1", "::1", "localhost"}:
+            config["cloud_isolated_test"] = True
+        config.update(runtime_mode="cloud", expected_computer_id=computer_id,
+                      installation_id=f"cloud-{hashlib.sha256(server_url.encode()).hexdigest()[:12]}-{computer_id}")
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for filename in ("agent.py", "checks.py", "advanced.py", "windows_activity.py", "application_icons.py", "client.py", "config.py", "requirements.txt"):
+        for filename in ("agent.py", "checks.py", "advanced.py", "windows_activity.py", "application_icons.py", "client.py", "config.py", "credential_store.py", "requirements.txt"):
             archive.write(agent_root / filename, filename)
-        archive.write(agent_root / "Update-LabNexus-Server.ps1", "Update-LabNexus-Server.ps1")
+        if not cloud:
+            archive.write(agent_root / "Update-LabNexus-Server.ps1", "Update-LabNexus-Server.ps1")
         archive.writestr("config.json", json.dumps(config, indent=2) + "\n")
-        archive.write(ca_certificate_path, "labnexus-ca.pem")
-        archive.writestr("README-INSTALL.txt", _instructions(pc_code, display_name, operating_system, server_url))
+        if not cloud:
+            archive.write(ca_certificate_path, "labnexus-ca.pem")
+        instructions = _instructions(pc_code, display_name, operating_system, server_url)
+        if cloud:
+            instructions += "\nCloud Mode: public HTTPS certificate verification is mandatory. No LAN CA or LAN endpoint updater is included. This isolated-only package expires in 15 minutes. Stop the old agent before reinstalling a rotated package. Hosted activation is not approved. For a disposable loopback test with a private test CA, follow docs/CLOUD_MODE_PHASE5.md; never disable certificate verification.\n"
+        archive.writestr("README-INSTALL.txt", instructions)
         _write_script(archive, "install-macos.command", _MAC_INSTALL, executable=True)
         _write_script(archive, "install-linux.sh", _LINUX_INSTALL, executable=True)
         archive.writestr("Install-LabNexus.ps1", _WINDOWS_INSTALL)
@@ -61,7 +76,8 @@ def _instructions(pc_code: str, display_name: str, operating_system: str, server
 _MAC_INSTALL = r'''#!/bin/bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd -P)"
-CODE="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["computer_code"])' "$ROOT/config.json")"
+umask 077
+CODE="$(python3 -c 'import json,sys,re;v=json.load(open(sys.argv[1]));c=v.get("installation_id",v["computer_code"]);assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",c);print(c)' "$ROOT/config.json")"
 echo "Read-only collection: operating system, CPU, RAM, root-volume storage, a single configured network connectivity probe, and supported software/service availability checks. The agent does not read personal files, record audio, control this computer, or accept remote commands."
 read -r -p "I am authorized to configure monitoring for this computer. Continue? [y/N] " CONSENT
 if [[ "$CONSENT" != "y" && "$CONSENT" != "Y" ]]; then echo "Cancelled before agent installation."; exit 0; fi
@@ -69,10 +85,14 @@ APP="$HOME/Library/Application Support/LabNexus/agents/$CODE"
 LOGDIR="$HOME/Library/Logs/LabNexus/agents/$CODE"
 mkdir -p "$APP" "$LOGDIR" "$HOME/Library/LaunchAgents"
 chmod 700 "$APP" "$LOGDIR"
+if [[ "$CODE" == cloud-* ]] && [ -e "$APP/.labnexus-agent.lock" ]; then
+  python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a+b"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)' "$APP/.labnexus-agent.lock" || { echo "Stop the existing agent before replacing its configuration."; exit 1; }
+fi
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements.txt"
-for file in agent.py checks.py advanced.py windows_activity.py application_icons.py client.py config.py requirements.txt config.json labnexus-ca.pem status-agent.sh uninstall-agent.sh; do cp "$ROOT/$file" "$APP/$file"; done
-chmod 600 "$APP/config.json" "$APP/labnexus-ca.pem"
+for file in agent.py checks.py advanced.py windows_activity.py application_icons.py client.py config.py credential_store.py requirements.txt config.json status-agent.sh uninstall-agent.sh; do cp "$ROOT/$file" "$APP/$file"; done
+chmod 600 "$APP/config.json"
+if [ -f "$ROOT/labnexus-ca.pem" ]; then cp "$ROOT/labnexus-ca.pem" "$APP/"; chmod 600 "$APP/labnexus-ca.pem"; fi
 echo "Extended monitoring adds installed software, Python package names, process names, window presence and battery details. No window titles or contents are sent."
 read -r -p "Enable extended monitoring on this authorized computer? [y/N] " EXTENDED
 if [[ "$EXTENDED" == "y" || "$EXTENDED" == "Y" ]]; then
@@ -95,6 +115,8 @@ set -euo pipefail
 APP="$APP"
 if [ -f "\$APP/agent.pid" ]; then PID=\$(cat "\$APP/agent.pid"); CMD=\$(ps -p "\$PID" -o command= 2>/dev/null || true); case "\$CMD" in *"\$APP/agent.py"*) kill -TERM "\$PID"; rm -f "\$APP/agent.pid"; echo "LabNexus agent stopped.";; *) echo "PID does not identify this agent; left untouched."; exit 1;; esac; else echo "LabNexus agent is not running."; fi
 EOF
+# A Cloud installer must also stop a login-managed instance before rotation.
+if [[ "$CODE" == cloud-* ]]; then cp "$ROOT/stop-agent.sh" "$APP/stop-agent.sh"; fi
 chmod 700 "$APP/start-agent.sh" "$APP/stop-agent.sh" "$APP/status-agent.sh" "$APP/uninstall-agent.sh"
 read -r -p "Start automatically at your next login? [y/N] " ANSWER
 AUTO_START=0
@@ -123,17 +145,22 @@ echo "Installation complete for $CODE."
 _LINUX_INSTALL = r'''#!/bin/bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd -P)"
-CODE="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["computer_code"])' "$ROOT/config.json")"
+umask 077
+CODE="$(python3 -c 'import json,sys,re;v=json.load(open(sys.argv[1]));c=v.get("installation_id",v["computer_code"]);assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",c);print(c)' "$ROOT/config.json")"
 echo "Read-only collection: operating system, CPU, RAM, root-volume storage, a single configured network connectivity probe, and supported software/service availability checks. No personal files or remote commands are used."
 read -r -p "I am authorized to configure monitoring for this computer. Continue? [y/N] " CONSENT
 if [[ "$CONSENT" != "y" && "$CONSENT" != "Y" ]]; then echo "Cancelled before agent installation."; exit 0; fi
 APP="${XDG_DATA_HOME:-$HOME/.local/share}/labnexus/agents/$CODE"
 LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/labnexus/agents/$CODE"
 mkdir -p "$APP" "$LOGDIR"; chmod 700 "$APP" "$LOGDIR"
+if [[ "$CODE" == cloud-* ]] && [ -e "$APP/.labnexus-agent.lock" ]; then
+  python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a+b"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)' "$APP/.labnexus-agent.lock" || { echo "Stop the existing agent before replacing its configuration."; exit 1; }
+fi
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements.txt"
-cp "$ROOT"/{agent.py,checks.py,advanced.py,windows_activity.py,application_icons.py,client.py,config.py,requirements.txt,config.json,labnexus-ca.pem} "$APP/"
-chmod 600 "$APP/config.json" "$APP/labnexus-ca.pem"
+cp "$ROOT"/{agent.py,checks.py,advanced.py,windows_activity.py,application_icons.py,client.py,config.py,credential_store.py,requirements.txt,config.json} "$APP/"
+chmod 600 "$APP/config.json"
+if [ -f "$ROOT/labnexus-ca.pem" ]; then cp "$ROOT/labnexus-ca.pem" "$APP/"; chmod 600 "$APP/labnexus-ca.pem"; fi
 echo "Extended monitoring adds software, Python package and process names, window presence and battery details. No window titles or contents are sent."
 read -r -p "Enable extended monitoring on this authorized computer? [y/N] " EXTENDED
 if [[ "$EXTENDED" == "y" || "$EXTENDED" == "Y" ]]; then
@@ -219,13 +246,37 @@ $Config = Get-Content (Join-Path $Root 'config.json') | ConvertFrom-Json
 Write-Host 'Read-only collection: OS, CPU, RAM, root-volume storage, one configured network probe, and supported software/service checks. No personal files or remote commands are used.'
 $Consent = Read-Host 'I am authorized to configure monitoring for this computer. Continue? [y/N]'
 if ($Consent -notmatch '^(y|Y)$') { Write-Host 'Cancelled before agent installation.'; exit 0 }
-$App = Join-Path $env:LOCALAPPDATA ("LabNexus\agents\" + $Config.computer_code)
-$LogDir = Join-Path $env:LOCALAPPDATA ("LabNexus\logs\" + $Config.computer_code)
+$Instance = if ($Config.installation_id) { $Config.installation_id } else { $Config.computer_code }
+if ($Instance -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$') { throw 'Invalid agent installation identity.' }
+$App = Join-Path $env:LOCALAPPDATA ("LabNexus\agents\" + $Instance)
+$LogDir = Join-Path $env:LOCALAPPDATA ("LabNexus\logs\" + $Instance)
 New-Item -ItemType Directory -Force -Path $App,$LogDir | Out-Null
-try { icacls $App /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null } catch { Write-Warning 'Could not tighten folder permissions. Use a private Windows user account and contact the administrator.' }
+if ($Config.runtime_mode -eq 'cloud') {
+  # Remove inherited and explicit permissions by installing a fresh protected DACL.
+  $Identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $Acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $Acl.SetAccessRuleProtection($true, $false)
+  $Rule = [System.Security.AccessControl.FileSystemAccessRule]::new($Identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+  $Acl.AddAccessRule($Rule)
+  Set-Acl -LiteralPath $App -AclObject $Acl
+  if (Test-Path (Join-Path $App 'Find-LabNexusProcess.ps1')) {
+    . (Join-Path $App 'Find-LabNexusProcess.ps1')
+    if (Find-LabNexusProcess $App) { throw 'Stop the existing agent before replacing its configuration.' }
+  }
+} else {
+  try { icacls $App /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null } catch { Write-Warning 'Could not tighten folder permissions. Use a private Windows user account and contact the administrator.' }
+}
 py -3 -m venv (Join-Path $App '.venv')
 & (Join-Path $App '.venv\Scripts\python.exe') -m pip install --disable-pip-version-check -r (Join-Path $Root 'requirements.txt')
-Copy-Item (Join-Path $Root 'agent.py'),(Join-Path $Root 'checks.py'),(Join-Path $Root 'advanced.py'),(Join-Path $Root 'application_icons.py'),(Join-Path $Root 'client.py'),(Join-Path $Root 'config.py'),(Join-Path $Root 'requirements.txt'),(Join-Path $Root 'config.json'),(Join-Path $Root 'labnexus-ca.pem'),(Join-Path $Root 'Start-LabNexus.ps1'),(Join-Path $Root 'Stop-LabNexus.ps1'),(Join-Path $Root 'Status-LabNexus.ps1'),(Join-Path $Root 'Uninstall-LabNexus.ps1'),(Join-Path $Root 'Update-LabNexus-Server.ps1') -Destination $App -Force
+Copy-Item (Join-Path $Root 'agent.py'),(Join-Path $Root 'checks.py'),(Join-Path $Root 'advanced.py'),(Join-Path $Root 'application_icons.py'),(Join-Path $Root 'client.py'),(Join-Path $Root 'config.py'),(Join-Path $Root 'credential_store.py'),(Join-Path $Root 'requirements.txt'),(Join-Path $Root 'config.json'),(Join-Path $Root 'Start-LabNexus.ps1'),(Join-Path $Root 'Stop-LabNexus.ps1'),(Join-Path $Root 'Status-LabNexus.ps1'),(Join-Path $Root 'Uninstall-LabNexus.ps1') -Destination $App -Force
+foreach ($Optional in @('labnexus-ca.pem','Update-LabNexus-Server.ps1')) { if (Test-Path (Join-Path $Root $Optional)) { Copy-Item (Join-Path $Root $Optional) -Destination $App -Force } }
+if ($Config.runtime_mode -eq 'cloud') {
+  $Private = Join-Path $App 'config.json'
+  $PrivateAcl = New-Object System.Security.AccessControl.FileSecurity
+  $PrivateAcl.SetAccessRuleProtection($true, $false)
+  $PrivateAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($Identity, 'FullControl', 'Allow'))
+  Set-Acl -LiteralPath $Private -AclObject $PrivateAcl
+}
 Copy-Item (Join-Path $Root 'windows_activity.py'),(Join-Path $Root 'Find-LabNexusProcess.ps1') -Destination $App -Force
 Write-Host 'Extended monitoring adds software, Python package and process names, window presence and battery details. No window titles or contents are sent.'
 $Extended = Read-Host 'Enable extended monitoring on this authorized computer? [y/N]'
@@ -243,7 +294,7 @@ if ($Answer -match '^(y|Y)$') { & (Join-Path $App 'Start-LabNexus.ps1') }
 $Answer = Read-Host 'Add current-user login startup? [y/N]'
 if ($Answer -match '^(y|Y)$') {
   $Startup = [Environment]::GetFolderPath('Startup')
-  $Launcher = Join-Path $Startup ("LabNexus-" + $Config.computer_code + '.cmd')
+  $Launcher = Join-Path $Startup ("LabNexus-" + $Instance + '.cmd')
   "powershell.exe -NoProfile -File `"$App\Start-LabNexus.ps1`"" | Set-Content -Encoding ASCII $Launcher
 }
 '''

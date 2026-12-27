@@ -97,7 +97,7 @@ def test_migration_head_schema_and_trigger_catalog(db_engine):
     with db_engine.connect() as connection:
         inspector = inspect(connection)
         assert set(inspector.get_table_names()) == set(Base.metadata.tables) | {"alembic_version"}
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0002_cloud_access"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0003_cloud_agent"
         statement = ("SELECT name FROM sqlite_master WHERE type='trigger'" if db_engine.dialect.name == "sqlite"
                      else "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal")
         assert set(connection.scalars(text(statement))) == {rule[0] for rule in RULES}
@@ -277,13 +277,16 @@ def test_legacy_sqlite_adoption_preserves_records_and_credentials(tmp_path):
         # Represent an existing unversioned installation, as before Phase 3.
         with engine.begin() as connection:
             connection.exec_driver_sql("DROP TABLE alembic_version")
-            for table in ("cloud_staff_identities", "cloud_student_grants", "cloud_rate_buckets"):
+            for table in ("cloud_staff_identities", "cloud_student_grants", "cloud_rate_buckets", "cloud_agent_reports"):
                 connection.exec_driver_sql(f"DROP TABLE {table}")
             for name, _, _, _ in RULES:
                 connection.exec_driver_sql(f"DROP TRIGGER {name}")
             connection.exec_driver_sql("ALTER TABLE computers DROP COLUMN monitoring_enabled")
             connection.exec_driver_sql("ALTER TABLE computers DROP COLUMN deleted_at")
             connection.exec_driver_sql("ALTER TABLE diagnostics DROP COLUMN metric_data")
+            connection.exec_driver_sql("ALTER TABLE agent_enrollments DROP COLUMN runtime_mode")
+            for field in ("runtime_mode", "extended_consent", "icons_consent"):
+                connection.exec_driver_sql(f"ALTER TABLE agent_credentials DROP COLUMN {field}")
         initialize_database(engine)
         initialize_database(engine)
         with Session(engine) as db:

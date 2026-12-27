@@ -63,7 +63,7 @@ export async function getHealth() {
         state: 'connected',
         label: 'Backend connected',
         detail: `Database connected · API ${payload.version ?? 'version unavailable'}`,
-        ...(payload.runtime_mode === 'cloud' ? { runtimeMode: 'cloud' } : {}),
+        ...(payload.runtime_mode === 'cloud' ? { runtimeMode: 'cloud', cloudAgentEnabled: payload.cloud_agent_enabled === true } : {}),
       }
     }
     if (payload?.database === 'unavailable' || payload?.status === 'degraded') {
@@ -98,11 +98,18 @@ export const getRegisteredMonitoringDevices = ({ signal } = {}) => requestJson('
 export const getMonitoringLabs = ({ signal } = {}) => requestJson('/api/monitoring/labs', { signal })
 export const getEligibleMonitoringComputers = ({ signal } = {}) => requestJson('/api/monitoring/eligible-computers', { signal })
 async function requestMonitoringPackage(path, body) {
+  if (cloudMode && API_BASE_URL && typeof window !== 'undefined' &&
+      new URL(API_BASE_URL, window.location.href).origin !== window.location.origin) {
+    throw new Error('Cloud Mode requires a same-origin API.')
+  }
+  const headers = { Accept: 'application/zip', 'Content-Type': 'application/json' }
+  if (cloudMode && cloudCsrf) headers['X-CSRF-Token'] = cloudCsrf
   let response
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       method: 'POST',
-      headers: { Accept: 'application/zip', 'Content-Type': 'application/json' },
+      headers,
+      ...(cloudMode ? { redirect: 'error', cache: 'no-store' } : {}),
       credentials: 'same-origin',
       body: JSON.stringify(body),
     })
@@ -114,12 +121,17 @@ async function requestMonitoringPackage(path, body) {
     try { payload = await response.json() } catch { /* retain safe generic response */ }
     const failure = new Error(String(payload?.detail?.message || payload?.error?.message || payload?.detail || `The API returned HTTP ${response.status}.`))
     failure.status = response.status
+    if (cloudMode && response.status === 401) {
+      cloudCsrf = null
+      if (typeof window !== 'undefined') window.dispatchEvent(new Event('labnexus:staff-expired'))
+    }
     throw failure
   }
   return { blob: await response.blob(), computerId: response.headers.get('X-LabNexus-Computer-Id'), serverUrl: response.headers.get('X-LabNexus-Server-URL') }
 }
 export const provisionMonitoringDevice = (payload) => requestMonitoringPackage('/api/monitoring/devices', payload)
 export const downloadMonitoringSetup = (computerId, confirm = true) => requestMonitoringPackage(`/api/monitoring/devices/${computerId}/setup`, { confirm })
+export const rotateMonitoringDevice = (computerId) => requestMonitoringPackage(`/api/monitoring/devices/${computerId}/rotate`, { confirm: true })
 export const revokeMonitoringDevice = (computerId) => requestJson(`/api/monitoring/devices/${computerId}/revoke`, { method: 'POST', body: { confirm: true } })
 export const deleteMonitoringDevice = (computerId) => requestJson(`/api/monitoring/devices/${computerId}`, { method: 'DELETE', body: { confirm: true } })
 export const updateMonitoringDevice = (computerId, body) => requestJson(`/api/monitoring/devices/${computerId}`, { method: 'PATCH', body })

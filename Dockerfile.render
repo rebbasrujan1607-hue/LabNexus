@@ -27,6 +27,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /app/data /app/frontend-dist \
     && useradd --system --uid 10001 --create-home labnexus
 COPY backend/app ./app
+COPY lab-agent/agent.py lab-agent/checks.py lab-agent/advanced.py lab-agent/windows_activity.py lab-agent/application_icons.py lab-agent/client.py lab-agent/config.py lab-agent/credential_store.py lab-agent/requirements.txt lab-agent/Update-LabNexus-Server.ps1 /lab-agent/
+COPY lab-agent/windows /lab-agent/windows
 COPY --from=frontend-build /src/frontend/dist ./frontend-dist
 RUN chown -R labnexus:labnexus /app
 USER labnexus

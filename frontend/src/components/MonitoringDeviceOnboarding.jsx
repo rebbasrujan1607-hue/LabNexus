@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Icon } from './Icon.jsx'
-import { downloadMonitoringSetup, getEligibleMonitoringComputers, getMonitoringLabs, provisionMonitoringDevice } from '../services/api.js'
+import { downloadMonitoringSetup, getEligibleMonitoringComputers, getMonitoringLabs, isCloudMode, provisionMonitoringDevice, rotateMonitoringDevice } from '../services/api.js'
 
 const initialForm = { lab_id: '', pc_code: '', display_name: '', operating_system: '', description: '', check_interval_seconds: 60, existing_computer_id: '', confirm_reprovision: false }
 
@@ -90,7 +90,7 @@ export function MonitoringDeviceOnboarding({ refresh }) {
         </> : <div className="monitoring-onboarding__success">
           <div className="monitoring-onboarding__steps"><span className="is-complete">1 · Registered</span><span className="is-current">2 · Install agent</span><span>3 · Await connection</span></div>
           <h3>{packageInfo.displayName} · {packageInfo.code}</h3>
-          <p>{packageInfo.os || 'Selected operating system'} · setup package is ready. It contains a 30-minute, single-use enrollment code and the public TLS certificate only.</p>
+          <p>{packageInfo.os || 'Selected operating system'} · setup package is ready. {isCloudMode() ? 'It contains a 15-minute, single-use enrollment code; public HTTPS certificate verification is required.' : 'It contains a 30-minute, single-use enrollment code and the public TLS certificate only.'}</p>
           <button className="button button--primary" onClick={() => savePackage(packageInfo, packageInfo.code)}>Download Agent Setup (.zip)</button>
           <div className="monitoring-onboarding__instructions"><strong>Next steps</strong><ol><li>Move the ZIP to the registered computer and do not share it.</li><li>Extract it and run the installer for that computer’s operating system.</li><li>Approve monitoring only after reviewing the included data collection notice.</li><li>Return here; the device will appear as awaiting connection until its authenticated heartbeat arrives.</li></ol></div>
           {packageInfo.serverUrl && <p className="monitoring-onboarding__server">Secure server: <code>{packageInfo.serverUrl}</code></p>}
@@ -104,5 +104,11 @@ export function MonitoringDeviceOnboarding({ refresh }) {
 
 export async function downloadExistingAgentSetup(computerId, code) {
   const result = await downloadMonitoringSetup(computerId, true)
+  savePackage(result, code)
+}
+
+
+export async function downloadRotatedAgentSetup(computerId, code) {
+  const result = await rotateMonitoringDevice(computerId)
   savePackage(result, code)
 }

@@ -27,5 +27,5 @@ def get_health():
         "application": settings.app_name,
         "version": settings.app_version,
         "database": "connected",
-        **({"runtime_mode": "cloud"} if settings.is_cloud_runtime else {}),
+        **({"runtime_mode": "cloud", "cloud_agent_enabled": settings.cloud_agent_enabled} if settings.is_cloud_runtime else {}),
     }

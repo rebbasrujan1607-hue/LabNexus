@@ -178,26 +178,36 @@ async def protect_cloud_boundary(request: Request, call_next):
         peer_local = False
     origins = request.headers.getlist("origin")
     unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
+    path = request.url.path
+    agent = path.startswith("/api/agent/")
+    agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics",
+                   "/api/agent/icons/check", "/api/agent/icons"}
+    enrollment_change = (request.method == "POST" and
+                         (path == "/api/monitoring/devices" or path.endswith(("/setup", "/revoke", "/rotate"))))
+    body_limit = {"/api/agent/diagnostics": 1024 * 1024, "/api/agent/icons": 720000}.get(path, 65536)
     if (not peer_local or forwarded or request.url.scheme != "https" or
             [value.lower() for value in request.headers.getlist("host")] != [host]):
         response = rejected(403, "Cloud transport is not trusted.")
-    elif (origins and origins != [current.app_public_base_url.rstrip("/")]) or (unsafe and not origins):
+    elif agent and (not current.cloud_agent_enabled or path not in agent_paths or request.method != "POST"):
+        response = rejected(403, "Cloud agent operations are disabled.")
+    elif agent and (origins or request.headers.get("cookie") or request.url.query
+                    or any(key.startswith("sec-fetch-") for key in request.headers)
+                    or len(request.headers.getlist("authorization")) > 1
+                    or request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json"):
+        response = rejected(403, "Agent requests require direct non-browser JSON transport.")
+    elif not agent and ((origins and origins != [current.app_public_base_url.rstrip("/")]) or (unsafe and not origins)):
         response = rejected(403, "A trusted HTTPS origin is required.")
     elif request.headers.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}:
         response = rejected(403, "Cross-site request rejected.")
-    elif request.url.path.startswith("/api/agent/"):
-        response = rejected(403, "Cloud agent operations are disabled until Phase 5.")
-    elif (request.method not in {"GET", "HEAD", "OPTIONS"} and
-          (request.url.path == "/api/monitoring/session" or
-           request.url.path == "/api/monitoring/devices" or
-           request.url.path.endswith("/setup") or request.url.path.endswith("/revoke")) and
-          request.url.path.startswith("/api/monitoring/")):
-        response = rejected(403, "Cloud device enrollment and shared operator sessions are disabled.")
-    elif unsafe and (request.headers.get("transfer-encoding") or
-                     len(request.headers.getlist("content-length")) > 1 or
-                     not request.headers.get("content-length", "0").isdigit() or
-                     len(request.headers.get("content-length", "0")) > 8 or
-                     int(request.headers.get("content-length", "0")) > 65536):
+    elif unsafe and path == "/api/monitoring/session":
+        response = rejected(403, "Shared operator sessions are disabled in Cloud Mode.")
+    elif enrollment_change and path.startswith("/api/monitoring/") and not current.cloud_agent_enabled:
+        response = rejected(403, "Cloud device enrollment is disabled.")
+    elif unsafe and (request.headers.get("transfer-encoding") or request.headers.get("content-encoding")
+                     or len(request.headers.getlist("content-length")) > 1
+                     or not request.headers.get("content-length", "0").isdigit()
+                     or len(request.headers.get("content-length", "0")) > 8
+                     or int(request.headers.get("content-length", "0")) > body_limit):
         response = rejected(413, "Request body is too large or has an unsupported framing.")
     else:
         # Bound actual bytes too; Content-Length is not proof of body size.
@@ -207,10 +217,10 @@ async def protect_cloud_boundary(request: Request, call_next):
             if unsafe:
                 async for chunk in request.stream():
                     size += len(chunk)
-                    if size > 65536:
+                    if size > body_limit:
                         break
                     chunks.append(chunk)
-            if size > 65536:
+            if size > body_limit:
                 response = rejected(413, "Request body is too large.")
             else:
                 if unsafe:

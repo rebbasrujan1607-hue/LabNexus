@@ -9,6 +9,136 @@ not deployed. Keep hosted mode, agent access, student access and external AI
 disabled. No migration, provisioning, billing change or hosted database write
 is authorized by this phase.
 
+## Phase 8B.2 — CPU metadata mismatch: inactive diagnostic quarantine
+
+**Authoritative baseline:** `cloud-mode-development` at
+`36bcc9fe23ce145823531080aeba80602d19a540`. The 8B.1 hosted diagnostic
+reported only `RENDER_CPU_COUNT=false`, classification `unexpected_numeric`,
+and `matches=false`. The operator confirms the Free Docker web service in
+the Dashboard. The raw numeric value is unknown; do not infer it from the
+classification. The previous Phase 7 deployment remains live.
+
+### Evidence: plan identification is not CPU identification
+
+| Evidence | Finding and decision |
+|---|---|
+| [Render compute plans](https://render.com/docs/compute-plans) and [default variables](https://render.com/docs/environment-variables) | The Free web plan lists 0.1 CPU / 512 MB; the CPU variable is plan-based. The real observation conflicts with that expectation. There is no documented alternative exact Free CPU value to authorize. Do not guess a value, relax to a range, infer from WEB_CONCURRENCY, or rely on an undocumented internal variable. |
+| [Render Free limitations](https://render.com/docs/free) and [private networking](https://render.com/docs/private-network) | The actual security condition is exclusion of private inbound network traffic, not CPU speed or quota. Paid web services can receive internal traffic. [Public ingress](https://render.com/docs/web-services#connecting-from-the-public-internet) documents HTTPS termination and HTTP redirect at the edge. Dashboard confirmation is useful operator evidence but not automatic per-instance enforcement. |
+| [Render service API](https://api-docs.render.com/reference/retrieve-service) and [service fields](https://api-docs.render.com/reference/service-fields) | The authenticated service metadata exposes a plan field (e.g., `serviceDetails.plan`), service ID/type, URL, runtime and related configuration. This is the stronger control-plane source; it is not derived from CPU. Render documents [plan changes require a successful deploy](https://render.com/docs/compute-plans#changing-a-services-compute-plan). Confirm whether returned plan is the effective plan of the exact running instance/deploy, not merely a pending desired configuration; published [deploy](https://api-docs.render.com/reference/retrieve-deploy) and [instance](https://api-docs.render.com/reference/list-instances) responses do not establish a per-instance plan field. |
+| [Render API key permissions](https://render.com/docs/api-keys) | Every API request requires an API key. A future verifier would need separately approved narrowly scoped Services Read access, not access to environment variables, credentials or writes. Bind the response to the provider service identity, canonical URL, Docker web type and effective Free plan; fail closed on unavailable, mismatched or stale proof. A check once at process startup may suffice only if Render confirms plan changes always require a new instance with a fresh verification and effective-plan binding; otherwise design invalidation before activation. No key/API client, schedule, or resource is introduced now. |
+| [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) | CPU quota/period, scheduler weight, CPU affinity and memory limits describe resource controls, not the provider's compute-plan identity or network routes. Render does not document a unique, stable Free-plan cgroup signature. Even an exact 0.1 quota and 512 MB cap cannot prove exclusive edge ingress. Runtime resource data may help Render support diagnose the mismatch but is not a substitute for plan verification. |
+
+**Conclusion:** no authoritative new active-ingress predicate can be justified
+within the no-new-credential/no-infrastructure constraints. Keep the original
+strict CPU check in the active trust path; it never treats an unexpected CPU
+value as Free. Ask Render support for the precise explanation and supported
+effective-plan attestation. Before any active hosted activation, separately
+approve and validate an authoritative plan/topology proof or provider-supported
+correction. Do not self-assert a plan or use numeric ranges.
+
+### Implemented safe correction — not a verified-plan replacement
+
+The existing Phase 8B outbound PostgreSQL probe does not require trusted
+inbound traffic. This patch decouples that **inactive read-only diagnostic**
+from successful active-ingress validation, with explicit opt-in
+`CLOUD_RENDER_UNVERIFIED_PLAN_DIAGNOSTIC=true` (default false). The only
+permitted discrepancy is the confirmed classification `unexpected_numeric`
+for a positive, syntactically valid number; this is **not** an allowlist of
+trusted CPUs. Missing, empty, malformed, zero, recognized paid allocation,
+corrected matching CPU while using this exceptional flag, and every other
+metadata/origin mismatch fail startup. All unrelated configuration validation
+continues. Do not enable the exceptional flag on another service.
+
+- Requires explicit Render Free profile and `CLOUD_CONNECTIVITY_DIAGNOSTIC=true`.
+  Incompatible with hosted activation, agent/student access, isolated test,
+  Local Mode, demo, protected preview, trusted proxy CIDRs or external AI.
+- `RENDER_CPU_COUNT=false` and `not_unverified_plan_diagnostic=false` remain in
+  the ingress report; `matches=false` and the request trust predicate remains
+  false for the entire quarantine even if CPU metadata later changes.
+- Startup admits only the one existing read-only TLS-verified database probe;
+  no migration, seed, administrator provisioning or readiness activation.
+  The startup guard blocks inconsistent activation, and middleware explicitly
+  rejects all hosted application requests whenever hosted activation is off
+  or quarantine is selected, regardless of a stale readiness flag.
+- No new public endpoint, header trust, network interpretation, raw CPU value,
+  environment dump, DSN, credentials, tokens, or API key. Existing Host,
+  Origin, HTTPS, CSRF, authorization, rate-limit and isolation rules remain
+  unchanged for ordinary verified active configurations.
+- The sanitized `LabNexus Phase 8B.2 ingress:` JSON line adds
+  `diagnostic_only_candidate` and the quarantine check. Candidate true means
+  the ingress validator permits an inactive diagnostic only; other settings
+  may still reject startup. It does not establish the Free plan or a secure
+  active topology.
+
+### Next safe procedure (requires separate approval before any commit/push/deploy)
+
+1. **MacBook Terminal:** enter the actual LabNexus repository, verify clean
+   `git status --short`, branch `cloud-mode-development`, and full checkpoint
+   `36bcc9fe23ce145823531080aeba80602d19a540`. Apply the Phase 8B.2 patch with
+   `git apply --check <patch>`, then `git apply <patch>` and
+   `git diff --check`. The targeted test command below is unchanged from 8B.1.
+   This workspace does not have Docker; do a local container build if available.
+2. After reviewing tests, stop for approval before committing, pushing or
+   deploying. If approved, commit/push only the existing development branch
+   and manually deploy the exact new commit to the **existing**
+   `labnexus-cloud-pilot` Free Docker service, Auto-Deploy Off. Verify its
+   canonical origin, existing Dockerfile and single TCP health port. Do not
+   change its compute plan or any provider-managed field.
+3. For this one explicitly approved inactive connectivity attempt, preserve the
+   existing Phase 8B cloud settings and restricted verified-TLS Neon DSN. Use:
+
+   | Setting | Value |
+   |---|---|
+   | CLOUD_RENDER_FREE_INGRESS | true |
+   | CLOUD_RENDER_UNVERIFIED_PLAN_DIAGNOSTIC | true |
+   | CLOUD_CONNECTIVITY_DIAGNOSTIC | true |
+   | CLOUD_HOSTED_ENABLED | false |
+   | CLOUD_AGENT_ENABLED | false |
+   | CLOUD_STUDENT_ENABLED | false |
+   | CLOUD_ISOLATED_TEST | false |
+   | AI_PROVIDER | disabled |
+
+   Keep `APP_PUBLIC_BASE_URL` and the sole `CORS_ORIGINS` as
+   `https://labnexus-cloud-pilot.onrender.com`; no proxy CIDRs or preview
+   credentials. Never create/override `RENDER_*` or `IS_PULL_REQUEST`.
+4. After the one approved deployment, inspect the private log. Expected:
+   `LabNexus Phase 8B.2 ingress:` with `matches=false`,
+   `diagnostic_only_candidate=true`, two false checks as described above.
+   Then inspect the existing `LabNexus Phase 8B connectivity:` boolean-only
+   result, and verify HTTP 503 `cloud_boundary` and `private, no-store`
+   at the public HTTPS health endpoint. No application records are accessible.
+   If another predicate fails, no diagnostic probe runs; stop and investigate.
+5. Share only the sanitized log records. Do not activate Cloud Mode or claim
+   verified Free ingress from successful DB connectivity. After capture,
+   disable the diagnostic and exceptional opt-ins only as part of a separately
+   approved rollback or verified-plan correction; disabling the probe alone
+   intentionally fails quarantine startup. Do not initiate a new deployment
+   unless approved. No Phase 8C migration is authorized here.
+
+### Verification scope
+
+The patch authoring environment used the exact latest GitHub checkpoint;
+all three files from the checkpoint and five additional deployment/security
+blobs matched GitHub. The targeted suites cover synthetic metadata,
+no-opt-in failure, valid opt-in quarantine, known paid/malformed/missing CPU
+and other predicate rejection, conflicting modes, zero public routes, a mocked
+single read-only probe, corrupted readiness/activation, forwarded-header
+and origin protection, and shared Local/Demo/preview regressions.
+The real hosted value of the CPU metadata, effective plan proof, and actual
+Neon connection remain unverified by this local environment.
+The synthetic value 0.2 in tests represents the observed classification only,
+not the actual runtime CPU; no provider variables were changed.
+
+Final targeted run: **174 passed, zero failures, three deliberately
+deselected** unrelated disposable PostgreSQL tests; one existing deprecation
+warning. Dockerfile CMD host-process startup simulations: **5/5 passed**.
+Four unsafe configurations rejected startup before the probe; the explicit
+quarantine started and returned HTTP 503, while its intentionally mismatched
+synthetic database target was refused before a DB connection. This was not a
+Docker container or actual hosted verification. No database migration, hosted
+DB write, real device enrollment, commit, push or deployment occurred.
+
+
 ## Phase 8B.1 — Render startup diagnostic correction
 
 **Authoritative implementation baseline:** `cloud-mode-development` at
@@ -71,7 +201,7 @@ request-time diagnostic logging. Existing inactive boundary, canonical Host,
 forwarding-header removal, HTTPS, staff/device authentication, CSRF, origin,
 rate limits and isolation are unchanged.
 
-### Exact next deployment — one approved attempt only
+### Historical 8B.1 deployment procedure (superseded by 8B.2 above)
 
 1. On the MacBook, verify `git branch --show-current` is
    `cloud-mode-development`, `git rev-parse HEAD` is

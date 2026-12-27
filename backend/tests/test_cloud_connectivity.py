@@ -52,7 +52,7 @@ def test_render_profile_rejects_environment_mismatch(render_environment, monkeyp
 
 def ingress_record(caplog):
     records = [record for record in caplog.records
-               if record.getMessage().startswith("LabNexus Phase 8B.1 ingress: ")]
+               if record.getMessage().startswith("LabNexus Phase 8B.2 ingress: ")]
     assert len(records) == 1
     return json.loads(records[0].getMessage().split(": ", 1)[1])
 
@@ -177,7 +177,7 @@ def test_render_sanitized_diagnostic_never_logs_arbitrary_metadata(render_enviro
 def test_ingress_report_not_emitted_without_explicit_opt_in(render_environment, caplog):
     with caplog.at_level(logging.INFO, logger="uvicorn.error"):
         hosted()
-    assert not any("Phase 8B.1 ingress" in record.getMessage() for record in caplog.records)
+    assert not any("Phase 8B.2 ingress" in record.getMessage() for record in caplog.records)
 
 
 def test_render_env_markers_alone_never_enable_ingress(render_environment):
@@ -278,6 +278,133 @@ def test_startup_diagnostic_is_opt_in_private_and_inactive(render_environment, m
     assert calls == [{"expected_database": "labnexus", "expected_role": "labnexus_runtime"}]
     assert "LabNexus Phase 8B connectivity: connected=true checks_completed=true" in caplog.text
     assert "synthetic:unused" not in caplog.text
+
+
+def quarantined_settings(**overrides):
+    config = dict(cloud_render_unverified_plan_diagnostic=True, cloud_connectivity_diagnostic=True)
+    return render_settings(**(config | overrides))
+
+
+def test_unverified_cpu_only_allows_explicit_outbound_diagnostic(render_environment, monkeypatch, caplog):
+    # Synthetic representative of the actual classification, not a claimed
+    # observation of its unknown numeric value.
+    monkeypatch.setenv("RENDER_CPU_COUNT", "0.2")
+    with pytest.raises(ValueError, match="Render Free ingress requires"):
+        render_settings(cloud_connectivity_diagnostic=True)
+    caplog.clear()
+    settings = quarantined_settings()
+    report = ingress_record(caplog)
+    assert report["diagnostic_only_candidate"] is True
+    assert report["matches"] is False
+    assert report["metadata"]["RENDER_CPU_COUNT"] == "unexpected_numeric"
+    assert {name for name, passed in report["checks"].items() if not passed} == {
+        "RENDER_CPU_COUNT", "not_unverified_plan_diagnostic"}
+    assert not settings.render_free_environment_matches
+    assert not settings.cloud_hosted_enabled and not settings.cloud_agent_enabled and not settings.cloud_student_enabled
+    assert not trusted_cloud_transport(make_request([("x-forwarded-proto", "https")]), settings)
+    # Even a later metadata correction cannot confer trust on quarantine.
+    monkeypatch.setenv("RENDER_CPU_COUNT", "0.1")
+    corrupted = settings.model_copy(update={"cloud_hosted_enabled": True})
+    assert not corrupted.render_free_environment_matches
+    req = make_request([("x-forwarded-proto", "https")])
+    assert not trusted_cloud_transport(req, corrupted)
+    assert req.scope["scheme"] == "http"
+
+
+@pytest.mark.parametrize("value", [None, "", "NaN", "0", "0.5", "0.50", "1", "2", "4", "8", "16", "32", "0.1"])
+def test_quarantine_rejects_other_cpu_classifications(render_environment, monkeypatch, caplog, value):
+    if value is None:
+        monkeypatch.delenv("RENDER_CPU_COUNT")
+    else:
+        monkeypatch.setenv("RENDER_CPU_COUNT", value)
+    with pytest.raises(ValueError, match="Render Free ingress requires"):
+        quarantined_settings()
+    report = ingress_record(caplog)
+    assert not report["matches"] and not report["diagnostic_only_candidate"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("RENDER", "false"), ("IS_PULL_REQUEST", "true"),
+    ("RENDER_SERVICE_TYPE", "pserv"), ("RENDER_EXTERNAL_HOSTNAME", "other.onrender.com"),
+    ("RENDER_EXTERNAL_URL", "https://other.onrender.com"),
+])
+def test_quarantine_cannot_mask_other_metadata_failure(render_environment, monkeypatch, caplog, key, value):
+    monkeypatch.setenv("RENDER_CPU_COUNT", "0.2")
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="Render Free ingress requires"):
+        quarantined_settings()
+    report = ingress_record(caplog)
+    assert not report["matches"] and not report["diagnostic_only_candidate"]
+    assert not report["checks"][key]
+
+
+@pytest.mark.parametrize("overrides", [
+    {"cloud_hosted_enabled": True},
+    {"cloud_agent_enabled": True},
+    {"cloud_student_enabled": True},
+    {"cloud_connectivity_diagnostic": False},
+    {"cloud_render_free_ingress": False},
+    {"cloud_trusted_proxy_cidrs": "192.0.2.10/32"},
+    {"cloud_isolated_test": True},
+    {"app_mode": "local"},
+    {"app_mode": "demo"},
+    {"demo_mode": True},
+    {"public_demo_enabled": True},
+    {"preview_auth_enabled": True},
+    {"ai_provider": "groq"},
+    {"database_url": "sqlite:///:memory:"},
+    {"cors_origins": "https://other.onrender.com"},
+])
+def test_quarantine_rejects_incompatible_profile(render_environment, monkeypatch, overrides):
+    monkeypatch.setenv("RENDER_CPU_COUNT", "0.2")
+    with pytest.raises(ValueError):
+        quarantined_settings(**overrides)
+
+
+def test_quarantine_probe_once_and_never_routes_requests(render_environment, monkeypatch, caplog):
+    from app import main
+    monkeypatch.setenv("RENDER_CPU_COUNT", "0.2")
+    settings = quarantined_settings()
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "initialize_database", lambda *_a, **_kw: pytest.fail("unexpected migration"))
+    monkeypatch.setattr(main, "verify_cloud_database", lambda *_a, **_kw: pytest.fail("unexpected activation"))
+    calls = []
+    def probe(engine, **target):
+        calls.append(target)
+        return {"connected": True, "checks_completed": True}
+    monkeypatch.setattr(main, "probe_cloud_connectivity", probe)
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        with TestClient(main.app, base_url=f"http://{HOST}") as client:
+            assert not main.app.state.hosted_cloud_ready
+            # Fail closed even if readiness were incorrectly set by unrelated code.
+            monkeypatch.setattr(main.app.state, "hosted_cloud_ready", True)
+            for method, path in (("GET", "/api/health"), ("GET", "/api/dashboard"),
+                                 ("GET", "/api/staff/session"), ("GET", "/api/complaints"),
+                                 ("POST", "/api/staff/session"), ("POST", "/api/agent/report"),
+                                 ("POST", "/api/complaints"), ("GET", "/api/cloud-connectivity"),
+                                 ("GET", "/")):
+                response = client.request(method, path, headers={
+                    "X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1",
+                })
+                assert response.status_code == 503
+                assert response.json()["error"]["code"] == "cloud_boundary"
+                assert response.headers["Cache-Control"] == "private, no-store"
+                assert "connected" not in response.text
+    assert calls == [{"expected_database": "labnexus", "expected_role": "labnexus_runtime"}]
+    assert "LabNexus Phase 8B connectivity: connected=true checks_completed=true" in caplog.text
+
+
+def test_quarantine_lifespan_rejects_corrupted_activation(render_environment, monkeypatch):
+    from app import main
+    monkeypatch.setenv("RENDER_CPU_COUNT", "0.2")
+    settings = quarantined_settings().model_copy(update={"cloud_hosted_enabled": True})
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "initialize_database", lambda *_a, **_kw: pytest.fail("unexpected migration"))
+    monkeypatch.setattr(main, "verify_cloud_database", lambda *_a, **_kw: pytest.fail("unexpected activation"))
+    monkeypatch.setattr(main, "probe_cloud_connectivity", lambda *_a, **_kw: pytest.fail("unexpected probe"))
+    with pytest.raises(RuntimeError, match="cannot activate hosted access"):
+        with TestClient(main.app):
+            pytest.fail("unexpected startup")
 
 
 def test_connectivity_probe_refuses_sqlite_without_touching_disk(tmp_path):

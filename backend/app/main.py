@@ -51,6 +51,11 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
         _app.state.hosted_cloud_ready = False
         current = get_settings()
         if current.is_hosted_cloud:
+            if current.cloud_render_unverified_plan_diagnostic and (
+                current.cloud_hosted_enabled or current.cloud_agent_enabled or current.cloud_student_enabled
+                or not current.cloud_connectivity_diagnostic
+            ):
+                raise RuntimeError("Unverified Render plan diagnostic cannot activate hosted access.")
             if current.cloud_hosted_enabled:
                 try:
                     verify_cloud_database(database_engine)
@@ -204,7 +209,10 @@ async def protect_cloud_boundary(request: Request, call_next):
     enrollment_change = (request.method == "POST" and
                          (path == "/api/monitoring/devices" or path.endswith(("/setup", "/revoke", "/rotate"))))
     body_limit = {"/api/agent/report": 1024 * 1024, "/api/agent/diagnostics": 1024 * 1024, "/api/agent/icons": 720000}.get(path, 65536)
-    if current.is_hosted_cloud and not getattr(request.app.state, "hosted_cloud_ready", False):
+    if current.is_hosted_cloud and (
+        not current.cloud_hosted_enabled or current.cloud_render_unverified_plan_diagnostic
+        or not getattr(request.app.state, "hosted_cloud_ready", False)
+    ):
         response = rejected(503, "Hosted Cloud Mode is inactive.")
     elif not trusted:
         response = rejected(403, "Cloud transport is not trusted.")

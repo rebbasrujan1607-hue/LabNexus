@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     cloud_trusted_proxy_cidrs: str = ""
     # Explicit topology attestation; never inferred from provider headers.
     cloud_render_free_ingress: bool = False
+    # Temporary, explicit connectivity-only quarantine. Never confers ingress trust.
+    cloud_render_unverified_plan_diagnostic: bool = False
     cloud_connectivity_diagnostic: bool = False
     cloud_connectivity_expected_database: str = "labnexus"
     cloud_connectivity_expected_role: str = "labnexus_runtime"
@@ -132,7 +134,8 @@ class Settings(BaseSettings):
         if self.app_mode is None:
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
         if self.app_mode != "cloud" and (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or self.cloud_isolated_test
-                                         or self.cloud_render_free_ingress or self.cloud_connectivity_diagnostic):
+                                         or self.cloud_render_free_ingress or self.cloud_connectivity_diagnostic
+                                         or self.cloud_render_unverified_plan_diagnostic):
             raise ValueError("Cloud activation and proxy settings require APP_MODE=cloud.")
         if self.cloud_agent_enabled and self.app_mode != "cloud":
             raise ValueError("CLOUD_AGENT_ENABLED requires Cloud Mode.")
@@ -223,15 +226,24 @@ class Settings(BaseSettings):
         # Emit only the fixed-schema report, before any subsequent validator can
         # abort startup. Never print Settings, the environment, or raw values.
         render_checks = None
+        diagnostic_only_candidate = False
         if self.cloud_render_free_ingress:
             render_checks, metadata = self._render_free_environment_report()
             matches = all(render_checks.values())
+            diagnostic_only_candidate = self._unverified_render_diagnostic_allowed(render_checks, metadata)
             logging.getLogger("uvicorn.error").log(
                 logging.INFO if matches else logging.WARNING,
-                "LabNexus Phase 8B.1 ingress: %s",
-                json.dumps({"matches": matches, "checks": render_checks, "metadata": metadata},
+                "LabNexus Phase 8B.2 ingress: %s",
+                json.dumps({"matches": matches, "checks": render_checks, "metadata": metadata,
+                            "diagnostic_only_candidate": diagnostic_only_candidate},
                            sort_keys=True),
             )
+        if self.cloud_render_unverified_plan_diagnostic and not (
+            self.cloud_render_free_ingress and self.cloud_connectivity_diagnostic
+            and self.is_hosted_cloud and not self.cloud_hosted_enabled
+            and not self.cloud_agent_enabled and not self.cloud_student_enabled
+        ):
+            raise ValueError("Unverified Render plan diagnostic requires the explicitly inactive read-only connectivity profile.")
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
@@ -304,7 +316,7 @@ class Settings(BaseSettings):
                 pass
             else:
                 raise ValueError("Hosted Cloud Mode requires a DNS origin, not an IP address.")
-        if render_checks is not None and not all(render_checks.values()):
+        if render_checks is not None and not all(render_checks.values()) and not diagnostic_only_candidate:
             raise ValueError("Render Free ingress requires the explicitly confirmed Free web service and matching canonical Render HTTPS origin.")
         if not self.cloud_rate_limit_secret or len(self.cloud_rate_limit_secret.get_secret_value()) < 32:
             raise ValueError("Cloud Mode requires an independently generated rate-limit secret of at least 32 characters.")
@@ -371,7 +383,9 @@ class Settings(BaseSettings):
             else:
                 allocation = Decimal(cpu)
                 cpu_status = "unexpected_numeric"
-                if allocation == Decimal("0.1"):
+                if allocation <= 0:
+                    cpu_status = "malformed"
+                elif allocation == Decimal("0.1"):
                     cpu_status = "match"
                 else:
                     # Record only known, documented web compute allocations.
@@ -393,6 +407,9 @@ class Settings(BaseSettings):
         }
         checks = {
             "explicit_opt_in": self.cloud_render_free_ingress,
+            # A diagnostic quarantine may never satisfy ingress validation,
+            # even if provider CPU metadata later becomes the expected value.
+            "not_unverified_plan_diagnostic": not self.cloud_render_unverified_plan_diagnostic,
             "hosted_cloud_profile": self.is_hosted_cloud,
             "no_trusted_proxy_cidrs": not self.cloud_trusted_proxy_cidrs,
             "canonical_render_hostname": re.fullmatch(hostname_pattern, host) is not None,
@@ -401,6 +418,27 @@ class Settings(BaseSettings):
         }
         checks.update({name: status == "match" for name, status in metadata.items()})
         return checks, metadata
+
+    def _unverified_render_diagnostic_allowed(
+        self, checks: dict[str, bool], metadata: dict[str, str]
+    ) -> bool:
+        """Permit only the outbound read-only probe for the observed discrepancy.
+
+        This is not plan verification: the CPU predicate stays false, the
+        diagnostic quarantine predicate stays false, and no request is
+        granted trusted transport. A missing/malformed or recognized paid
+        allocation, or any other failed predicate, still rejects startup.
+        """
+        return (
+            self.cloud_render_unverified_plan_diagnostic
+            and self.cloud_connectivity_diagnostic
+            and not self.cloud_hosted_enabled
+            and not self.cloud_agent_enabled
+            and not self.cloud_student_enabled
+            and metadata["RENDER_CPU_COUNT"] == "unexpected_numeric"
+            and {name for name, passed in checks.items() if not passed}
+            == {"RENDER_CPU_COUNT", "not_unverified_plan_diagnostic"}
+        )
 
     @property
     def render_free_environment_matches(self) -> bool:

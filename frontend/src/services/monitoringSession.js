@@ -30,8 +30,10 @@ export function monitoringSessionReducer(state, action) {
     case 'configure_failed':
       return { ...state, computer: null, loading: false, error: action.message }
     case 'refresh_succeeded':
+      if (state.authenticated && state.sessionChecked && !state.loading && !state.error && !state.token && JSON.stringify(state.computer) === JSON.stringify(action.computer)) return state
       return { ...state, computer: action.computer, authenticated: true, sessionChecked: true, loading: false, error: '' }
     case 'refresh_failed':
+      if (action.clear) return { ...state, computer: null, loading: false, error: action.message }
       if (AUTH_FAILURES.has(action.status)) {
         return { ...state, token: '', computer: null, authenticated: false, sessionChecked: true, loading: false, error: `${action.message} Authenticate again to reopen diagnostics.` }
       }

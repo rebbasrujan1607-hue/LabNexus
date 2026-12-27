@@ -63,7 +63,7 @@ def guard_existing_api(request: Request, db: Session = Depends(get_db)):
         from app.services.cloud_access import cloud_staff
         if request.url.path.startswith("/api/agent/"):
             if settings.cloud_agent_enabled and request.method == "POST" and request.url.path in {
-                "/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics",
+                "/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics", "/api/agent/report",
                 "/api/agent/icons/check", "/api/agent/icons",
             }:
                 return  # Device/grant authentication is performed by the agent route.

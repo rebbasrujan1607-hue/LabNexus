@@ -77,6 +77,7 @@ def test_public_demo_route_allowlist_keeps_only_fictional_reads_and_query_posts(
         ("POST", "/api/monitoring/session"),
         ("POST", "/api/agent/heartbeat"),
         ("POST", "/api/agent/diagnostics"),
+        ("POST", "/api/agent/report"),
         ("GET", "/api/debug"),
     ):
         assert not public_demo_route_allowed(method, path)
@@ -176,6 +177,7 @@ def test_public_demo_rejects_mutations_monitoring_and_agent_ingestion_without_wr
         api("GET", "/api/monitoring/status"),
         api("POST", "/api/agent/heartbeat", json={}),
         api("POST", "/api/agent/diagnostics", json={"diagnostics": []}),
+        api("POST", "/api/agent/report", json={}),
     ]
     assert all(response.status_code in {403, 404} for response in attempts)
     after = db_session.scalar(select(func.count()).select_from(Fault))

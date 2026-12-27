@@ -17,11 +17,38 @@ export function monitoringDirectoryReducer(state, action) {
   switch (action.type) {
     case 'refresh_started':
       return { ...state, loading: state.items.length === 0, error: '' }
-    case 'refresh_succeeded':
-      return { items: action.items, loading: false, error: '' }
+    case 'refresh_succeeded': {
+      const existing = new Map(state.items.map(item => [item.computer_id, item]))
+      const items = action.items.map(item => {
+        const prior = existing.get(item.computer_id)
+        return prior && JSON.stringify(prior) === JSON.stringify(item) ? prior : item
+      })
+      if (!state.loading && !state.error && items.length === state.items.length && items.every((item, index) => item === state.items[index])) return state
+      return { items, loading: false, error: '' }
+    }
     case 'refresh_failed':
-      return { ...state, loading: false, error: action.message }
+      return { ...state, ...(action.clear ? { items: [] } : {}), loading: false, error: action.message }
     default:
       return state
+  }
+}
+
+
+// Pause cloud polling while the tab is hidden. Refresh immediately on return;
+// an in-flight request is never overlapped by the next quiet poll.
+export function pollVisible(callback, interval, doc = document, clock = window) {
+  let running = false
+  let stopped = false
+  const tick = async () => {
+    if (stopped || doc.hidden || running) return
+    running = true
+    try { await callback() } finally { running = false }
+  }
+  const timer = clock.setInterval(tick, interval)
+  doc.addEventListener('visibilitychange', tick)
+  return () => {
+    stopped = true
+    clock.clearInterval(timer)
+    doc.removeEventListener('visibilitychange', tick)
   }
 }

@@ -27,6 +27,10 @@ class LabNexusClient:
                        if self.cloud else config.ca_bundle or True)
         if self.cloud:
             self.verify.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._pending_combined = None
+        self._pending_combined_started = 0
+        self._inventory_digest = None
+        self._cloud_consent_confirmed = False
         self._pending_diagnostics = None
         self._pending_started = 0
         self._telemetry_warning_sent = False
@@ -106,6 +110,60 @@ class LabNexusClient:
                                    headers={"Authorization": f"Bearer {self.config.agent_token}"})
             response.raise_for_status()
             return response.json()
+
+    def _heartbeat_payload(self, os_info, hostname):
+        system = f"{os_info['name']} {os_info['version']} ({os_info['architecture']})"
+        return {"operating_system": system, "hostname": hostname,
+                "extended_monitoring_enabled": self.config.extended_monitoring_enabled,
+                "application_icons_enabled": self.config.application_icons_enabled,
+                "hostname_reporting_enabled": self.config.report_hostname}
+
+    def prepare_cloud_icons(self, os_info, hostname=None):
+        # The existing icon endpoints require prior explicit consent. One
+        # initial heartbeat (only for icon-enabled devices) establishes it.
+        if self.config.application_icons_enabled and not self._cloud_consent_confirmed:
+            self.send_heartbeat(os_info, hostname)
+            self._cloud_consent_confirmed = True
+
+    def send_cloud_report(self, os_info, diagnostics, telemetry=None, hostname=None):
+        """One authenticated, idempotent transaction for the heartbeat and diagnostics."""
+        if not self.cloud:
+            raise ValueError("Combined reports are available only for cloud agents.")
+        if self._pending_combined is None or time.monotonic() - self._pending_combined_started > 12 * 3600:
+            payload = {"report_id": str(uuid4()), "heartbeat": self._heartbeat_payload(os_info, hostname),
+                       "diagnostics": diagnostics}
+            software = None
+            if telemetry is not None:
+                software = [{k: v for k, v in item.items() if k not in {"_application_id", "_windows_executable"} and v is not None}
+                            for item in telemetry.get("software", [])]
+                digest = sha256(json.dumps(software, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                payload["inventory_digest"] = digest
+                payload["telemetry"] = {**telemetry, "software": software}
+                if digest == self._inventory_digest:
+                    payload["telemetry"].pop("software")
+            self._pending_combined = (payload, software)
+            self._pending_combined_started = time.monotonic()
+        payload, software = self._pending_combined
+        try:
+            result = self._post("/api/agent/report", payload)
+        except httpx.HTTPStatusError as error:
+            # Only the explicit rolled-back inventory mismatch allows a new
+            # report ID. All ordinary retries replay exactly the original body.
+            try:
+                refresh = (error.response.status_code == 409 and
+                           error.response.json().get("error", {}).get("code") == "inventory_refresh_required")
+            except (ValueError, AttributeError):
+                refresh = False
+            if not refresh or software is None or "software" in payload.get("telemetry", {}):
+                raise
+            payload = {**payload, "report_id": str(uuid4()), "telemetry": {**payload["telemetry"], "software": software}}
+            self._pending_combined = (payload, software)
+            self._inventory_digest = None
+            result = self._post("/api/agent/report", payload)
+        self._pending_combined = None
+        self._inventory_digest = result.get("inventory_digest")
+        self._cloud_consent_confirmed = True
+        return result
 
     def send_heartbeat(self, os_info, hostname=None):
         system = f"{os_info['name']} {os_info['version']} ({os_info['architecture']})"

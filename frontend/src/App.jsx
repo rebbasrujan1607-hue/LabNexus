@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { isCloudMode, checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './services/api.js'
 import { hasReadOnlyGuidance, isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoiceInformationalResponse } from './services/voicePresentation.js'
@@ -11,7 +11,7 @@ import { MonitoringDevicePanel } from './components/MonitoringDevicePanel.jsx'
 import { downloadExistingAgentSetup, downloadRotatedAgentSetup, MonitoringDeviceOnboarding } from './components/MonitoringDeviceOnboarding.jsx'
 import { connectionState } from './services/monitoringMetrics.js'
 import { initialMonitoringSession, monitoringSessionReducer } from './services/monitoringSession.js'
-import { initialMonitoringDirectory, monitoringDirectoryReducer, sortMonitoringDevices } from './services/monitoringDirectory.js'
+import { initialMonitoringDirectory, monitoringDirectoryReducer, pollVisible, sortMonitoringDevices } from './services/monitoringDirectory.js'
 import { LOCAL_MONITORING_NOTICE, PUBLIC_DEMO_NOTICE, resolvePreviewMode } from './services/previewMode.js'
 import { StudentComplaints, StaffLogin, StaffManagement, LabManagement } from './components/StudentComplaints.jsx'
 import { getStaffSession, signOutStaff } from './services/complaints.js'
@@ -588,26 +588,33 @@ function ComputerDetailsPage() {
   return <><button className="back-link" onClick={() => navigate('/computers')}><Icon name="arrow-left" size={15} /> All computers</button>{detail.loading && <LoadingState />}{!detail.loading && <ErrorState error={detail.error} retry={detail.refresh} />}{detail.data && <><PageHeading eyebrow={detail.data.lab.name} title={detail.data.pc_code} description={`${detail.data.hostname || 'Hostname not reported'} · ${detail.data.operating_system || 'Operating system not reported'}`} action={<StatusPill value={detail.data.status} />} /><div className="detail-facts detail-facts--page"><span><small>Last heartbeat</small><strong>{detail.data.last_seen_at ? new Date(detail.data.last_seen_at).toLocaleString() : 'Not reported'}</strong></span><span><small>Active faults</small><strong>{detail.data.active_fault_count}</strong></span><span><small>Data type</small><strong>{detail.data.is_demo ? 'Illustrative demo data' : 'Registered record'}</strong></span></div><GlassPanel className="qr-card"><div><p className="panel-kicker">COMPUTER IDENTIFICATION</p><h2>QR code for {detail.data.pc_code}</h2><p>Encodes a LabNexus details page URL only. No credentials or diagnostic information are embedded.</p><button className="button button--primary" onClick={generateQr} disabled={qrBusy}>{qrBusy ? 'Generating…' : qr ? 'Refresh QR code' : 'Generate QR code'}</button>{qrError && <ErrorState error={qrError} />}{qr && <><p><a href={qr.destination_url}>{qr.destination_url}</a></p><a className="button button--quiet" href={qr.qr_code_data_url} download={`${qr.pc_code.toLowerCase()}-labnexus-qr.png`}>Download PNG</a></>}</div>{qr && <img src={qr.qr_code_data_url} alt={`QR code linking to ${qr.pc_code} details`} width="180" height="180" />}</GlassPanel><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">DIAGNOSTICS</p><h2>Latest recorded checks</h2></div></div>{detail.data.diagnostic_summaries.length ? <div className="check-list">{detail.data.diagnostic_summaries.map((check) => <div className="check-row" key={`${check.check_name}:${check.checked_at}`}><span>{check.check_name.replaceAll('_', ' ')}</span><StatusPill value={check.result} /><small>{check.data_source}</small></div>)}</div> : <EmptyState title="No diagnostic results" detail="Missing checks are not treated as passed." />}</GlassPanel><GlassPanel className="table-panel"><div className="panel-heading"><div><p className="panel-kicker">MAINTENANCE HISTORY</p><h2>Faults and repair attempts</h2></div></div>{history.loading ? <LoadingState /> : history.error ? <ErrorState error={history.error} retry={history.refresh} /> : history.data?.items.length ? history.data.items.map((fault) => <div className="history-fault" key={fault.id}><div className="history-fault__head"><strong>{fault.title}</strong><StatusPill value={fault.status} /></div><p>{fault.reported_symptoms}</p>{fault.repairs.map((repair) => <div className="history-repair" key={repair.id}><Icon name="wrench" size={15} /><span>{repair.repair_description}</span><StatusPill value={repair.verification_status} /></div>)}</div>) : <EmptyState title="No maintenance history" detail="No fault records are associated with this computer." />}</GlassPanel></>}</>
 }
 
-function useMonitoringDirectory() {
+function useMonitoringDirectory(computerId = null) {
   const [directory, dispatch] = useReducer(monitoringDirectoryReducer, initialMonitoringDirectory)
   const controller = useRef(null)
   const refresh = useCallback(async ({ quiet = false } = {}) => {
+    if (isCloudMode() && quiet && controller.current && !controller.current.signal.aborted) return
     controller.current?.abort()
     const requestController = new AbortController()
     controller.current = requestController
     if (!quiet) dispatch({ type: 'refresh_started' })
     try {
-      const result = await getRegisteredMonitoringDevices({ signal: requestController.signal })
+      const result = await getRegisteredMonitoringDevices({ signal: requestController.signal, computerId })
       if (!requestController.signal.aborted) dispatch({ type: 'refresh_succeeded', items: result.items })
     } catch (failure) {
-      if (!requestController.signal.aborted) dispatch({ type: 'refresh_failed', message: failure.message })
+      if (!requestController.signal.aborted) dispatch({ type: 'refresh_failed', message: failure.message, clear: isCloudMode() && [401, 403, 404].includes(failure.status) })
+    } finally {
+      if (controller.current === requestController) controller.current = null
     }
-  }, [])
+  }, [computerId])
   useEffect(() => {
     refresh()
+    if (isCloudMode()) {
+      const stop = pollVisible(() => refresh({ quiet: true }), computerId == null ? 30000 : 60000)
+      return () => { stop(); controller.current?.abort() }
+    }
     const timer = window.setInterval(() => refresh({ quiet: true }), 30000)
     return () => { window.clearInterval(timer); controller.current?.abort() }
-  }, [refresh])
+  }, [refresh, computerId])
   return { devices: directory.items, loading: directory.loading, error: directory.error, refresh }
 }
 
@@ -640,12 +647,16 @@ function MonitoringLocalOnlyNotice() {
   return <><PageHeading eyebrow="LOCAL INSTALLATION ONLY" title="Computer monitoring" description="Real-device monitoring is available only in the authorized local LabNexus installation." /><GlassPanel><EmptyState title="Not available in the hosted demonstration" detail={LOCAL_MONITORING_NOTICE} /></GlassPanel></>
 }
 
+const CloudMonitoringDeviceRow = memo(function CloudMonitoringDeviceRow({ device }) {
+  return <div className="check-row"><Link to={`/monitoring/${device.computer_id}`}>{device.display_name || device.pc_code} · {device.lab_name}</Link><span>{device.awaiting_first_connection ? 'Awaiting connection' : device.connection_status} · {device.diagnostic_data_state}</span><StatusPill value={device.diagnostic_status} /></div>
+})
+
 function CloudMonitoringDirectoryPage({ role, enabled }) {
   const { devices, loading, error, refresh } = useMonitoringDirectory()
   const manageable = enabled && ['admin', 'lab_assistant'].includes(role)
   return <><PageHeading eyebrow="INSTITUTIONAL MONITORING" title="Computer monitoring" description={enabled ? "Authorized device records and authenticated reports in the isolated Cloud Mode environment." : "Review authorized stored device records. Cloud enrollment is disabled."} action={manageable ? <MonitoringDeviceOnboarding refresh={refresh} /> : undefined} />
     {loading ? <LoadingState /> : error ? <ErrorState error={error} retry={refresh} /> : <GlassPanel>
-      {devices.length ? devices.map(device => <div className="check-row" key={device.computer_id}><Link to={`/monitoring/${device.computer_id}`}>{device.display_name || device.pc_code} · {device.lab_name}</Link><span>{device.awaiting_first_connection ? 'Awaiting connection' : device.connection_status} · {device.diagnostic_data_state}</span><StatusPill value={device.diagnostic_status} /></div>) : <EmptyState title="No registered devices" detail={manageable ? "Register an authorized synthetic device using Add device." : "No devices are registered within your assigned laboratories."} />}
+      {devices.length ? devices.map(device => <CloudMonitoringDeviceRow key={device.computer_id} device={device} />) : <EmptyState title="No registered devices" detail={manageable ? "Register an authorized synthetic device using Add device." : "No devices are registered within your assigned laboratories."} />}
     </GlassPanel>}</>
 }
 
@@ -799,7 +810,7 @@ function MonitoringComputerPage({ role, cloudAgentEnabled }) {
 function LocalMonitoringComputerPage({ role, cloudAgentEnabled }) {
   const { computerId } = useParams()
   const navigate = useNavigate()
-  const directory = useMonitoringDirectory()
+  const directory = useMonitoringDirectory(isCloudMode() ? Number(computerId) : null)
   const selected = directory.devices.find((device) => String(device.computer_id) === computerId)
   const [session, dispatch] = useReducer(monitoringSessionReducer, initialMonitoringSession)
   const { token, computer, authenticated, sessionChecked, loading, error } = session
@@ -807,6 +818,7 @@ function LocalMonitoringComputerPage({ role, cloudAgentEnabled }) {
   const mounted = useRef(true)
 
   const loadAuthorizedDetails = useCallback(async ({ background = false } = {}) => {
+    if (isCloudMode() && background && requestController.current && !requestController.current.signal.aborted) return
     requestController.current?.abort()
     const controller = new AbortController()
     requestController.current = controller
@@ -816,12 +828,14 @@ function LocalMonitoringComputerPage({ role, cloudAgentEnabled }) {
       if (controller.signal.aborted) return
       const matched = result.items.find((item) => item.computer_id === Number(computerId))
       if (!matched) throw Object.assign(new Error('No monitoring details were returned for this registered computer.'), { status: 404 })
-      const refreshed = { ...matched, generated_at: result.generated_at }
+      const refreshed = isCloudMode() ? matched : { ...matched, generated_at: result.generated_at }
       dispatch({ type: 'refresh_succeeded', computer: refreshed })
     } catch (failure) {
       if (controller.signal.aborted) return
-      if (background || [401, 403, 503].includes(failure.status)) dispatch({ type: 'refresh_failed', message: failure.message, status: failure.status })
+      if (background || [401, 403, 503].includes(failure.status)) dispatch({ type: 'refresh_failed', message: failure.message, status: failure.status, clear: isCloudMode() && failure.status === 404 })
       else dispatch({ type: 'configure_failed', message: failure.message, status: failure.status })
+    } finally {
+      if (requestController.current === controller) requestController.current = null
     }
   }, [computerId])
 
@@ -844,10 +858,14 @@ function LocalMonitoringComputerPage({ role, cloudAgentEnabled }) {
     return () => { controller.abort(); requestController.current?.abort() }
   }, [computerId, loadAuthorizedDetails])
   useEffect(() => {
-    if (!authenticated || !computer || computer.monitoring_enabled === false) return undefined
+    if (!authenticated || !computer || (computer.monitoring_enabled === false && !isCloudMode())) return undefined
+    if (isCloudMode()) {
+      const stop = pollVisible(() => loadAuthorizedDetails({ background: true }), 30000)
+      return () => { stop(); requestController.current?.abort() }
+    }
     const timer = window.setInterval(() => loadAuthorizedDetails({ background: true }), 30000)
     return () => { window.clearInterval(timer); requestController.current?.abort() }
-  }, [authenticated, computer, loadAuthorizedDetails])
+  }, [authenticated, Boolean(computer), computer?.monitoring_enabled, loadAuthorizedDetails])
 
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return undefined

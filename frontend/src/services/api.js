@@ -94,7 +94,8 @@ export const searchSolutions = (payload) => requestJson('/api/solutions/search',
 export const createVoiceFault = (actorId, payload) => requestJson('/api/faults', { method: 'POST', actorId, body: payload })
 export const createVoiceRepair = (actorId, payload) => requestJson('/api/repairs', { method: 'POST', actorId, body: payload })
 export const verifyVoiceRepair = (actorId, repairId, payload) => requestJson(`/api/repairs/${repairId}/verify`, { method: 'POST', actorId, body: payload })
-export const getRegisteredMonitoringDevices = ({ signal } = {}) => requestJson('/api/monitoring/devices', { signal })
+export const getRegisteredMonitoringDevices = ({ signal, computerId } = {}) => requestJson(
+  `/api/monitoring/devices${computerId == null ? '' : `?computer_id=${encodeURIComponent(computerId)}`}`, { signal })
 export const getMonitoringLabs = ({ signal } = {}) => requestJson('/api/monitoring/labs', { signal })
 export const getEligibleMonitoringComputers = ({ signal } = {}) => requestJson('/api/monitoring/eligible-computers', { signal })
 async function requestMonitoringPackage(path, body) {

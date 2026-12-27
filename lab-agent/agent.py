@@ -248,17 +248,22 @@ def main():
                 # The one-use grant is not replaced or automatically reissued.
                 config = client.ensure_enrolled(args.config)
                 client = LabNexusClient(config)
-            heartbeat = client.send_heartbeat(os_info, socket.gethostname() if config.report_hostname else None)
+            hostname = socket.gethostname() if config.report_hostname else None
+            if config.runtime_mode == "cloud":
+                client.prepare_cloud_icons(os_info, hostname)
+            else:
+                heartbeat = client.send_heartbeat(os_info, hostname)
             advanced = None
             try:
                 advanced = collect_advanced(config)
                 collect_application_icons(advanced, config.application_icons_enabled, client, platform.system())
             except Exception as error:
                 logger.warning("Extended monitoring unavailable (%s); basic diagnostics will continue.", type(error).__name__)
-            report = client.send_diagnostics(diagnostics, advanced, config.extended_monitoring_enabled)
             if config.runtime_mode == "cloud":
+                report = client.send_cloud_report(os_info, diagnostics, advanced, hostname)
                 logger.info("Cloud monitoring report acknowledged.")
             else:
+                report = client.send_diagnostics(diagnostics, advanced, config.extended_monitoring_enabled)
                 logger.info("Sent %s checks for %s (server status: %s)", report["accepted"], heartbeat["pc_code"], report["status"])
             failures = 0
         except Exception as error:

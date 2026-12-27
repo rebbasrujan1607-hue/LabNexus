@@ -14,6 +14,9 @@ class MonitoringSnapshot(Base):
     computer_id: Mapped[int] = mapped_column(ForeignKey("computers.id", ondelete="RESTRICT"), primary_key=True)
     checked_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    # Only combined Cloud reports split the stable inventory from live metrics.
+    software_payload: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    software_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class AgentMonitoringCapability(Base):

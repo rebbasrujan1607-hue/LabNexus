@@ -18,6 +18,7 @@ import psutil
 
 _INVENTORY_CACHE = None
 _INVENTORY_AT = 0
+_CLOUD_INVENTORY_INTERVAL = 60
 _SAFE_NAME = re.compile(r"^[\w .+()#&,'®™\-]{1,80}$", re.UNICODE)
 _VERSION = re.compile(r"(?<![\w.])v?(\d+(?:\.\d+){1,4})(?![\d.])")
 # Executable availability is distinct from an installed desktop application.
@@ -102,8 +103,10 @@ def _packages(executable):
 
 
 def _inventory(config):
-    global _INVENTORY_CACHE, _INVENTORY_AT
-    if _INVENTORY_CACHE is not None and time.monotonic() - _INVENTORY_AT < 900:
+    global _INVENTORY_CACHE, _INVENTORY_AT, _CLOUD_INVENTORY_INTERVAL
+    cloud = getattr(config, "runtime_mode", "local") == "cloud"
+    interval = _CLOUD_INVENTORY_INTERVAL if cloud else 900
+    if _INVENTORY_CACHE is not None and time.monotonic() - _INVENTORY_AT < interval:
         return _INVENTORY_CACHE
     system = platform.system()
     desktop, desktop_state = _desktop_apps(system)
@@ -150,7 +153,16 @@ def _inventory(config):
     for pair in packages[:200]:
         if isinstance(pair, list) and len(pair) == 2:
             add(pair[0], "libraries", pair[1], "package_metadata", environment)
-    _INVENTORY_CACHE = (items, desktop_state, package_state)
+    if cloud:
+        # Registry/package enumeration can change order without changing content.
+        items.sort(key=lambda item: (item["category"], item["name"].casefold(),
+                                     item["source"], item.get("environment") or "", item.get("process_key") or ""))
+    updated = (items, desktop_state, package_state)
+    if cloud:
+        # Faster discovery after changes, progressively fewer scans when stable.
+        # Never exceed the existing 15-minute inventory freshness bound.
+        _CLOUD_INVENTORY_INTERVAL = min(900, _CLOUD_INVENTORY_INTERVAL * 2) if updated == _INVENTORY_CACHE else 60
+    _INVENTORY_CACHE = updated
     _INVENTORY_AT = time.monotonic()
     return _INVENTORY_CACHE
 

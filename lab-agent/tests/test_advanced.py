@@ -140,3 +140,28 @@ def test_local_opt_in_requires_explicit_confirmation(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _: "DISABLE")
     agent.configure_extended_monitoring(path)
     assert json.loads(path.read_text())["extended_monitoring_enabled"] is False
+
+
+def test_cloud_inventory_interval_adapts_and_keeps_existing_bound(monkeypatch):
+    from dataclasses import replace
+    c=replace(config(True), runtime_mode="cloud", server_url="https://monitor.example.test",
+              expected_computer_id=1)
+    monkeypatch.setattr(advanced,"_INVENTORY_CACHE",None)
+    monkeypatch.setattr(advanced,"_INVENTORY_AT",0)
+    monkeypatch.setattr(advanced,"_CLOUD_INVENTORY_INTERVAL",60)
+    clock=[100.0]
+    monkeypatch.setattr(advanced.time,"monotonic",lambda:clock[0])
+    monkeypatch.setattr(advanced.platform,"system",lambda:"Linux")
+    monkeypatch.setattr(advanced,"_TOOLS",[])
+    monkeypatch.setattr(advanced,"_packages",lambda _: ([], "available"))
+    version=["1.0"]
+    monkeypatch.setattr(advanced,"_desktop_apps",lambda _: ([("Editor",version[0],None)],"available"))
+    advanced._inventory(c)
+    assert advanced._CLOUD_INVENTORY_INTERVAL==60
+    for _ in range(6):
+        clock[0]+=advanced._CLOUD_INVENTORY_INTERVAL+1
+        advanced._inventory(c)
+    assert advanced._CLOUD_INVENTORY_INTERVAL==900
+    version[0]="2.0"; clock[0]+=901
+    advanced._inventory(c)
+    assert advanced._CLOUD_INVENTORY_INTERVAL==60

@@ -136,17 +136,16 @@ def test_main_automatically_reconnects_and_stops_on_revocation(monkeypatch):
     class FakeClient:
         def __init__(self, _config):
             pass
-        def send_heartbeat(self, *_args):
-            calls.append("heartbeat")
+        def prepare_cloud_icons(self, *_args):
+            pass
+        def send_cloud_report(self, *_args):
+            calls.append("report")
             if len(calls) == 1:
                 raise httpx.ConnectError("synthetic temporary outage")
-            if len(calls) == 4:
+            if len(calls) == 3:
                 request = httpx.Request("POST", ORIGIN)
                 raise httpx.HTTPStatusError("synthetic revoked", request=request,
                                       response=httpx.Response(401, request=request))
-            return {}
-        def send_diagnostics(self, *_args):
-            calls.append("report")
             return {"accepted":1}
     monkeypatch.setattr(agent, "load_config", lambda *_: c)
     monkeypatch.setattr(agent, "LabNexusClient", FakeClient)
@@ -157,7 +156,7 @@ def test_main_automatically_reconnects_and_stops_on_revocation(monkeypatch):
     monkeypatch.setattr(agent.time, "sleep", sleeps.append)
     monkeypatch.setattr(sys, "argv", ["agent.py"])
     agent.main()
-    assert calls == ["heartbeat", "heartbeat", "report", "heartbeat"]
+    assert calls == ["report", "report", "report"]
     assert len(sleeps)==2 and 2<=sleeps[0]<=2.5 and c.check_interval_seconds<=sleeps[1]<=c.check_interval_seconds*1.05
 
 
@@ -178,3 +177,31 @@ subprocess.run([sys.executable, '-c', code, sys.argv[1]], check=True)
 """
     env = {**os.environ,"PYTHONPATH":str(Path(__file__).resolve().parents[1])}
     subprocess.run([sys.executable,"-c",program,str(path)],check=True,env=env,timeout=15)
+
+
+def test_combined_delta_retry_and_resync(monkeypatch):
+    import json
+    from client import LabNexusClient
+    c=LabNexusClient(config(extended_monitoring_enabled=True))
+    calls=[]
+    def handler(path, payload):
+        calls.append(json.loads(json.dumps(payload)))
+        if len(calls)==2:
+            raise httpx.ReadTimeout("synthetic lost response")
+        if len(calls)==4:
+            request=httpx.Request("POST",ORIGIN)
+            response=httpx.Response(409,request=request,json={"error":{"code":"inventory_refresh_required"}})
+            raise httpx.HTTPStatusError("resync",request=request,response=response)
+        return {"accepted":1,"inventory_digest":payload.get("inventory_digest")}
+    monkeypatch.setattr(c,"_post",handler)
+    os_info={"name":"Linux","version":"test","architecture":"test"}
+    telemetry={"software":[{"name":"Test","category":"desktop","source":"installed","_application_id":"private"}]}
+    c.send_cloud_report(os_info,[{}],telemetry)
+    assert calls[0]["telemetry"]["software"]==[{"name":"Test","category":"desktop","source":"installed"}]
+    with pytest.raises(httpx.ReadTimeout):
+        c.send_cloud_report(os_info,[{}],telemetry)
+    c.send_cloud_report(os_info,[{"new":"collection"}],telemetry)
+    assert calls[1]==calls[2] and "software" not in calls[1]["telemetry"]
+    c.send_cloud_report(os_info,[{}],telemetry)
+    assert "software" not in calls[3]["telemetry"] and "software" in calls[4]["telemetry"]
+    assert calls[3]["report_id"]!=calls[4]["report_id"]

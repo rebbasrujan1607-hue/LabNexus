@@ -159,6 +159,27 @@ class AdvancedTelemetry(APIModel):
     battery: BatteryReading
 
 
+class CloudTelemetryDelta(AdvancedTelemetry):
+    """Omitted software references a previously acknowledged inventory digest."""
+    software: list[SoftwareEntry] | None = Field(default=None, max_length=500)
+
+
+class CloudCombinedReport(APIModel):
+    report_id: UUID4
+    heartbeat: HeartbeatRequest
+    diagnostics: list[AgentDiagnosticInput] = Field(min_length=1, max_length=100)
+    telemetry: CloudTelemetryDelta | None = None
+    inventory_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def validate_inventory(self):
+        if (self.telemetry is None) != (self.inventory_digest is None):
+            raise ValueError("Extended telemetry requires an inventory digest.")
+        if self.telemetry is not None and self.heartbeat.extended_monitoring_enabled is not True:
+            raise ValueError("Extended telemetry requires explicit consent.")
+        return self
+
+
 class MonitoringSnapshotView(APIModel):
     checked_at: datetime
     is_stale: bool

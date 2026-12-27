@@ -298,3 +298,11 @@ test('cloud provisioning and rotation require the staff CSRF token and private Z
   assert.equal((await cloud.provisionMonitoringDevice({ lab_id: 1 })).computerId, '1')
   assert.equal((await cloud.rotateMonitoringDevice(1)).computerId, '1')
 })
+
+test('monitoring detail requests a single scoped directory entry', async (t) => {
+  mockFetch(t, async (url) => {
+    assert.equal(url, '/api/monitoring/devices?computer_id=42')
+    return new Response(JSON.stringify({ items: [{ computer_id: 42 }], total: 1 }), { status: 200 })
+  })
+  assert.equal((await getRegisteredMonitoringDevices({ computerId: 42 })).total, 1)
+})

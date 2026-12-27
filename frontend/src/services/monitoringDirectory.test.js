@@ -33,3 +33,37 @@ test('a successful subsequent directory refresh reconciles registrations from th
   assert.deepEqual(result.items.map((device) => device.computer_id), [5])
   assert.equal(result.error, '')
 })
+
+test('equal cloud rows preserve references and unchanged directory state', () => {
+  const state = monitoringDirectoryReducer(initialMonitoringDirectory, { type: 'refresh_succeeded', items: devices })
+  const same = monitoringDirectoryReducer(state, { type: 'refresh_succeeded', items: structuredClone(devices) })
+  assert.equal(same, state)
+  const changed = structuredClone(devices)
+  changed[1].connection_status = 'offline'
+  const next = monitoringDirectoryReducer(state, { type: 'refresh_succeeded', items: changed })
+  assert.equal(next.items[0], state.items[0])
+  assert.notEqual(next.items[1], state.items[1])
+  assert.equal(next.items[2], state.items[2])
+  assert.deepEqual(monitoringDirectoryReducer(next, { type: 'refresh_failed', message: 'Forbidden', clear: true }).items, [])
+})
+
+test('cloud polling skips hidden tabs and overlapping requests, refreshes on return', async () => {
+  const { pollVisible } = await import('./monitoringDirectory.js')
+  let listener, interval, clear = false, calls = 0, finish
+  const doc = { hidden: true, addEventListener: (_, fn) => { listener = fn }, removeEventListener: () => { listener = null } }
+  const clock = { setInterval: fn => { interval = fn; return 1 }, clearInterval: () => { clear = true } }
+  const stop = pollVisible(() => { calls++; return new Promise(resolve => { finish = resolve }) }, 30000, doc, clock)
+  await interval()
+  assert.equal(calls, 0)
+  doc.hidden = false
+  const pending = listener()
+  await interval()
+  assert.equal(calls, 1)
+  finish(); await pending
+  const next = interval()
+  assert.equal(calls, 2)
+  finish(); await next
+  stop()
+  assert.equal(listener, null)
+  assert.equal(clear, true)
+})

@@ -25,6 +25,9 @@ class Diagnostic(Base):
             name="check_name_supported",
         ),
         Index("ix_diagnostics_computer_check_latest", "computer_id", "check_name", "checked_at"),
+        Index("ix_diagnostics_agent_latest", "computer_id", "check_name", text("checked_at DESC"), text("id DESC"),
+              postgresql_where=text("data_source = 'agent' AND NOT is_demo"),
+              sqlite_where=text("data_source = 'agent' AND NOT is_demo")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

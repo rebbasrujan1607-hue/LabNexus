@@ -217,7 +217,7 @@ def test_maintenance_provenance(records):
 
 def test_agent_shared_operator_blocked():
     c, _ = signed("admin")
-    for path in ["/api/agent/enroll","/api/agent/heartbeat","/api/agent/diagnostics","/api/monitoring/session","/api/monitoring/devices"]:
+    for path in ["/api/agent/enroll","/api/agent/heartbeat","/api/agent/diagnostics","/api/agent/report","/api/monitoring/session","/api/monitoring/devices"]:
         assert c.post(path,json={}).status_code == 403
     assert c.post("/api/voice/interpret",json={"text":"check PC-1","external_ai_consent":True}).status_code == 403
 

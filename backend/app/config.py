@@ -68,6 +68,14 @@ class Settings(BaseSettings):
     monitoring_session_ttl_seconds: int = Field(default=604800, gt=0, le=2592000)
     monitoring_heartbeat_timeout_seconds: int = 180
     monitoring_diagnostic_stale_seconds: int = 900
+    # Read horizon only: Phase 6 never expires persistent cloud history.
+    cloud_resource_history_hours: int = Field(default=24, ge=1, le=168)
+    cloud_resource_history_points: int = Field(default=1440, ge=120, le=10080)
+    # Optional age thresholds for the read-only retention assessment. None
+    # means retain indefinitely; they never authorize DELETE or archival.
+    cloud_retention_diagnostic_days: int | None = Field(default=None, ge=1, le=3650)
+    cloud_retention_resource_days: int | None = Field(default=None, ge=7, le=3650)
+    cloud_retention_receipt_days: int | None = Field(default=None, ge=7, le=3650)
     common_fault_cpu_percent: float = Field(default=90, gt=0, le=100)
     common_fault_ram_percent: float = Field(default=90, gt=0, le=100)
     common_fault_storage_free_gib: float = Field(default=2, gt=0, le=1024)

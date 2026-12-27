@@ -339,3 +339,173 @@ def test_concurrent_device_rate_limit(labs):
     with ThreadPoolExecutor(max_workers=5) as pool:
         statuses=list(pool.map(lambda _:heartbeat(token).status_code,range(5)))
     assert statuses.count(200) in (1,2) and statuses.count(429)>=3
+
+
+def _combined(values, telemetry=None, digest=None, extended=False, icons=False):
+    data = report(extended=extended)
+    body = {"report_id": data["report_id"], "diagnostics": data["diagnostics"],
+            "heartbeat": {"operating_system": "Synthetic Linux", "hostname_reporting_enabled": False,
+                          "extended_monitoring_enabled": extended, "application_icons_enabled": icons}}
+    if telemetry is not None:
+        body.update(telemetry=telemetry, inventory_digest=digest)
+    return body
+
+
+def _inventory():
+    return {"software":[{"name":"Synthetic Desktop","category":"desktop","source":"installed"}],
+            "desktop_state":"available","package_state":"unsupported","activity":[],
+            "activity_state":"unsupported","battery":{"state":"not_applicable"}}
+
+
+def test_combined_inventory_delta_and_legacy_interoperation(labs):
+    from app.services.monitoring_telemetry import inventory_digest
+    from app.models import MonitoringSnapshot
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    telemetry=_inventory(); digest=inventory_digest(telemetry["software"])
+    first=_combined(values,telemetry,digest,True)
+    r=post("report",token,first)
+    assert r.status_code==200 and r.json()["inventory_digest"]==digest
+    delta={k:v for k,v in telemetry.items() if k!="software"}
+    delta["activity"]=[{"name":"Synthetic Desktop","state":"background","count":1}]
+    second=_combined(values,delta,digest,True)
+    r=post("report",token,second); assert r.status_code==200
+    with SessionLocal() as db:
+        snapshot=db.get(MonitoringSnapshot,pc)
+        assert snapshot.software_digest==digest and "software" not in snapshot.payload
+        assert snapshot.software_payload[0]["name"]=="Synthetic Desktop"
+        before=db.get(Computer,pc).last_seen_at
+    duplicate=post("report",token,second)
+    assert duplicate.status_code==200 and duplicate.json()["received_at"]==r.json()["received_at"]
+    with SessionLocal() as db:
+        assert db.get(Computer,pc).last_seen_at==before
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==pc))==4
+    with signed("faculty") as c:
+        device=c.get(f"/api/monitoring/status?computer_id={pc}").json()["items"][0]
+        assert device["advanced"]["data"]["software"][0]["name"]=="Synthetic Desktop"
+        assert device["advanced"]["data"]["activity"][0]["state"]=="background"
+        assert c.get(f"/api/monitoring/devices?computer_id={pc}").json()["total"]==1
+    with signed("other") as c:
+        assert c.get(f"/api/monitoring/devices?computer_id={pc}").json()["total"]==0
+        assert c.get(f"/api/monitoring/status?computer_id={pc}").status_code==404
+    # Legacy Phase 5 report still works, invalidates the split inventory, and
+    # cannot make the next delta reuse an unrelated or unacknowledged version.
+    assert heartbeat(token,True).status_code==200
+    assert post("diagnostics",token,report(True,telemetry)).status_code==200
+    missing=post("report",token,_combined(values,delta,digest,True))
+    assert missing.status_code==409 and missing.json()["error"]["code"]=="inventory_refresh_required"
+    assert post("report",token,_combined(values,telemetry,digest,True)).status_code==200
+    assert post("report",token,_combined(values)).status_code==200
+    with SessionLocal() as db:
+        assert db.get(MonitoringSnapshot,pc) is None
+    # Old receipt cannot restore consent or the inventory.
+    assert post("report",token,first).status_code==200
+    with SessionLocal() as db:
+        assert db.get(MonitoringSnapshot,pc) is None
+
+
+def test_combined_invalid_inventory_and_atomic_failure(labs):
+    from app.models import MonitoringSnapshot
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    bad=_combined(values,_inventory(),"0"*64,True)
+    assert post("report",token,bad).status_code==422
+    with SessionLocal() as db:
+        assert not db.scalar(select(AgentCredential).where(AgentCredential.computer_id==pc)).extended_consent
+        assert db.get(Computer,pc).last_seen_at is None
+        assert db.get(MonitoringSnapshot,pc) is None
+    assert post("report","A"*43,_combined(values)).status_code==401
+    with client() as c:
+        assert c.post("/api/agent/report",content=b"x"*1050000,headers={"Content-Type":"application/json","Authorization":"Bearer "+token}).status_code==413
+
+
+def test_combined_concurrent_replay_preserves_history(labs):
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    body=_combined(values)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results=list(pool.map(lambda _:post("report",token,body),range(5)))
+    assert all(r.status_code==200 for r in results)
+    assert len({r.json()["received_at"] for r in results})==1
+    changed={**body,"heartbeat":{**body["heartbeat"],"operating_system":"changed"}}
+    assert post("report",token,changed).status_code==409
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==pc))==2
+        assert db.scalar(select(func.count()).select_from(CloudAgentReport).where(CloudAgentReport.computer_id==pc))==1
+
+
+def test_cloud_resource_history_is_not_deleted(labs):
+    from app.models import ResourceSample
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    with SessionLocal.begin() as db:
+        db.add(ResourceSample(computer_id=pc,checked_at=utc_now()-timedelta(days=30),cpu_percent=19))
+    assert post("report",token,_combined(values)).status_code==200
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(ResourceSample).where(ResourceSample.computer_id==pc))==2
+
+
+def test_combined_icon_consent(labs):
+    from app.services.monitoring_telemetry import inventory_digest
+    from PIL import Image
+    values=provision(labs); token=enroll(values); pc=values["expected_computer_id"]
+    image=BytesIO(); Image.new("RGBA",(64,64),(40,80,90,255)).save(image,format="PNG")
+    icon_hash=sha256(image.getvalue()).hexdigest()
+    telemetry=_inventory(); telemetry["software"][0]["icon_sha256"]=icon_hash
+    digest=inventory_digest(telemetry["software"])
+    assert post("report",token,_combined(values,telemetry,digest,True)).status_code==403
+    assert heartbeat(token,True,True).status_code==200
+    assert post("icons",token,{"icons":[{"sha256":icon_hash,"png_base64":base64.b64encode(image.getvalue()).decode()}]}).status_code==200
+    assert post("report",token,_combined(values,telemetry,digest,True,True)).status_code==200
+    # Cloud client must refresh its full inventory after artwork consent changes.
+    delta={k:v for k,v in telemetry.items() if k!="software"}
+    assert post("report",token,_combined(values,delta,digest,True,False)).status_code==409
+    telemetry["software"][0].pop("icon_sha256")
+    assert post("report",token,_combined(values,telemetry,inventory_digest(telemetry["software"]),True,False)).status_code==200
+    with signed("faculty") as c:
+        assert c.get(f"/api/monitoring/icons/{pc}/{icon_hash}").status_code==404
+
+
+def test_real_combined_agent_reconnect_and_delta(labs,tmp_path,monkeypatch):
+    values=provision(labs)
+    monkeypatch.syspath_prepend(str(AGENT))
+    from config import load_config
+    from client import LabNexusClient
+    values["cloud_test_ca_bundle"]=CA
+    values["extended_monitoring_enabled"]=True
+    tmp_path.chmod(0o700)
+    path=tmp_path/"config.json"
+    path.write_text(json.dumps(values)); path.chmod(0o600)
+    agent=LabNexusClient(load_config(path))
+    agent.ensure_enrolled(path)
+    info={"name":"Linux","version":"synthetic","architecture":"test"}
+    telemetry=_inventory()
+    result=agent.send_cloud_report(info,report()["diagnostics"],telemetry)
+    assert result["accepted"]==2 and result["inventory_digest"]
+    # Simulate a response lost after commit on the actual HTTPS connection;
+    # retrying the pending envelope must not append another diagnostic batch.
+    original=agent._post
+    def lost(path,body):
+        original(path,body)
+        raise httpx.ReadTimeout("synthetic response loss")
+    monkeypatch.setattr(agent,"_post",lost)
+    with pytest.raises(httpx.ReadTimeout):
+        agent.send_cloud_report(info,report()["diagnostics"],telemetry)
+    monkeypatch.setattr(agent,"_post",original)
+    assert agent.send_cloud_report(info,report()["diagnostics"],telemetry)["accepted"]==2
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Diagnostic).where(Diagnostic.computer_id==values["expected_computer_id"]))==4
+
+
+def test_retention_assessment_is_read_only(labs):
+    from app.models import ResourceSample
+    from scripts.cloud_retention_plan import assess_retention
+    from types import SimpleNamespace
+    values=provision(labs)
+    pc=values["expected_computer_id"]
+    with SessionLocal.begin() as db:
+        db.add(ResourceSample(computer_id=pc,checked_at=utc_now()-timedelta(days=60),ram_percent=20))
+    policies=SimpleNamespace(cloud_retention_diagnostic_days=None,cloud_retention_resource_days=30,cloud_retention_receipt_days=30)
+    from sqlalchemy import text
+    with SessionLocal.begin() as db:
+        db.execute(text("SET TRANSACTION READ ONLY"))
+        plan=assess_retention(db,policies)
+        assert plan["resource_sample_review"]["eligible_for_review"]>=1
+        assert all(row["action"]=="retain" for row in plan.values())
+        assert db.scalar(select(func.count()).select_from(ResourceSample).where(ResourceSample.computer_id==pc))==1

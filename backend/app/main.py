@@ -180,11 +180,11 @@ async def protect_cloud_boundary(request: Request, call_next):
     unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
     path = request.url.path
     agent = path.startswith("/api/agent/")
-    agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics",
+    agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics", "/api/agent/report",
                    "/api/agent/icons/check", "/api/agent/icons"}
     enrollment_change = (request.method == "POST" and
                          (path == "/api/monitoring/devices" or path.endswith(("/setup", "/revoke", "/rotate"))))
-    body_limit = {"/api/agent/diagnostics": 1024 * 1024, "/api/agent/icons": 720000}.get(path, 65536)
+    body_limit = {"/api/agent/report": 1024 * 1024, "/api/agent/diagnostics": 1024 * 1024, "/api/agent/icons": 720000}.get(path, 65536)
     if (not peer_local or forwarded or request.url.scheme != "https" or
             [value.lower() for value in request.headers.getlist("host")] != [host]):
         response = rejected(403, "Cloud transport is not trusted.")

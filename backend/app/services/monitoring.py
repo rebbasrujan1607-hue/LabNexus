@@ -272,17 +272,18 @@ def require_agent_transport(request, settings: Settings) -> None:
         raise HTTPException(status_code=403, detail={"code": "agent_transport_denied", "message": "Remote monitoring agents require explicitly enabled LAN monitoring and verified HTTPS."})
 
 
-def registered_monitoring_computers(db: Session) -> list[Computer]:
+def registered_monitoring_computers(db: Session, computer_id=None) -> list[Computer]:
     """Return provisioned non-demo devices, including pending enrollment and revoked credentials."""
     has_credential = select(AgentCredential.id).where(AgentCredential.computer_id == Computer.id).exists()
     has_enrollment = select(AgentEnrollment.id).where(AgentEnrollment.computer_id == Computer.id).exists()
-    return list(db.scalars(
-        select(Computer)
+    query = (select(Computer)
         .join(Laboratory, Laboratory.id == Computer.lab_id)
         .where(Computer.is_demo.is_(False), Computer.deleted_at.is_(None), Laboratory.is_demo.is_(False), or_(has_credential, has_enrollment))
         .options(joinedload(Computer.lab))
-        .order_by(Computer.pc_code, Laboratory.name, Computer.id)
-    ).unique().all())
+        .order_by(Computer.pc_code, Laboratory.name, Computer.id))
+    if computer_id is not None:
+        query = query.where(Computer.id == computer_id)
+    return list(db.scalars(query).unique().all())
 
 
 def device_credential_status(db: Session, computer: Computer, now=None) -> str:
@@ -304,7 +305,48 @@ def device_credential_status(db: Session, computer: Computer, now=None) -> str:
     return "awaiting_enrollment" if enrollment.expires_at > now else "enrollment_expired"
 
 
+def latest_cloud_diagnostics(db, computer_ids, *, max_age_seconds=None):
+    """One database-side latest-per-check query for already authorized devices."""
+    if not computer_ids:
+        return {}
+    query = select(Diagnostic).where(Diagnostic.computer_id.in_(computer_ids),
+        Diagnostic.is_demo.is_(False), Diagnostic.data_source == "agent")
+    if max_age_seconds is not None:
+        query = query.where(Diagnostic.checked_at >= utc_now() - timedelta(seconds=max_age_seconds))
+    # Cloud is PostgreSQL-only. DISTINCT ON avoids transferring historic rows.
+    query = query.distinct(Diagnostic.computer_id, Diagnostic.check_name).order_by(
+        Diagnostic.computer_id, Diagnostic.check_name, Diagnostic.checked_at.desc(), Diagnostic.id.desc())
+    grouped = defaultdict(list)
+    for row in db.scalars(query):
+        grouped[row.computer_id].append(row)
+    return grouped
+
+
+def cloud_directory_credentials(db, computers, now):
+    """Bulk credential state for a list already scoped by the staff session."""
+    ids = [computer.id for computer in computers]
+    if not ids:
+        return {}
+    credentials = {row.computer_id: row for row in db.scalars(
+        select(AgentCredential).where(AgentCredential.computer_id.in_(ids)))}
+    grants = {row.computer_id: row for row in db.scalars(select(AgentEnrollment)
+        .where(AgentEnrollment.computer_id.in_(ids)).distinct(AgentEnrollment.computer_id)
+        .order_by(AgentEnrollment.computer_id, AgentEnrollment.created_at.desc(), AgentEnrollment.id.desc()))}
+    states = {}
+    for computer in computers:
+        credential, grant = credentials.get(computer.id), grants.get(computer.id)
+        states[computer.id] = (
+            "deactivated" if not computer.monitoring_enabled else
+            "active" if credential and credential.is_active else
+            "revoked" if not grant or grant.consumed_at is not None or grant.revoked_at is not None else
+            "awaiting_enrollment" if grant.expires_at > now else "enrollment_expired")
+    return states
+
+
 def latest_diagnostics(db: Session, computer_id: int, *, max_age_seconds: int | None) -> list[Diagnostic]:
+    if get_settings().is_cloud_runtime and db.get_bind().dialect.name == "postgresql":
+        rows = latest_cloud_diagnostics(db, [computer_id], max_age_seconds=max_age_seconds).get(computer_id, [])
+        return sorted(rows, key=lambda row: (row.checked_at, row.id), reverse=True)
     query = select(Diagnostic).where(
         Diagnostic.computer_id == computer_id, Diagnostic.is_demo.is_(False), Diagnostic.data_source == "agent"
     )

@@ -17,13 +17,13 @@ from app.models import AgentCredential, AgentEnrollment, AgentMonitoringCapabili
 from app.models.constants import DIAGNOSTIC_CHECK_NAMES
 from app.models.base import utc_now
 from app.models import ComputerIcon, MonitoringIcon
-from app.schemas.monitoring import IconCheckRequest, IconUploadRequest
+from app.schemas.monitoring import AdvancedTelemetry, CloudCombinedReport, IconCheckRequest, IconUploadRequest
 from app.services.monitoring_icons import owned_hashes, save_icons
 from pydantic import ValidationError
 from app.schemas.monitoring import AgentEnrollmentRequest, DiagnosticBatchRequest, DeviceDeletionRequest, DeviceRevocationRequest, EligibleMonitoringComputerPage, HeartbeatRequest, MonitoringDeviceProvisionRequest, MonitoringDeviceUpdateRequest, MonitoringOperatorLabPage, MonitoringSessionCreate, MonitoringSessionStatus, MonitoringStatusResponse, RegisteredMonitoringDirectory
 from app.services.agent_setup import build_agent_setup_package
-from app.services.monitoring_telemetry import store_telemetry, telemetry_view
-from app.services.monitoring import lock_cloud_computer, MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
+from app.services.monitoring_telemetry import inventory_digest, snapshot_data, store_telemetry, telemetry_view
+from app.services.monitoring import lock_cloud_computer, MONITORING_SESSION_COOKIE, authenticate_agent, authorize_monitoring_request, check_same_origin_request, classify_computer, cloud_directory_credentials, latest_cloud_diagnostics, create_monitoring_operator_session, device_credential_status, latest_diagnostics, registered_monitoring_computers, require_agent_transport, require_local_device_directory, require_monitoring_session_access, resource_metric_data, validate_monitoring_operator_session
 
 router = APIRouter(tags=["monitoring pilot"])
 
@@ -169,7 +169,8 @@ def delete_monitoring_session(request: Request, response: Response, db: Session 
 
 
 @router.get("/api/monitoring/devices", response_model=RegisteredMonitoringDirectory, summary="List locally registered monitoring devices")
-def registered_devices(request: Request, response: Response, db: Session = Depends(get_db)):
+def registered_devices(request: Request, response: Response, db: Session = Depends(get_db),
+                       computer_id: Annotated[int | None, Query(gt=0)] = None):
     """Expose a minimal real-device directory on the local installation, without diagnostic data."""
     settings = get_settings()
     require_local_device_directory(request, settings)
@@ -182,9 +183,12 @@ def registered_devices(request: Request, response: Response, db: Session = Depen
     now = utc_now()
     timeout = timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds)
     items = []
-    for computer in registered_monitoring_computers(db):
+    computers = registered_monitoring_computers(db, computer_id if settings.is_cloud_runtime else None)
+    cloud_history = latest_cloud_diagnostics(db, [pc.id for pc in computers]) if settings.is_cloud_runtime else {}
+    cloud_credentials = cloud_directory_credentials(db, computers, now) if settings.is_cloud_runtime else {}
+    for computer in computers:
         connected = computer.monitoring_enabled and computer.last_seen_at is not None and now - computer.last_seen_at <= timeout
-        history = latest_diagnostics(db, computer.id, max_age_seconds=None)
+        history = cloud_history.get(computer.id, []) if settings.is_cloud_runtime else latest_diagnostics(db, computer.id, max_age_seconds=None)
         diagnostic_data_state = (
             "unavailable" if not history else
             "stale" if any(now - row.checked_at > timedelta(seconds=settings.monitoring_diagnostic_stale_seconds) for row in history) else
@@ -199,10 +203,10 @@ def registered_devices(request: Request, response: Response, db: Session = Depen
             "operating_system": computer.operating_system,
             "connection_status": "online" if connected else "offline",
             "awaiting_first_connection": computer.monitoring_enabled and computer.last_seen_at is None,
-            "diagnostic_status": ("offline" if not computer.monitoring_enabled else classify_computer(computer, latest_diagnostics(db, computer.id, max_age_seconds=settings.monitoring_diagnostic_stale_seconds), settings, now=now)) if settings.is_cloud_runtime else computer.status,
+            "diagnostic_status": ("offline" if not computer.monitoring_enabled else classify_computer(computer, [row for row in history if now - row.checked_at <= timedelta(seconds=settings.monitoring_diagnostic_stale_seconds)], settings, now=now)) if settings.is_cloud_runtime else computer.status,
             "diagnostic_data_state": diagnostic_data_state,
             "last_seen_at": computer.last_seen_at,
-            "credential_status": device_credential_status(db, computer, now),
+            "credential_status": cloud_credentials[computer.id] if settings.is_cloud_runtime else device_credential_status(db, computer, now),
             "monitoring_enabled": computer.monitoring_enabled,
         })
     return {"items": items, "total": len(items), "generated_at": now}
@@ -485,12 +489,23 @@ def heartbeat(
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
     credential = authenticate_agent(db, token)
     now = utc_now()
+    _apply_heartbeat(db, credential, payload, now)
+    computer = credential.computer
+    computer.status = classify_computer(computer, latest_diagnostics(db, computer.id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds), get_settings(), now=now)
+    result = {"computer_id": computer.id, "pc_code": computer.pc_code, "received_at": now}
+    if get_settings().is_cloud_runtime:
+        db.commit()
+    return result
+
+
+def _apply_heartbeat(db, credential, payload, now):
     computer = credential.computer
     if get_settings().is_cloud_runtime:
         extended, icons = payload.extended_monitoring_enabled, payload.application_icons_enabled
         if (extended is None or icons is None or payload.hostname_reporting_enabled is None
                 or (icons and not extended) or (payload.hostname and not payload.hostname_reporting_enabled)):
             raise HTTPException(422, "Explicit device collection settings are required.")
+        needs_icon_cleanup = not icons and (credential.icons_consent or not credential.extended_consent or credential.last_used_at is None)
         credential.extended_consent, credential.icons_consent = extended, icons
         if not payload.hostname_reporting_enabled:
             computer.hostname = None
@@ -500,15 +515,20 @@ def heartbeat(
             if capability:
                 capability.extended_enabled = False
                 capability.reported_at = now
-        elif not icons:
+        elif needs_icon_cleanup:
             snapshot = db.get(MonitoringSnapshot, computer.id)
             if snapshot:
-                data = dict(snapshot.payload)
-                for group in ("software", "activity"):
-                    data[group] = [{k: v for k, v in item.items() if k != "icon_sha256"} for item in data.get(group, [])]
-                data["icon_collection"] = None
-                snapshot.payload = data
-        if not icons:
+                data = snapshot_data(snapshot)
+                if any(item.get("icon_sha256") for group in ("software", "activity") for item in data.get(group, [])) or data.get("icon_collection"):
+                    for group in ("software", "activity"):
+                        data[group] = [{k: v for k, v in item.items() if k != "icon_sha256"} for item in data.get(group, [])]
+                    data["icon_collection"] = None
+                    if snapshot.software_digest is not None:
+                        software = data.pop("software")
+                        snapshot.software_payload = software
+                        snapshot.software_digest = inventory_digest(software)
+                    snapshot.payload = data
+        if needs_icon_cleanup:
             db.execute(delete(ComputerIcon).where(ComputerIcon.computer_id == computer.id))
     computer.last_seen_at = now
     if payload.operating_system:
@@ -516,11 +536,6 @@ def heartbeat(
     if payload.hostname:
         computer.hostname = payload.hostname
     credential.last_used_at = now
-    computer.status = classify_computer(computer, latest_diagnostics(db, computer.id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds), get_settings(), now=now)
-    result = {"computer_id": computer.id, "pc_code": computer.pc_code, "received_at": now}
-    if get_settings().is_cloud_runtime:
-        db.commit()
-    return result
 
 
 def _icon_agent(request, authorization, db):
@@ -608,7 +623,13 @@ def ingest_diagnostics(
     require_agent_transport(request, get_settings())
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
     credential = authenticate_agent(db, token)
-    now = utc_now()
+    result = _store_diagnostics(db, credential, payload, utc_now())
+    if get_settings().is_cloud_runtime:
+        db.commit()
+    return result
+
+
+def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=None, split_inventory=False, reuse_inventory=False):
     cutoff = now - timedelta(days=1)
     cloud = get_settings().is_cloud_runtime
     if cloud:
@@ -625,7 +646,7 @@ def ingest_diagnostics(
         if len({item.check_name for item in payload.diagnostics}) != len(payload.diagnostics):
             raise HTTPException(422, "Duplicate diagnostic check in report.")
         report_id = str(payload.report_id)
-        fingerprint = sha256(json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        fingerprint = fingerprint_override or sha256(json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         receipt = db.get(CloudAgentReport, (credential.computer_id, report_id))
         if receipt:
             if receipt.payload_hash != fingerprint:
@@ -659,13 +680,60 @@ def ingest_diagnostics(
                                payload_hash=fingerprint, received_at=now))
     credential.last_used_at = now
     credential.computer.last_seen_at = now
-    store_telemetry(db, credential.computer_id, payload, now, cloud=cloud)
+    store_telemetry(db, credential.computer_id, payload, now, cloud=cloud, split_inventory=split_inventory, reuse_inventory=reuse_inventory)
     db.flush()
     current = latest_diagnostics(db, credential.computer_id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds)
     credential.computer.status = classify_computer(credential.computer, current, get_settings(), now=now)
     result = {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id, "received_at": now, "status": credential.computer.status}
-    if cloud:
-        db.commit()
+    return result
+
+
+@router.post("/api/agent/report", summary="Atomically ingest cloud heartbeat and diagnostic report")
+def combined_report(payload: CloudCombinedReport, request: Request,
+                    authorization: Annotated[str | None, Header()] = None, db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not settings.is_cloud_runtime or not settings.cloud_agent_enabled:
+        raise HTTPException(403, "Combined cloud reporting is disabled.")
+    require_agent_transport(request, settings)
+    token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
+    credential = authenticate_agent(db, token)
+    now = utc_now()
+    fingerprint = sha256(json.dumps({"protocol": "combined-v1", "report": payload.model_dump(mode="json")},
+                                    sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    receipt = db.get(CloudAgentReport, (credential.computer_id, str(payload.report_id)))
+    if receipt:
+        if receipt.payload_hash != fingerprint:
+            raise HTTPException(409, "Report identifier already used for different observations.")
+        # Replays cannot renew presence or restore an older consent setting.
+        snapshot = db.get(MonitoringSnapshot, credential.computer_id) if credential.extended_consent else None
+        return {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id,
+                "received_at": receipt.received_at, "status": credential.computer.status,
+                "inventory_digest": snapshot.software_digest if snapshot else None}
+    _apply_heartbeat(db, credential, payload.heartbeat, now)
+    telemetry = None
+    reuse_inventory = False
+    if payload.telemetry is not None:
+        fields = payload.telemetry.model_dump(mode="json")
+        if payload.telemetry.software is None:
+            snapshot = db.get(MonitoringSnapshot, credential.computer_id)
+            if (not snapshot or snapshot.software_digest != payload.inventory_digest or snapshot.software_payload is None):
+                raise HTTPException(409, {"code": "inventory_refresh_required", "message": "Resubmit the full inventory."})
+            # The matching stored inventory has already been validated and
+            # icon consent enforced under this same device lock. Only validate
+            # and persist the fresh dynamic fields; do not deserialize its
+            # entries into the diagnostic model or recreate their JSON.
+            reuse_inventory = True
+            fields["software"] = []
+        elif inventory_digest(fields["software"]) != payload.inventory_digest:
+            raise HTTPException(422, "Inventory digest does not match the submitted software.")
+        telemetry = AdvancedTelemetry.model_validate(fields)
+    batch = DiagnosticBatchRequest(report_id=payload.report_id, diagnostics=payload.diagnostics,
+                                   telemetry=telemetry, extended_monitoring_enabled=payload.heartbeat.extended_monitoring_enabled)
+    result = _store_diagnostics(db, credential, batch, now, fingerprint_override=fingerprint,
+                                split_inventory=True, reuse_inventory=reuse_inventory)
+    snapshot = db.get(MonitoringSnapshot, credential.computer_id) if credential.extended_consent else None
+    result["inventory_digest"] = snapshot.software_digest if snapshot else None
+    db.commit()
     return result
 
 
@@ -702,9 +770,13 @@ def monitoring_status(
         scope.options(joinedload(Computer.lab)).order_by(Computer.pc_code, Computer.id).limit(limit)
     ).unique().all()
     output = []
+    now = utc_now()
+    cloud_history = latest_cloud_diagnostics(db, [pc.id for pc in computers]) if settings.is_cloud_runtime else {}
     for computer in computers:
-        historical = latest_diagnostics(db, computer.id, max_age_seconds=None)
-        current = latest_diagnostics(db, computer.id, max_age_seconds=settings.monitoring_diagnostic_stale_seconds)
+        historical = (sorted(cloud_history.get(computer.id, []), key=lambda row: (row.checked_at, row.id), reverse=True)
+                      if settings.is_cloud_runtime else latest_diagnostics(db, computer.id, max_age_seconds=None))
+        current = ([row for row in historical if now - row.checked_at <= timedelta(seconds=settings.monitoring_diagnostic_stale_seconds)]
+                   if settings.is_cloud_runtime else latest_diagnostics(db, computer.id, max_age_seconds=settings.monitoring_diagnostic_stale_seconds))
         status = "offline" if settings.is_cloud_runtime and not computer.monitoring_enabled else classify_computer(computer, current, settings)
         now = utc_now()
         heartbeat_age = now - computer.last_seen_at if computer.last_seen_at else None
@@ -714,7 +786,7 @@ def monitoring_status(
             "offline" if heartbeat_age > timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds) else
             "connected"
         )
-        advanced, resource_history = telemetry_view(db, computer.id, now, settings.monitoring_diagnostic_stale_seconds) if computer_id is not None else (None, [])
+        advanced, resource_history = telemetry_view(db, computer.id, now, settings.monitoring_diagnostic_stale_seconds, cloud=settings.is_cloud_runtime) if computer_id is not None else (None, [])
         capability = db.get(AgentMonitoringCapability, computer.id) if computer_id is not None else None
         extended_state = ("enabled" if capability.extended_enabled else "disabled") if capability else "unknown"
         if settings.is_cloud_runtime and computer_id is not None:

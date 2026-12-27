@@ -630,7 +630,8 @@ def ingest_diagnostics(
     return result
 
 
-def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=None, split_inventory=False, reuse_inventory=False):
+def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=None, split_inventory=False,
+                       reuse_inventory=False, telemetry_payload=None, idempotency_checked=False):
     cutoff = now - timedelta(days=1)
     cloud = get_settings().is_cloud_runtime
     if cloud:
@@ -641,19 +642,22 @@ def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=Non
         if payload.telemetry and not credential.extended_consent:
             raise HTTPException(403, "Extended monitoring is not authorized.")
         if payload.telemetry and (
-            payload.icon_references_unchanged or any(item.icon_sha256 for item in payload.telemetry.software + payload.telemetry.activity)
+            payload.icon_references_unchanged or any(
+                item.icon_sha256 for item in (payload.telemetry.software or []) + (payload.telemetry.activity or [])
+            )
         ) and not credential.icons_consent:
             raise HTTPException(403, "Application icon collection is not authorized.")
         if len({item.check_name for item in payload.diagnostics}) != len(payload.diagnostics):
             raise HTTPException(422, "Duplicate diagnostic check in report.")
         report_id = str(payload.report_id)
         fingerprint = fingerprint_override or sha256(json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        receipt = db.get(CloudAgentReport, (credential.computer_id, report_id))
-        if receipt:
-            if receipt.payload_hash != fingerprint:
-                raise HTTPException(409, "Report identifier already used for different observations.")
-            return {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id,
-                    "received_at": receipt.received_at, "status": credential.computer.status}
+        if not idempotency_checked:
+            receipt = db.get(CloudAgentReport, (credential.computer_id, report_id))
+            if receipt:
+                if receipt.payload_hash != fingerprint:
+                    raise HTTPException(409, "Report identifier already used for different observations.")
+                return {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id,
+                        "received_at": receipt.received_at, "status": credential.computer.status}
     inventory_at = payload.telemetry.inventory_checked_at if payload.telemetry else None
     if inventory_at is not None and (inventory_at.tzinfo is None or inventory_at < cutoff or inventory_at > now + timedelta(minutes=5)):
         raise HTTPException(status_code=422, detail={"code": "invalid_inventory_time", "message": "Inventory timestamps must be timezone-aware and within the previous 24 hours."})
@@ -663,8 +667,11 @@ def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=Non
         checked = item.checked_at
         if checked.tzinfo is None or checked > now + timedelta(minutes=5) or checked < cutoff:
             raise HTTPException(status_code=422, detail={"code": "invalid_check_time", "message": "Diagnostic timestamps must be timezone-aware and within the previous 24 hours."})
+    current_states = None
     if cloud:
-        store_cloud_diagnostics(db, credential.computer_id, payload.diagnostics, now, get_settings())
+        _, current_states = store_cloud_diagnostics(
+            db, credential.computer_id, payload.diagnostics, now, get_settings()
+        )
     else:
         for item in payload.diagnostics:
             db.add(Diagnostic(
@@ -685,9 +692,20 @@ def _store_diagnostics(db, credential, payload, now, *, fingerprint_override=Non
                                payload_hash=fingerprint, received_at=now))
     credential.last_used_at = now
     credential.computer.last_seen_at = now
-    store_telemetry(db, credential.computer_id, payload, now, cloud=cloud, split_inventory=split_inventory, reuse_inventory=reuse_inventory)
+    store_telemetry(db, credential.computer_id, payload, now, cloud=cloud,
+                    split_inventory=split_inventory, reuse_inventory=reuse_inventory,
+                    telemetry_payload=telemetry_payload)
     db.flush()
-    current = latest_diagnostics(db, credential.computer_id, max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds)
+    if cloud:
+        cutoff = now - timedelta(seconds=get_settings().monitoring_diagnostic_stale_seconds)
+        current = [state for state in current_states
+                   if state["is_demo"] is False and state["data_source"] == "agent"
+                   and state["last_observed_at"] >= cutoff]
+    else:
+        current = latest_diagnostics(
+            db, credential.computer_id,
+            max_age_seconds=get_settings().monitoring_diagnostic_stale_seconds,
+        )
     credential.computer.status = classify_computer(credential.computer, current, get_settings(), now=now)
     result = {"accepted": len(payload.diagnostics), "computer_id": credential.computer_id, "received_at": now, "status": credential.computer.status}
     return result
@@ -703,7 +721,8 @@ def combined_report(payload: CloudCombinedReport, request: Request,
     token = authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
     credential = authenticate_agent(db, token)
     now = utc_now()
-    fingerprint = sha256(json.dumps({"protocol": "combined-v1", "report": payload.model_dump(mode="json")},
+    serialized_report = payload.model_dump(mode="json")
+    fingerprint = sha256(json.dumps({"protocol": "combined-v1", "report": serialized_report},
                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     receipt = db.get(CloudAgentReport, (credential.computer_id, str(payload.report_id)))
     if receipt:
@@ -715,11 +734,11 @@ def combined_report(payload: CloudCombinedReport, request: Request,
                 "received_at": receipt.received_at, "status": credential.computer.status,
                 "inventory_digest": snapshot.software_digest if snapshot else None}
     _apply_heartbeat(db, credential, payload.heartbeat, now)
-    telemetry = None
+    telemetry = payload.telemetry
+    telemetry_payload = serialized_report.get("telemetry")
     reuse_inventory = False
-    if payload.telemetry is not None:
-        fields = payload.telemetry.model_dump(mode="json")
-        if payload.telemetry.software is None:
+    if telemetry is not None:
+        if telemetry.software is None:
             snapshot = db.get(MonitoringSnapshot, credential.computer_id)
             if (not snapshot or snapshot.software_digest != payload.inventory_digest or snapshot.software_payload is None):
                 raise HTTPException(409, {"code": "inventory_refresh_required", "message": "Resubmit the full inventory."})
@@ -728,14 +747,14 @@ def combined_report(payload: CloudCombinedReport, request: Request,
             # and persist the fresh dynamic fields; do not deserialize its
             # entries into the diagnostic model or recreate their JSON.
             reuse_inventory = True
-            fields["software"] = []
-        elif inventory_digest(fields["software"]) != payload.inventory_digest:
+            telemetry_payload["software"] = []
+        elif inventory_digest(telemetry_payload["software"]) != payload.inventory_digest:
             raise HTTPException(422, "Inventory digest does not match the submitted software.")
-        telemetry = AdvancedTelemetry.model_validate(fields)
     batch = DiagnosticBatchRequest(report_id=payload.report_id, diagnostics=payload.diagnostics,
                                    telemetry=telemetry, extended_monitoring_enabled=payload.heartbeat.extended_monitoring_enabled)
     result = _store_diagnostics(db, credential, batch, now, fingerprint_override=fingerprint,
-                                split_inventory=True, reuse_inventory=reuse_inventory)
+                                split_inventory=True, reuse_inventory=reuse_inventory,
+                                telemetry_payload=telemetry_payload, idempotency_checked=True)
     snapshot = db.get(MonitoringSnapshot, credential.computer_id) if credential.extended_consent else None
     result["inventory_digest"] = snapshot.software_digest if snapshot else None
     db.commit()

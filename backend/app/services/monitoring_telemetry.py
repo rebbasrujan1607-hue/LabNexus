@@ -4,9 +4,8 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import math
-from types import SimpleNamespace
 
-from sqlalchemy import and_, case, delete, func, select, update
+from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.models import (AgentMonitoringCapability, Diagnostic, DiagnosticState, MonitoringSnapshot,
@@ -16,6 +15,54 @@ from app.services.monitoring_icons import owned_hashes
 HISTORY_AGE = timedelta(hours=24)
 HISTORY_LIMIT = 1440
 DISPLAY_LIMIT = 120
+_METRIC_UNSET = object()
+_RESOURCE_METRICS = ("cpu", "ram", "storage", "battery")
+
+
+def _resource_bucket_upsert_statement():
+    columns = ["computer_id", "bucket_start", "latest_observed_at", "sample_count"]
+    for metric in _RESOURCE_METRICS:
+        columns.extend((f"{metric}_percent", f"{metric}_min", f"{metric}_max",
+                        f"{metric}_average", f"{metric}_count"))
+    values = ", ".join(f":{column}" for column in columns)
+    updates = [
+        "sample_count = resource_sample_buckets.sample_count + EXCLUDED.sample_count",
+        "latest_observed_at = GREATEST(resource_sample_buckets.latest_observed_at, EXCLUDED.latest_observed_at)",
+    ]
+    for metric in _RESOURCE_METRICS:
+        current = f"resource_sample_buckets.{metric}_percent"
+        incoming = f"EXCLUDED.{metric}_percent"
+        updates.append(
+            f"{metric}_percent = CASE WHEN {incoming} IS NOT NULL "
+            "AND EXCLUDED.latest_observed_at >= resource_sample_buckets.latest_observed_at "
+            f"THEN {incoming} ELSE {current} END"
+        )
+        for bound, aggregate in (("min", "LEAST"), ("max", "GREATEST")):
+            current = f"resource_sample_buckets.{metric}_{bound}"
+            incoming = f"EXCLUDED.{metric}_{bound}"
+            updates.append(
+                f"{metric}_{bound} = CASE WHEN {incoming} IS NULL THEN {current} "
+                f"WHEN {current} IS NULL THEN {incoming} ELSE {aggregate}({current}, {incoming}) END"
+            )
+        current_count = f"resource_sample_buckets.{metric}_count"
+        incoming_count = f"EXCLUDED.{metric}_count"
+        current_average = f"resource_sample_buckets.{metric}_average"
+        incoming_average = f"EXCLUDED.{metric}_average"
+        updates.append(
+            f"{metric}_average = CASE WHEN {incoming_count} = 0 THEN {current_average} "
+            f"WHEN {current_count} = 0 THEN {incoming_average} "
+            f"ELSE ({current_average} * {current_count} + {incoming_average} * {incoming_count}) "
+            f"/ ({current_count} + {incoming_count}) END"
+        )
+        updates.append(f"{metric}_count = {current_count} + {incoming_count}")
+    statement = (
+        "INSERT INTO resource_sample_buckets (" + ", ".join(columns) + ") VALUES (" + values + ") "
+        "ON CONFLICT (computer_id, bucket_start) DO UPDATE SET " + ", ".join(updates)
+    )
+    return text(statement)
+
+
+_RESOURCE_BUCKET_UPSERT = _resource_bucket_upsert_statement()
 
 
 def _icon_identity(group, item):
@@ -43,93 +90,113 @@ def _metric_dict(item):
     return item.metric_data.model_dump(exclude_none=True) if item.metric_data else None
 
 
-def _state_signature(item, settings):
+def _state_signature_values(check_name, category, result, measured_value, metric, details, settings):
     """Ignore ordinary resource fluctuation while retaining severity and fault-band transitions."""
-    metric_value = item.metric_data
-    metric = metric_value if isinstance(metric_value, dict) else (_metric_dict(item) or {})
-    if item.check_name in {"cpu_usage", "ram_usage"}:
-        threshold = settings.common_fault_cpu_percent if item.check_name == "cpu_usage" else settings.common_fault_ram_percent
-        return (item.check_category, item.result, metric.get("warning_threshold"),
-                item.measured_value is not None and item.measured_value >= threshold)
-    if item.check_name == "disk_space":
+    metric = metric or {}
+    if check_name in {"cpu_usage", "ram_usage"}:
+        threshold = settings.common_fault_cpu_percent if check_name == "cpu_usage" else settings.common_fault_ram_percent
+        return (category, result, metric.get("warning_threshold"),
+                measured_value is not None and measured_value >= threshold)
+    if check_name == "disk_space":
         free = metric.get("free_bytes")
         low = (metric.get("scope") == "root_volume" and isinstance(free, (int, float))
                and free < settings.common_fault_storage_free_gib * 1024**3)
-        return (item.check_category, item.result, metric.get("scope"), low)
-    return (item.check_category, item.result, item.measured_value, metric, item.details)
+        return (category, result, metric.get("scope"), low)
+    return (category, result, measured_value, metric, details)
+
+
+def _state_signature(item, settings, metric=_METRIC_UNSET):
+    if metric is _METRIC_UNSET:
+        metric_value = item.metric_data
+        metric = metric_value if isinstance(metric_value, dict) else (_metric_dict(item) or {})
+    return _state_signature_values(item.check_name, item.check_category, item.result,
+                                   item.measured_value, metric, item.details, settings)
 
 
 def _stored_state_signature(state, settings):
-    stored = SimpleNamespace(check_name=state.check_name, check_category=state.check_category,
-                             result=state.result, measured_value=state.measured_value,
-                             metric_data=state.metric_data, details=state.details)
-    return _state_signature(stored, settings)
+    return _state_signature_values(state["check_name"], state["check_category"], state["result"],
+                                   state["measured_value"], state["metric_data"], state["details"], settings)
 
 
 def store_cloud_diagnostics(db, computer_id, observations, now, settings):
     """Update current state on every report and append only meaningful event rows."""
     checkpoint = timedelta(hours=settings.cloud_diagnostic_checkpoint_hours)
     continuity = timedelta(seconds=settings.common_fault_sample_gap_seconds)
-    names = [item.check_name for item in observations]
-    states = {state.check_name: state for state in db.scalars(select(DiagnosticState).where(
-        DiagnosticState.computer_id == computer_id, DiagnosticState.check_name.in_(names)))} if names else {}
+    # Load every current check once: the caller can use this same result to
+    # classify device status after applying a partial diagnostic report.
+    columns = (
+        DiagnosticState.id, DiagnosticState.check_name, DiagnosticState.check_category,
+        DiagnosticState.result, DiagnosticState.measured_value, DiagnosticState.metric_data,
+        DiagnosticState.details, DiagnosticState.data_source, DiagnosticState.is_demo,
+        DiagnosticState.checked_at, DiagnosticState.received_at, DiagnosticState.first_observed_at,
+        DiagnosticState.state_started_at, DiagnosticState.last_observed_at,
+        DiagnosticState.last_received_at, DiagnosticState.observation_count, DiagnosticState.last_event_at,
+    )
+    states = {row["check_name"]: dict(row) for row in db.execute(
+        select(*columns).where(DiagnosticState.computer_id == computer_id)
+    ).mappings()}
     accepted = 0
+    new_states, updates, events = [], [], []
     for item in observations:
         checked_at = item.checked_at
         metric = _metric_dict(item)
         state = states.get(item.check_name)
-        signature = _state_signature(item, settings)
+        signature = _state_signature(item, settings, metric)
         previous_signature = _stored_state_signature(state, settings) if state else None
-        gap = bool(state and checked_at > state.last_observed_at and checked_at - state.last_observed_at > continuity)
+        gap = bool(state and checked_at > state["last_observed_at"]
+                   and checked_at - state["last_observed_at"] > continuity)
         changed = state is None or signature != previous_signature
-        checkpoint_due = bool(state and checked_at > state.last_observed_at
-                              and now - state.last_event_at >= checkpoint)
+        checkpoint_due = bool(state and checked_at > state["last_observed_at"]
+                              and now - state["last_event_at"] >= checkpoint)
         append_event = state is None or changed or gap or checkpoint_due
         if append_event:
-            db.add(Diagnostic(
-                computer_id=computer_id, check_name=item.check_name, check_category=item.check_category,
-                result=item.result, measured_value=item.measured_value, metric_data=metric,
-                details=item.details, data_source="agent", is_demo=False,
-                checked_at=checked_at, received_at=now,
-            ))
+            events.append({
+                "computer_id": computer_id, "check_name": item.check_name,
+                "check_category": item.check_category, "result": item.result,
+                "measured_value": item.measured_value, "metric_data": metric,
+                "details": item.details, "data_source": "agent", "is_demo": False,
+                "checked_at": checked_at, "received_at": now,
+            })
             accepted += 1
-        if state is not None and checked_at <= state.last_observed_at:
+        if state is not None and checked_at <= state["last_observed_at"]:
             # Delayed observations remain in event history when meaningful, but
             # cannot move current state or freshness backwards.
             continue
-        observation_count = 1 if state is None or changed or gap else state.observation_count + 1
-        state_started_at = checked_at if state is None or changed or gap else state.state_started_at
+        observation_count = 1 if state is None or changed or gap else state["observation_count"] + 1
+        state_started_at = checked_at if state is None or changed or gap else state["state_started_at"]
+        values = {
+            "check_category": item.check_category, "result": item.result,
+            "measured_value": item.measured_value, "metric_data": metric, "details": item.details,
+            "checked_at": checked_at, "received_at": now, "last_observed_at": checked_at,
+            "last_received_at": now, "state_started_at": state_started_at,
+            "observation_count": observation_count,
+        }
         if state is None:
-            state = DiagnosticState(
-                computer_id=computer_id, check_name=item.check_name, check_category=item.check_category,
-                result=item.result, measured_value=item.measured_value, metric_data=metric, details=item.details,
-                data_source="agent", is_demo=False, checked_at=checked_at, received_at=now,
-                first_observed_at=checked_at, state_started_at=state_started_at,
-                last_observed_at=checked_at, last_received_at=now, observation_count=observation_count,
-                last_event_at=now,
-            )
-            db.add(state)
+            state = {
+                "computer_id": computer_id, "check_name": item.check_name,
+                "data_source": "agent", "is_demo": False, "first_observed_at": checked_at,
+                "last_event_at": now, **values,
+            }
+            new_states.append(state)
             states[item.check_name] = state
         else:
-            state.check_category = item.check_category
-            state.result = item.result
-            state.measured_value = item.measured_value
-            state.metric_data = metric
-            state.details = item.details
-            state.checked_at = checked_at
-            state.received_at = now
-            state.last_observed_at = checked_at
-            state.last_received_at = now
-            state.state_started_at = state_started_at
-            state.observation_count = observation_count
             if append_event:
-                state.last_event_at = now
-    return accepted
+                values["last_event_at"] = now
+            values["id"] = state["id"]
+            updates.append(values)
+            state.update(values)
+    if new_states:
+        db.execute(insert(DiagnosticState), new_states)
+    if updates:
+        db.execute(update(DiagnosticState).execution_options(synchronize_session=False), updates)
+    if events:
+        db.execute(insert(Diagnostic), events)
+    return accepted, list(states.values())
 
 
 def _resource_bucket_values(batch):
     checks = {item.check_name: item for item in batch.diagnostics}
-    values = {name: None for name in ("cpu", "ram", "storage", "battery")}
+    values = {name: None for name in _RESOURCE_METRICS}
     for name in ("cpu", "ram"):
         item = checks.get(name + "_usage")
         if item and item.result in {"passed", "warning", "failed"} and item.measured_value is not None and 0 <= item.measured_value <= 100:
@@ -161,37 +228,11 @@ def store_resource_bucket(db, computer_id, batch, bucket_seconds):
         count = int(value is not None)
         row.update({f"{name}_percent": value, f"{name}_min": value, f"{name}_max": value,
                     f"{name}_average": value, f"{name}_count": count})
-    from sqlalchemy.dialects.postgresql import insert
-    statement = insert(ResourceSampleBucket).values(**row)
-    excluded, target = statement.excluded, ResourceSampleBucket
-    updates = {
-        "sample_count": target.sample_count + excluded.sample_count,
-        "latest_observed_at": func.greatest(target.latest_observed_at, excluded.latest_observed_at),
-    }
-    newer = excluded.latest_observed_at >= target.latest_observed_at
-    for name in values:
-        incoming = getattr(excluded, f"{name}_percent")
-        old_min, old_max = getattr(target, f"{name}_min"), getattr(target, f"{name}_max")
-        old_average, old_count = getattr(target, f"{name}_average"), getattr(target, f"{name}_count")
-        incoming_average = getattr(excluded, f"{name}_average")
-        incoming_count = getattr(excluded, f"{name}_count")
-        updates[f"{name}_percent"] = case((and_(newer, incoming.is_not(None)), incoming),
-                                                  else_=getattr(target, f"{name}_percent"))
-        updates[f"{name}_min"] = case((incoming.is_(None), old_min), (old_min.is_(None), incoming),
-                                       else_=func.least(old_min, incoming))
-        updates[f"{name}_max"] = case((incoming.is_(None), old_max), (old_max.is_(None), incoming),
-                                       else_=func.greatest(old_max, incoming))
-        updates[f"{name}_average"] = case(
-            (incoming_count == 0, old_average), (old_count == 0, incoming_average),
-            else_=(old_average * old_count + incoming_average) / (old_count + incoming_count),
-        )
-        updates[f"{name}_count"] = old_count + incoming_count
-    db.execute(statement.on_conflict_do_update(
-        index_elements=["computer_id", "bucket_start"], set_=updates,
-    ))
+    db.execute(_RESOURCE_BUCKET_UPSERT, row)
 
 
-def store_telemetry(db, computer_id, batch, now, *, cloud=False, split_inventory=False, reuse_inventory=False):
+def store_telemetry(db, computer_id, batch, now, *, cloud=False, split_inventory=False,
+                    reuse_inventory=False, telemetry_payload=None):
     # A legacy agent that actually submits a snapshot has reported collection
     # enabled, even if it predates the explicit capability field.
     enabled = batch.extended_monitoring_enabled
@@ -240,7 +281,7 @@ def store_telemetry(db, computer_id, batch, now, *, cloud=False, split_inventory
     if telemetry is None:
         return
     checked_at = max(item.checked_at for item in batch.diagnostics)
-    payload = telemetry.model_dump(mode="json")
+    payload = telemetry_payload if telemetry_payload is not None else telemetry.model_dump(mode="json")
     if batch.icon_references_unchanged:
         previous = db.get(MonitoringSnapshot, computer_id)
         if previous:

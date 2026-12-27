@@ -6,19 +6,21 @@ No real enrollment, creds or institutional records are used or printed.
 """
 import argparse
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import math
 import os
+import subprocess
 import secrets
 import ssl
+import threading
 import time
 from urllib.parse import urlsplit
+from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
-import psutil
 from sqlalchemy import func, inspect, select, text
 
 from app.config import get_settings
@@ -33,6 +35,69 @@ SCALES = (2, 10, 50, 100, 500)
 ROUNDS = 20
 SOFTWARE_COUNT = 120
 CONCURRENCY = 8
+PROCESS_SAMPLE_SECONDS = 1.0
+RUN_ANCHOR = datetime.fromisoformat(os.environ.get("LABNEXUS_BENCH_ANCHOR", utc_now().isoformat()))
+
+
+def _ps_time_seconds(value):
+    seconds = 0.0
+    for field in value.strip().split(":"):
+        seconds = seconds * 60 + float(field)
+    return seconds
+
+
+class ProcessSampler:
+    """Sample native macOS process counters without a benchmark-only package."""
+    def __init__(self, pid):
+        self.pid = str(pid)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._cpu = 0.0
+        self._rss = 0
+        self._window_cpu = 0.0
+        self._window_peak = 0
+
+    def _read(self):
+        output = subprocess.check_output(
+            ["ps", "-p", self.pid, "-o", "utime=", "-o", "stime=", "-o", "rss="],
+            text=True, stderr=subprocess.DEVNULL,
+        ).split()
+        if len(output) != 3:
+            raise RuntimeError("Could not read native API process CPU and RSS counters.")
+        cpu = _ps_time_seconds(output[0]) + _ps_time_seconds(output[1])
+        rss = int(output[2]) * 1024
+        with self._lock:
+            self._cpu, self._rss = cpu, rss
+            self._window_peak = max(self._window_peak, rss)
+        return cpu, rss
+
+    def _sample_loop(self):
+        while not self._stop.wait(PROCESS_SAMPLE_SECONDS):
+            try:
+                self._read()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return
+
+    def start(self):
+        self._read()
+        self._thread = threading.Thread(target=self._sample_loop, name="api-process-sampler", daemon=True)
+        self._thread.start()
+
+    def begin_window(self):
+        cpu, rss = self._read()
+        with self._lock:
+            self._window_cpu, self._window_peak = cpu, rss
+
+    def finish_window(self):
+        cpu, rss = self._read()
+        with self._lock:
+            return cpu - self._window_cpu, max(rss, self._window_peak)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
 
 
 def percentile(values, fraction):
@@ -88,12 +153,20 @@ def seed(count):
 
 
 def payload(round_index, device_index, software):
-    now=(utc_now()-timedelta(minutes=ROUNDS-round_index-1)).isoformat()
+    now=(RUN_ANCHOR-timedelta(minutes=ROUNDS-round_index-1)).isoformat()
     checks=[]
     for name in sorted(DIAGNOSTIC_CHECK_NAMES):
-        item={"check_name":name,"check_category":"synthetic","result":"passed","checked_at":now}
+        fault_active = (name == "mysql_service_running" and device_index % 10 == 0
+                        and 3 <= round_index <= 8)
+        fault_recurrence = (name == "mysql_service_running" and device_index % 10 == 0
+                            and round_index == 11)
+        failed = fault_active or fault_recurrence
+        item={"check_name":name,"check_category":"synthetic",
+              "result":"failed" if failed else "passed","checked_at":now}
+        if failed:
+            item["details"]="Synthetic MySQL service unavailable"
         if name in {"cpu_usage","ram_usage","disk_space"}:
-            item["measured_value"]=float(20+round_index)
+            item["measured_value"]=float(20+round_index+device_index%7)
         checks.append(item)
     activity=[{"name":f"Synthetic Application {i:03d}","state":"background","count":1+round_index%2} for i in range(6)]
     telemetry={"software":software,"desktop_state":"available","package_state":"available","activity":activity,
@@ -114,21 +187,18 @@ async def run_size(count, variant, origin, context, process):
     request_count=0
     inventory_acks={}
     replays=[]
-    peak_rss=process.memory_info().rss
-    cpu_start=sum(process.cpu_times()[:2])
+    process.begin_window()
     started=time.perf_counter()
     async with httpx.AsyncClient(base_url=origin,verify=context,trust_env=False,follow_redirects=False,
                                  limits=httpx.Limits(max_connections=CONCURRENCY,max_keepalive_connections=CONCURRENCY),
                                  timeout=60) as client:
         async def request(path,token,body):
-            nonlocal body_bytes,request_count,peak_rss
+            nonlocal body_bytes,request_count
             t=time.perf_counter()
             response=await client.post(path,json=body,headers={"Authorization":"Bearer "+token})
             timings.append((time.perf_counter()-t)*1000)
             request_count+=1
             body_bytes+=len(response.request.content)+len(response.content)
-            if request_count%25==0:
-                peak_rss=max(peak_rss,process.memory_info().rss)
             if response.status_code!=200:
                 raise RuntimeError(f"Unexpected HTTP {response.status_code} for {path}")
             return response.json()
@@ -168,10 +238,13 @@ async def run_size(count, variant, origin, context, process):
     # Same staff-scoped directory load (three requests) after ingestion.
     dashboard=[]
     dashboard_bytes=0
+    status=[]
+    status_bytes=0
     async with httpx.AsyncClient(base_url=origin,verify=context,trust_env=False,follow_redirects=False,timeout=60) as staff:
         login=await staff.post("/api/staff/session",json={"username":username,"password":password},headers={"Origin":origin})
         if login.status_code!=200:
             raise RuntimeError("Synthetic staff authentication failed")
+        session_bytes=len(login.request.content)+len(login.content)
         for _ in range(3):
             t=time.perf_counter()
             response=await staff.get("/api/monitoring/devices")
@@ -179,8 +252,15 @@ async def run_size(count, variant, origin, context, process):
             dashboard_bytes+=len(response.content)
             if response.status_code!=200 or response.json()["total"]!=count:
                 raise RuntimeError("Incorrect staff directory scope")
-    cpu_seconds=sum(process.cpu_times()[:2])-cpu_start
-    peak_rss=max(peak_rss,process.memory_info().rss)
+        for _ in range(3):
+            t=time.perf_counter()
+            response=await staff.get("/api/monitoring/status?limit=100")
+            status.append((time.perf_counter()-t)*1000)
+            status_bytes+=len(response.request.content)+len(response.content)
+            data=response.json()
+            if response.status_code!=200 or data["total"]!=count or len(data["items"])!=min(count,100):
+                raise RuntimeError("Incorrect dashboard status scope")
+    cpu_seconds,peak_rss=process.finish_window()
     measured=db_measurement(ids)
     if measured["receipts"]!=count*ROUNDS or not replays:
         raise RuntimeError("Diagnostic, receipt or replay invariant failed")
@@ -195,6 +275,11 @@ async def run_size(count, variant, origin, context, process):
             "requests":request_count,"body_bytes":body_bytes,"ingest_p50_ms":round(percentile(timings,.5),2),
             "ingest_p95_ms":round(percentile(timings,.95),2),"ingest_wall_s":round(ingest_wall,2),
             "directory_median_ms":round(percentile(dashboard,.5),2),"directory_body_bytes":dashboard_bytes,
+            "dashboard_status_p50_ms":round(percentile(status,.5),2),
+            "dashboard_status_p95_ms":round(percentile(status,.95),2),"dashboard_status_body_bytes":status_bytes,
+            "staff_login_body_bytes":session_bytes,
+            "total_api_requests":request_count+7,
+            "all_api_body_bytes":body_bytes+dashboard_bytes+status_bytes+session_bytes,
             "physical_database_growth_bytes":db_size()-before_size,
             "api_cpu_s":round(cpu_seconds,2),"api_peak_rss_mib":round(peak_rss/1024**2,2),**measured}
 
@@ -205,6 +290,7 @@ async def main():
     parser.add_argument("--api-pid",type=int,required=True)
     parser.add_argument("--ca",required=True)
     parser.add_argument("--output",required=True)
+    parser.add_argument("--query-profile-url")
     args=parser.parse_args()
     settings=get_settings()
     db=urlsplit(settings.database_url)
@@ -215,15 +301,29 @@ async def main():
     with SessionLocal() as session:
         if session.scalar(select(func.count()).select_from(Laboratory)):
             raise SystemExit("Benchmark requires an empty disposable database.")
-    process=psutil.Process(args.api_pid)
+    process=ProcessSampler(args.api_pid)
+    process.start()
     context=ssl.create_default_context(cafile=args.ca)
     results=[]
-    for count in SCALES:
-        row=await run_size(count,args.variant,settings.app_public_base_url,context,process)
-        results.append(row)
-        print(json.dumps(row),flush=True)
+    try:
+        for count in SCALES:
+            row=await run_size(count,args.variant,settings.app_public_base_url,context,process)
+            results.append(row)
+            print(json.dumps(row),flush=True)
+        profile=None
+        if args.query_profile_url:
+            async with httpx.AsyncClient(base_url=settings.app_public_base_url,verify=context,trust_env=False,
+                                         follow_redirects=False,timeout=10) as client:
+                response=await client.get(urljoin(settings.app_public_base_url + "/", args.query_profile_url.lstrip("/")))
+                if response.status_code!=200:
+                    raise RuntimeError("Query profile endpoint did not return a measurement.")
+                profile=response.json()
         with open(args.output,"w",encoding="utf8") as output:
-            json.dump({"variant":args.variant,"concurrency":CONCURRENCY,"software_entries":SOFTWARE_COUNT,"results":results},output,indent=2)
+            json.dump({"variant":args.variant,"run_anchor":RUN_ANCHOR.isoformat(),
+                       "concurrency":CONCURRENCY,"software_entries":SOFTWARE_COUNT,
+                       "query_profile":profile,"results":results},output,indent=2)
+    finally:
+        process.stop()
 
 
 if __name__=="__main__":

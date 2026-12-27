@@ -32,7 +32,8 @@ def token_digest(token: str) -> str:
 
 def lock_cloud_computer(db, computer_id):
     """Serialize cloud credential lifecycle and ingestion on the stable device row."""
-    return db.scalar(select(Computer).where(Computer.id == computer_id, Computer.is_demo.is_(False))
+    return db.scalar(select(Computer).options(joinedload(Computer.lab, innerjoin=True)).where(
+                         Computer.id == computer_id, Computer.is_demo.is_(False))
                      .with_for_update(of=Computer).execution_options(populate_existing=True))
 
 
@@ -391,20 +392,24 @@ def resource_metric_data(check_name: str, measured_value: float | None, details:
     return data or None
 
 
+def _diagnostic_value(item, key):
+    return item.get(key) if isinstance(item, dict) else getattr(item, key)
+
+
 def classify_computer(computer: Computer, diagnostics: list[Diagnostic], settings: Settings, *, now=None) -> str:
     now = now or utc_now()
     if computer.last_seen_at is None:
         return "unchecked"
     if now - computer.last_seen_at > timedelta(seconds=settings.monitoring_heartbeat_timeout_seconds):
         return "offline"
-    latest = {item.check_name: item for item in diagnostics}
+    latest = {_diagnostic_value(item, "check_name"): item for item in diagnostics}
     required = {"cpu_usage", "ram_usage", "disk_space", "network_connected"}
     if not required.issubset(latest):
         return "unchecked"
-    if any(latest[name].result in {"unknown", "unsupported"} for name in required):
+    if any(_diagnostic_value(latest[name], "result") in {"unknown", "unsupported"} for name in required):
         return "unchecked"
-    if latest["network_connected"].result == "failed":
+    if _diagnostic_value(latest["network_connected"], "result") == "failed":
         return "critical"
-    if any(item.result in {"failed", "warning"} for item in diagnostics):
+    if any(_diagnostic_value(item, "result") in {"failed", "warning"} for item in diagnostics):
         return "attention"
-    return "healthy" if all(latest[name].result == "passed" for name in required) else "attention"
+    return "healthy" if all(_diagnostic_value(latest[name], "result") == "passed" for name in required) else "attention"

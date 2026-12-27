@@ -39,6 +39,7 @@ from app.routes.monitoring import router as monitoring_router
 from app.routes.readiness import router as readiness_router
 from app.routes.analytics import router as analytics_router
 from app.services.cloud_deployment import trusted_cloud_transport, verify_cloud_database
+from app.services.cloud_connectivity import probe_cloud_connectivity
 from app.services import lab_scope  # Register request-scoped ORM access filters.
 from app.services.common_faults import mark_startup
 from app.services.preview_auth import basic_credentials_match
@@ -56,6 +57,18 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
                 except Exception:
                     raise RuntimeError("Hosted Cloud Mode readiness check failed; see deployment guide.") from None
                 _app.state.hosted_cloud_ready = True
+            elif current.cloud_connectivity_diagnostic:
+                # Single read-only startup check; no route, readiness change,
+                # migration, seed, or raw connection details. Opt-in only.
+                report = await asyncio.to_thread(
+                    probe_cloud_connectivity, database_engine,
+                    expected_database=current.cloud_connectivity_expected_database,
+                    expected_role=current.cloud_connectivity_expected_role,
+                )
+                logging.getLogger("uvicorn.error").info(
+                    "LabNexus Phase 8B connectivity: %s",
+                    " ".join(f"{key}={str(value).lower()}" for key, value in report.items()),
+                )
         else:
             initialize_database(database_engine, demo_mode=demo_mode)
         mark_startup()

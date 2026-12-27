@@ -40,8 +40,13 @@ def verify_cloud_database(engine, *, require_admin=True):
                 raise RuntimeError("An active provisioned cloud administrator is required.")
 
 
+def _forwarding_header(name: str) -> bool:
+    return (name == "forwarded" or name.startswith("x-forwarded-")
+            or name in {"x-real-ip", "x-original-url", "x-rewrite-url"})
+
+
 def trusted_cloud_transport(request, settings):
-    """Validate the unmodified socket peer; never accept forwarded identity."""
+    """Validate the selected ingress boundary; never accept forwarded identity."""
     try:
         peer = ip_address(request.client.host if request.client else "")
     except ValueError:
@@ -49,13 +54,26 @@ def trusted_cloud_transport(request, settings):
     headers = request.headers
     if [v.lower() for v in headers.getlist("host")] != [urlsplit(settings.app_public_base_url).netloc.lower()]:
         return False
-    forwarded = {key.lower() for key in headers if key.lower() == "forwarded"
-                 or key.lower().startswith("x-forwarded-")
-                 or key.lower() in {"x-real-ip", "x-original-url", "x-rewrite-url"}}
+    forwarded = {key.lower() for key in headers if _forwarding_header(key.lower())}
     if settings.cloud_isolated_test:
         return peer.is_loopback and not forwarded and request.scope["scheme"] == "https"
     if not settings.cloud_hosted_enabled:
         return False
+    if settings.cloud_render_free_ingress:
+        # Render documents exclusive edge ingress for Free web services:
+        # no public application port, no inbound private network connections,
+        # HTTP redirected before TLS termination. Trust that topology, NOT
+        # X-Forwarded-Proto, a private IP, or a provider marker by itself.
+        if not settings.render_free_environment_matches or request.scope["scheme"] != "http":
+            return False
+        # Discard even syntactically valid or duplicate forwarding assertions.
+        # They cannot determine the transport, host, path, or caller identity.
+        request.scope["headers"][:] = [
+            (key, value) for key, value in request.scope["headers"]
+            if not _forwarding_header(key.decode("latin-1").lower())
+        ]
+        request.scope["scheme"] = "https"
+        return True
     # Direct TLS is not a substitute for a configured hosted ingress.
     if not any(peer in network for network in settings.trusted_cloud_proxies):
         return False

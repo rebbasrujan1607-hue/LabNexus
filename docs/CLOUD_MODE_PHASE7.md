@@ -1,5 +1,7 @@
 # LabNexus Cloud Mode — Phase 7: deployment preparation
 
+> Phase 8B provides a separate, explicitly opted-in [Render Free ingress and connectivity verification](CLOUD_MODE_PHASE8B.md). It supersedes the requirement to discover proxy CIDRs for that restricted topology only. Hosted activation is still disabled; the generic trusted-CIDR path remains unchanged.
+
 **Status:** Prepared, not deployed or activated. No infrastructure has been created. The
 source baseline is the 353-file archive from checkpoint
 `da99a5c17571bc848bb081fb6f8b682cb1116586`, SHA-256

@@ -1,6 +1,8 @@
 """Central application configuration."""
 
 from functools import lru_cache
+from decimal import Decimal, InvalidOperation
+import re
 from ipaddress import ip_address, ip_network, AddressValueError
 import os
 from pathlib import Path
@@ -32,6 +34,11 @@ class Settings(BaseSettings):
     # Hosted activation is independent of the disposable integration profile.
     cloud_hosted_enabled: bool = False
     cloud_trusted_proxy_cidrs: str = ""
+    # Explicit topology attestation; never inferred from provider headers.
+    cloud_render_free_ingress: bool = False
+    cloud_connectivity_diagnostic: bool = False
+    cloud_connectivity_expected_database: str = "labnexus"
+    cloud_connectivity_expected_role: str = "labnexus_runtime"
     cloud_isolated_test: bool = False
     cloud_agent_enabled: bool = False
     cloud_rate_limit_secret: SecretStr | None = None
@@ -122,7 +129,8 @@ class Settings(BaseSettings):
     def validate_runtime_profile(self):
         if self.app_mode is None:
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
-        if self.app_mode != "cloud" and (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or self.cloud_isolated_test):
+        if self.app_mode != "cloud" and (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or self.cloud_isolated_test
+                                         or self.cloud_render_free_ingress or self.cloud_connectivity_diagnostic):
             raise ValueError("Cloud activation and proxy settings require APP_MODE=cloud.")
         if self.cloud_agent_enabled and self.app_mode != "cloud":
             raise ValueError("CLOUD_AGENT_ENABLED requires Cloud Mode.")
@@ -227,6 +235,7 @@ class Settings(BaseSettings):
             raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for cloud integration.")
         if self.cloud_isolated_test:
             if (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or
+                    self.cloud_render_free_ingress or self.cloud_connectivity_diagnostic or
                     any(os.environ.get(k) for k in ("VERCEL", "VERCEL_URL", "RENDER", "RENDER_EXTERNAL_URL"))
                     or database.hostname not in {"127.0.0.1", "::1", "localhost"}
                     or not database.path.startswith("/labnexus_test_")):
@@ -234,8 +243,17 @@ class Settings(BaseSettings):
         else:
             if any(os.environ.get(k) for k in ("VERCEL", "VERCEL_URL")):
                 raise ValueError("Hosted Cloud Mode cannot run in the public-demo Vercel deployment.")
-            if not self.cloud_hosted_enabled and self.cloud_agent_enabled:
-                raise ValueError("Cloud agent activation requires explicit hosted activation.")
+            if not self.cloud_hosted_enabled and (self.cloud_agent_enabled or self.cloud_student_enabled):
+                raise ValueError("Cloud agent and student activation require explicit hosted activation.")
+            if self.cloud_connectivity_diagnostic and (self.cloud_hosted_enabled or not self.cloud_render_free_ingress):
+                raise ValueError("Connectivity diagnostics require an inactive hosted Render Free profile.")
+            if self.cloud_connectivity_diagnostic and not all(
+                re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", name) for name in
+                (self.cloud_connectivity_expected_database, self.cloud_connectivity_expected_role)
+            ):
+                raise ValueError("Connectivity diagnostics require explicit valid target identifiers.")
+            if self.cloud_render_free_ingress and self.cloud_trusted_proxy_cidrs:
+                raise ValueError("Render Free ingress cannot be combined with trusted proxy CIDRs.")
             # Even preparation commands must target a different remote PostgreSQL
             # database, never the laptop or an implicit/default local database.
             params = parse_qs(database.query, keep_blank_values=True)
@@ -254,8 +272,8 @@ class Settings(BaseSettings):
                     raise ValueError("Hosted PostgreSQL cannot target local or private addresses.")
             if "-pooler." in database.hostname:
                 raise ValueError("Phase 7 uses direct PostgreSQL connections; pooled endpoints require separate validation.")
-            if self.cloud_hosted_enabled and not self.trusted_cloud_proxies:
-                raise ValueError("Hosted activation requires verified trusted ingress CIDRs.")
+            if self.cloud_hosted_enabled and not self.cloud_render_free_ingress and not self.trusted_cloud_proxies:
+                raise ValueError("Hosted activation requires verified trusted ingress CIDRs or Render Free ingress.")
             if self.cloud_trusted_proxy_cidrs:
                 _ = self.trusted_cloud_proxies
         origin = urlsplit(self.app_public_base_url)
@@ -272,6 +290,8 @@ class Settings(BaseSettings):
                 pass
             else:
                 raise ValueError("Hosted Cloud Mode requires a DNS origin, not an IP address.")
+        if self.cloud_render_free_ingress and not self.render_free_environment_matches:
+            raise ValueError("Render Free ingress requires the explicitly confirmed Free web service and matching canonical Render HTTPS origin.")
         if not self.cloud_rate_limit_secret or len(self.cloud_rate_limit_secret.get_secret_value()) < 32:
             raise ValueError("Cloud Mode requires an independently generated rate-limit secret of at least 32 characters.")
         if not self.ai_fallback_enabled:
@@ -286,6 +306,34 @@ class Settings(BaseSettings):
     @property
     def is_hosted_cloud(self) -> bool:
         return self.is_cloud_runtime and not self.cloud_isolated_test
+
+    @property
+    def render_free_environment_matches(self) -> bool:
+        """Deployment consistency check, not proof of per-request peer identity.
+
+        Trust the documented Free web service isolation only after an operator's
+        explicit topology confirmation. A plan or service-type change fails closed.
+        Never manufacture or override the provider's runtime environment values.
+        """
+        origin = urlsplit(self.app_public_base_url)
+        host = origin.hostname or ""
+        try:
+            free_cpu = Decimal(os.environ.get("RENDER_CPU_COUNT", "")) == Decimal("0.1")
+        except InvalidOperation:
+            free_cpu = False
+        return (
+            self.cloud_render_free_ingress
+            and self.is_hosted_cloud
+            and not self.cloud_trusted_proxy_cidrs
+            and os.environ.get("RENDER") == "true"
+            and os.environ.get("RENDER_SERVICE_TYPE") == "web"
+            and os.environ.get("IS_PULL_REQUEST") == "false"
+            and free_cpu
+            and re.fullmatch(r"[a-z0-9][a-z0-9-]*\.onrender\.com", host) is not None
+            and self.app_public_base_url == f"https://{host}"
+            and os.environ.get("RENDER_EXTERNAL_HOSTNAME") == host
+            and os.environ.get("RENDER_EXTERNAL_URL") == self.app_public_base_url
+        )
 
     @property
     def trusted_cloud_proxies(self):

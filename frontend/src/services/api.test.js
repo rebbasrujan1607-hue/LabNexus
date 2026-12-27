@@ -291,7 +291,7 @@ test('cloud provisioning and rotation require the staff CSRF token and private Z
     assert.equal(options.credentials, 'same-origin')
     assert.equal(url, call === 3 ? '/api/monitoring/devices' : '/api/monitoring/devices/1/rotate')
     if (call === 4) assert.deepEqual(JSON.parse(options.body), { confirm: true })
-    return new Response(new Blob(['synthetic zip']), { status: 200, headers: { 'X-LabNexus-Computer-Id': '1' } })
+    return new Response(new Blob(['synthetic zip']), { status: 200, headers: { 'X-LabNexus-Computer-Id': '1', 'Content-Type': 'application/zip' } })
   })
   assert.equal((await cloud.getHealth()).cloudAgentEnabled, true)
   await cloud.requestJson('/api/staff/session', { method: 'POST', body: {} })
@@ -305,4 +305,24 @@ test('monitoring detail requests a single scoped directory entry', async (t) => 
     return new Response(JSON.stringify({ items: [{ computer_id: 42 }], total: 1 }), { status: 200 })
   })
   assert.equal((await getRegisteredMonitoringDevices({ computerId: 42 })).total, 1)
+})
+
+test('cloud API does not follow redirects or cache responses; cold-start HTML is retryable', async (t) => {
+  const cloud = await import('./api.js?cloud-cold-start-test')
+  mockFetch(t, async () => new Response(JSON.stringify({ runtime_mode: 'cloud', status: 'healthy', database: 'connected' })))
+  await cloud.getHealth()
+  let calls = 0
+  mockFetch(t, async (_url, options) => {
+    calls += 1
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.credentials, 'same-origin')
+    assert.ok(options.signal)
+    return new Response('<html>Starting service</html>', { status: 200 })
+  })
+  const health = await cloud.getHealth()
+  assert.equal(health.state, 'unavailable')
+  await assert.rejects(cloud.requestJson('/api/complaints', { method: 'POST', body: {} }), /temporarily unavailable/)
+  await assert.rejects(cloud.provisionMonitoringDevice({ lab_id: 1 }), /Check the device directory before retrying/)
+  assert.equal(calls, 3) // mutations are never replayed by the browser service
 })

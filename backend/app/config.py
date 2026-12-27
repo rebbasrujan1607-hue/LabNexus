@@ -1,11 +1,11 @@
 """Central application configuration."""
 
 from functools import lru_cache
-from ipaddress import ip_address, AddressValueError
+from ipaddress import ip_address, ip_network, AddressValueError
 import os
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,7 +29,9 @@ class Settings(BaseSettings):
     # otherwise the default is local. Never infer institutional cloud mode.
     app_mode: RuntimeMode | None = None
     demo_mode: bool = True
-    # Phase 4 permits only a dedicated disposable loopback PostgreSQL test profile.
+    # Hosted activation is independent of the disposable integration profile.
+    cloud_hosted_enabled: bool = False
+    cloud_trusted_proxy_cidrs: str = ""
     cloud_isolated_test: bool = False
     cloud_agent_enabled: bool = False
     cloud_rate_limit_secret: SecretStr | None = None
@@ -120,8 +122,10 @@ class Settings(BaseSettings):
     def validate_runtime_profile(self):
         if self.app_mode is None:
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
+        if self.app_mode != "cloud" and (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or self.cloud_isolated_test):
+            raise ValueError("Cloud activation and proxy settings require APP_MODE=cloud.")
         if self.cloud_agent_enabled and self.app_mode != "cloud":
-            raise ValueError("CLOUD_AGENT_ENABLED requires the isolated Cloud Mode profile.")
+            raise ValueError("CLOUD_AGENT_ENABLED requires Cloud Mode.")
         if self.app_mode == "cloud":
             self._validate_cloud()
             return self
@@ -190,7 +194,7 @@ class Settings(BaseSettings):
             if is_vercel or is_render or self.public_demo_enabled or self.preview_auth_enabled:
                 raise ValueError("APP_MODE=local cannot be combined with hosted deployment or preview settings.")
             if not self.is_local_runtime:
-                raise ValueError("APP_MODE=local requires APP_ENV=development, dev, or test; production must select a safe preview or the blocked cloud profile.")
+                raise ValueError("APP_MODE=local requires APP_ENV=development, dev, or test; production must select a safe preview or Cloud Mode.")
         elif self.app_mode == "demo":
             if not self.is_hosted_demo:
                 raise ValueError("APP_MODE=demo requires APP_ENV=production and exactly one of PUBLIC_DEMO_ENABLED or PREVIEW_AUTH_ENABLED.")
@@ -201,11 +205,11 @@ class Settings(BaseSettings):
 
         database_scheme = urlsplit(self.database_url).scheme
         if database_scheme != "sqlite" and not database_scheme.startswith("sqlite+"):
-            raise ValueError("Local and demo profiles require SQLite; PostgreSQL is available only for isolated cloud integration.")
+            raise ValueError("Local and demo profiles require SQLite; PostgreSQL is available only for Cloud Mode.")
         return self
 
     def _validate_cloud(self) -> None:
-        """Allow security-equivalent tests only; no hosted activation through Phase 5."""
+        """Require explicit, disjoint isolated and hosted Cloud Mode profiles."""
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
@@ -221,16 +225,53 @@ class Settings(BaseSettings):
         database = urlsplit(self.database_url)
         if database.scheme not in {"postgresql", "postgresql+psycopg"} or not database.hostname or not database.path.strip("/"):
             raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for cloud integration.")
-        # A production environment name alone must never enable hosted traffic.
-        if (not self.cloud_isolated_test or any(os.environ.get(k) for k in
-                ("VERCEL", "VERCEL_URL", "RENDER", "RENDER_EXTERNAL_URL"))
-                or database.hostname not in {"127.0.0.1", "::1", "localhost"}
-                or not database.path.startswith("/labnexus_test_")):
-            raise ValueError("Hosted Cloud Mode is unavailable; only a dedicated isolated PostgreSQL test database is allowed.")
+        if self.cloud_isolated_test:
+            if (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or
+                    any(os.environ.get(k) for k in ("VERCEL", "VERCEL_URL", "RENDER", "RENDER_EXTERNAL_URL"))
+                    or database.hostname not in {"127.0.0.1", "::1", "localhost"}
+                    or not database.path.startswith("/labnexus_test_")):
+                raise ValueError("Hosted Cloud Mode is unavailable in the isolated test profile.")
+        else:
+            if any(os.environ.get(k) for k in ("VERCEL", "VERCEL_URL")):
+                raise ValueError("Hosted Cloud Mode cannot run in the public-demo Vercel deployment.")
+            if not self.cloud_hosted_enabled and self.cloud_agent_enabled:
+                raise ValueError("Cloud agent activation requires explicit hosted activation.")
+            # Even preparation commands must target a different remote PostgreSQL
+            # database, never the laptop or an implicit/default local database.
+            params = parse_qs(database.query, keep_blank_values=True)
+            if (not database.username or not database.password or
+                    database.hostname in {"localhost", "127.0.0.1", "::1"} or
+                    params.get("sslmode") != ["verify-full"] or
+                    len(params.get("sslrootcert", [])) != 1 or not params["sslrootcert"][0]):
+                raise ValueError("Hosted Cloud Mode is unavailable without an explicit remote PostgreSQL URL and verified TLS trust root.")
+            try:
+                address = ip_address(database.hostname)
+            except ValueError:
+                if "." not in database.hostname or database.hostname.endswith((".local", ".localhost")):
+                    raise ValueError("Hosted PostgreSQL requires an explicit remote DNS endpoint.")
+            else:
+                if not address.is_global:
+                    raise ValueError("Hosted PostgreSQL cannot target local or private addresses.")
+            if "-pooler." in database.hostname:
+                raise ValueError("Phase 7 uses direct PostgreSQL connections; pooled endpoints require separate validation.")
+            if self.cloud_hosted_enabled and not self.trusted_cloud_proxies:
+                raise ValueError("Hosted activation requires verified trusted ingress CIDRs.")
+            if self.cloud_trusted_proxy_cidrs:
+                _ = self.trusted_cloud_proxies
         origin = urlsplit(self.app_public_base_url)
         if (origin.scheme != "https" or origin.path not in {"", "/"} or
                 self.allowed_origins != [self.app_public_base_url.rstrip("/")]):
             raise ValueError("Cloud Mode requires one explicit HTTPS application origin and matching CORS_ORIGINS.")
+        if not self.cloud_isolated_test:
+            if (origin.port not in (None, 443) or "." not in origin.hostname or
+                    origin.hostname.endswith((".local", ".localhost"))):
+                raise ValueError("Hosted Cloud Mode requires a public HTTPS DNS origin.")
+            try:
+                ip_address(origin.hostname)
+            except ValueError:
+                pass
+            else:
+                raise ValueError("Hosted Cloud Mode requires a DNS origin, not an IP address.")
         if not self.cloud_rate_limit_secret or len(self.cloud_rate_limit_secret.get_secret_value()) < 32:
             raise ValueError("Cloud Mode requires an independently generated rate-limit secret of at least 32 characters.")
         if not self.ai_fallback_enabled:
@@ -240,7 +281,28 @@ class Settings(BaseSettings):
 
     @property
     def is_cloud_runtime(self) -> bool:
-        return self.app_mode == "cloud" and self.cloud_isolated_test
+        return self.app_mode == "cloud"
+
+    @property
+    def is_hosted_cloud(self) -> bool:
+        return self.is_cloud_runtime and not self.cloud_isolated_test
+
+    @property
+    def trusted_cloud_proxies(self):
+        networks = []
+        for value in self.cloud_trusted_proxy_cidrs.split(","):
+            if not value.strip():
+                continue
+            try:
+                network = ip_network(value.strip(), strict=True)
+            except ValueError:
+                raise ValueError("Invalid CLOUD_TRUSTED_PROXY_CIDRS.") from None
+            # Require narrow, explicitly verified ingress ranges, not all
+            # Internet or all RFC1918 peers. No implicit provider trust.
+            if network.prefixlen < (24 if network.version == 4 else 64):
+                raise ValueError("Cloud proxy CIDRs must be narrowly scoped.")
+            networks.append(network)
+        return tuple(networks)
 
     @property
     def is_local_runtime(self) -> bool:

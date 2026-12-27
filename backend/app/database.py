@@ -15,7 +15,7 @@ _DATABASE_INITIALIZATION_LOCK = RLock()
 
 
 def create_database_engine(database_url: str | None = None) -> Engine:
-    """Build a portable engine; application profile validation still blocks cloud."""
+    """Build a portable engine; application profiles validate cloud configuration."""
     return build_engine(database_url or get_settings().database_url)
 
 

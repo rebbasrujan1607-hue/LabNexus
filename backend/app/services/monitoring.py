@@ -257,8 +257,8 @@ def require_agent_transport(request, settings: Settings) -> None:
     except (AddressValueError, ValueError):
         peer_address = None
     if settings.is_cloud_runtime:
-        if (not settings.cloud_agent_enabled or not peer_address or not peer_address.is_loopback
-                or request.url.scheme != "https" or request.url.netloc.lower() != urlsplit(settings.app_public_base_url).netloc.lower()):
+        if (not settings.cloud_agent_enabled or not getattr(request.state, "cloud_transport_verified", False)
+                or request.scope["scheme"] != "https" or request.headers.get("host", "").lower() != urlsplit(settings.app_public_base_url).netloc.lower()):
             raise HTTPException(403, "Cloud agent transport is not trusted.")
         return
     if peer_address and peer_address.is_loopback:

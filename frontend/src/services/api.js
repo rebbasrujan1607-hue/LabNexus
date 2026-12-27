@@ -17,15 +17,21 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
   if (accessToken && !cloudMode) headers.Authorization = `Bearer ${accessToken}`
 
   let response
+  // A free backend can take roughly a minute to wake. Bound the wait and
+  // never replay a mutating request automatically (its result may be unknown).
+  const timeout = cloudMode ? AbortSignal.timeout(90000) : undefined
+  const requestSignal = timeout && signal ? AbortSignal.any([signal, timeout]) : timeout || signal
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
+      signal: requestSignal,
+      ...(cloudMode ? { redirect: 'error', cache: 'no-store' } : {}),
       credentials: 'same-origin',
     })
   } catch (error) {
+    if (cloudMode && !signal?.aborted) throw new Error('Cloud connection interrupted. The service may be waking up; retry when connected. Do not repeat a change until its result is checked.')
     throw new Error(error instanceof Error ? error.message : 'Network request failed.')
   }
 
@@ -33,6 +39,11 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
   try {
     payload = await response.json()
   } catch {
+    if (cloudMode) {
+      const failure = new Error('Cloud service is temporarily unavailable or starting. Please retry shortly.')
+      failure.status = response.ok ? 503 : response.status
+      throw failure
+    }
     throw new Error('The backend did not return valid JSON.')
   }
 
@@ -77,6 +88,9 @@ export async function getHealth() {
     if (error.payload?.database === 'unavailable' || error.payload?.status === 'degraded') {
       return { state: 'database-unavailable', label: 'Database unavailable', detail: 'The API is responding, but its database check failed.' }
     }
+    if (cloudMode && [502, 503, 504].includes(error.status)) {
+      return { state: 'unavailable', label: 'Cloud service unavailable', detail: 'The service may be starting or inactive. Retry shortly.', runtimeMode: 'cloud' }
+    }
     if (error.status) {
       return { state: 'unexpected', label: 'Unexpected backend response', detail: `The API returned HTTP ${error.status} with an unrecognized health status.` }
     }
@@ -110,12 +124,12 @@ async function requestMonitoringPackage(path, body) {
     response = await fetch(`${API_BASE_URL}${path}`, {
       method: 'POST',
       headers,
-      ...(cloudMode ? { redirect: 'error', cache: 'no-store' } : {}),
+      ...(cloudMode ? { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(90000) } : {}),
       credentials: 'same-origin',
       body: JSON.stringify(body),
     })
   } catch (error) {
-    throw new Error(error instanceof Error ? error.message : 'Could not connect to the local monitoring service.')
+    throw new Error(error instanceof Error ? error.message : 'Could not connect to the monitoring service.')
   }
   if (!response.ok) {
     let payload = {}
@@ -127,6 +141,9 @@ async function requestMonitoringPackage(path, body) {
       if (typeof window !== 'undefined') window.dispatchEvent(new Event('labnexus:staff-expired'))
     }
     throw failure
+  }
+  if (cloudMode && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/zip') {
+    throw new Error('The cloud setup download is unavailable. Check the device directory before retrying; a previous change may have succeeded.')
   }
   return { blob: await response.blob(), computerId: response.headers.get('X-LabNexus-Computer-Id'), serverUrl: response.headers.get('X-LabNexus-Server-URL') }
 }

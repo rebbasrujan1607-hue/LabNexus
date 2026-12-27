@@ -9,6 +9,14 @@ venv
 **/build
 .env
 .env.*
+.env*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+.labnexus.secret
 !.env.example
 *.db
 *.sqlite

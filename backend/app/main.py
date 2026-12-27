@@ -1,11 +1,11 @@
 """FastAPI application entry point."""
 
 from contextlib import asynccontextmanager
+import asyncio
 from collections.abc import AsyncIterator
 import logging
 from ipaddress import ip_address, AddressValueError
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -38,6 +38,7 @@ from app.routes.solutions import router as solutions_router
 from app.routes.monitoring import router as monitoring_router
 from app.routes.readiness import router as readiness_router
 from app.routes.analytics import router as analytics_router
+from app.services.cloud_deployment import trusted_cloud_transport, verify_cloud_database
 from app.services import lab_scope  # Register request-scoped ORM access filters.
 from app.services.common_faults import mark_startup
 from app.services.preview_auth import basic_credentials_match
@@ -46,7 +47,17 @@ from app.services.public_demo import PUBLIC_QUERY_MAX_BYTES, PublicQueryRateLimi
 def make_lifespan(database_engine: Engine, *, demo_mode: bool):
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        initialize_database(database_engine, demo_mode=demo_mode)
+        _app.state.hosted_cloud_ready = False
+        current = get_settings()
+        if current.is_hosted_cloud:
+            if current.cloud_hosted_enabled:
+                try:
+                    verify_cloud_database(database_engine)
+                except Exception:
+                    raise RuntimeError("Hosted Cloud Mode readiness check failed; see deployment guide.") from None
+                _app.state.hosted_cloud_ready = True
+        else:
+            initialize_database(database_engine, demo_mode=demo_mode)
         mark_startup()
         yield
 
@@ -166,16 +177,11 @@ async def protect_cloud_boundary(request: Request, call_next):
     def rejected(code, message):
         return JSONResponse(status_code=code, content={"error": {"code": "cloud_boundary", "message": message}})
 
-    # Phase 4 allows direct TLS from an isolated test peer only. No reverse
-    # proxy is trusted yet, and no forwarded headers can assert identity.
-    host = urlsplit(current.app_public_base_url).netloc.lower()
-    peer = request.client.host if request.client else ""
-    forwarded = any(key.lower() == "forwarded" or key.lower().startswith("x-forwarded-")
-                    or key.lower() in {"x-real-ip", "x-original-url", "x-rewrite-url"} for key in request.headers)
-    try:
-        peer_local = ip_address(peer).is_loopback
-    except ValueError:
-        peer_local = False
+    # Do not let Uvicorn normalize untrusted forwarding headers. This
+    # boundary is the sole authority for hosted ingress.
+    trusted = trusted_cloud_transport(request, current)
+    if trusted:
+        request.state.cloud_transport_verified = True
     origins = request.headers.getlist("origin")
     unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
     path = request.url.path
@@ -185,8 +191,9 @@ async def protect_cloud_boundary(request: Request, call_next):
     enrollment_change = (request.method == "POST" and
                          (path == "/api/monitoring/devices" or path.endswith(("/setup", "/revoke", "/rotate"))))
     body_limit = {"/api/agent/report": 1024 * 1024, "/api/agent/diagnostics": 1024 * 1024, "/api/agent/icons": 720000}.get(path, 65536)
-    if (not peer_local or forwarded or request.url.scheme != "https" or
-            [value.lower() for value in request.headers.getlist("host")] != [host]):
+    if current.is_hosted_cloud and not getattr(request.app.state, "hosted_cloud_ready", False):
+        response = rejected(503, "Hosted Cloud Mode is inactive.")
+    elif not trusted:
         response = rejected(403, "Cloud transport is not trusted.")
     elif agent and (not current.cloud_agent_enabled or path not in agent_paths or request.method != "POST"):
         response = rejected(403, "Cloud agent operations are disabled.")
@@ -215,17 +222,20 @@ async def protect_cloud_boundary(request: Request, call_next):
             chunks = []
             size = 0
             if unsafe:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > body_limit:
-                        break
-                    chunks.append(chunk)
+                async with asyncio.timeout(15):
+                    async for chunk in request.stream():
+                        size += len(chunk)
+                        if size > body_limit:
+                            break
+                        chunks.append(chunk)
             if size > body_limit:
                 response = rejected(413, "Request body is too large.")
             else:
                 if unsafe:
                     request._body = b"".join(chunks)
                 response = await call_next(request)
+        except TimeoutError:
+            response = rejected(408, "Request timed out.")
         except Exception:
             logging.getLogger("labnexus.api").warning("Cloud request failed")
             response = rejected(500, "The request could not be completed.")

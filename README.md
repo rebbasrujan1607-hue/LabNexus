@@ -361,3 +361,9 @@ existing enrollment and credential. Native Windows collection and reconnection
 must be verified on the target laptop; automated fixtures do not establish
 physical connectivity. Icon source and trademark considerations are recorded in
 [the asset attribution manifest](frontend/src/assets/monitoring-icons/ATTRIBUTION.md).
+
+### Cloud Mode deployment preparation (Phase 7)
+The [Phase 7 deployment guide](docs/CLOUD_MODE_PHASE7.md) describes the separate
+institutional Cloud Mode build, explicit PostgreSQL preparation, hosting
+limits and fail-closed activation. Hosted activation is disabled by default;
+the existing Local Mode and public/protected preview startup paths are unchanged.

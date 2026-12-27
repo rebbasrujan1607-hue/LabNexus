@@ -654,9 +654,9 @@ const CloudMonitoringDeviceRow = memo(function CloudMonitoringDeviceRow({ device
 function CloudMonitoringDirectoryPage({ role, enabled }) {
   const { devices, loading, error, refresh } = useMonitoringDirectory()
   const manageable = enabled && ['admin', 'lab_assistant'].includes(role)
-  return <><PageHeading eyebrow="INSTITUTIONAL MONITORING" title="Computer monitoring" description={enabled ? "Authorized device records and authenticated reports in the isolated Cloud Mode environment." : "Review authorized stored device records. Cloud enrollment is disabled."} action={manageable ? <MonitoringDeviceOnboarding refresh={refresh} /> : undefined} />
+  return <><PageHeading eyebrow="INSTITUTIONAL MONITORING" title="Computer monitoring" description={enabled ? "Authorized device records and authenticated monitoring reports." : "Review authorized stored device records. Cloud enrollment is disabled."} action={manageable ? <MonitoringDeviceOnboarding refresh={refresh} /> : undefined} />
     {loading ? <LoadingState /> : error ? <ErrorState error={error} retry={refresh} /> : <GlassPanel>
-      {devices.length ? devices.map(device => <CloudMonitoringDeviceRow key={device.computer_id} device={device} />) : <EmptyState title="No registered devices" detail={manageable ? "Register an authorized synthetic device using Add device." : "No devices are registered within your assigned laboratories."} />}
+      {devices.length ? devices.map(device => <CloudMonitoringDeviceRow key={device.computer_id} device={device} />) : <EmptyState title="No registered devices" detail={manageable ? "Register an authorized device using Add device." : "No devices are registered within your assigned laboratories."} />}
     </GlassPanel>}</>
 }
 
@@ -948,7 +948,8 @@ export default function App() {
   useEffect(() => {
     let active = true
     setIsolatedFullDemo(staff && !isHostedPreview ? null : false)
-    if (staff && !isHostedPreview) getVoiceStatus()
+    if (staff && isCloudMode()) setIsolatedFullDemo(false)
+    else if (staff && !isHostedPreview) getVoiceStatus()
       .then(status => { if (active) setIsolatedFullDemo(status.isolated_full_demo === true) })
       .catch(() => { if (active) setIsolatedFullDemo(false) })
     return () => { active = false }
@@ -956,14 +957,22 @@ export default function App() {
   const [authReady, setAuthReady] = useState(isHostedPreview)
   const [authError, setAuthError] = useState('')
   const navigate = useNavigate()
+  const [authAttempt, setAuthAttempt] = useState(0)
+  const [authUnavailable, setAuthUnavailable] = useState(false)
   useEffect(() => {
     if (isHostedPreview) return
     let active = true
+    setAuthUnavailable(false)
+    setAuthReady(false)
     getStaffSession().then(data => { if (active) setStaff(data) })
-      .catch(error => { if (active && error.status === 401) clearExpiredGroqConsent() })
+      .catch(error => {
+        if (!active) return
+        if (error.status === 401) clearExpiredGroqConsent()
+        else if (isCloudMode()) setAuthUnavailable(true)
+      })
       .finally(() => { if (active) setAuthReady(true) })
     return () => { active = false }
-  }, [])
+  }, [authAttempt])
   useEffect(() => {
     if (staff?.runtime_mode !== 'cloud') return
     const remaining = Date.parse(staff.session_expires_at) - Date.now()
@@ -986,9 +995,24 @@ export default function App() {
     return () => window.removeEventListener('labnexus:staff-expired', expired)
   }, [navigate])
   useLayoutEffect(() => { applyTheme(theme) }, [theme])
-  const refreshHealth = useCallback(() => getHealth().then(setHealth), [])
-  useEffect(() => { refreshHealth(); const timer = window.setInterval(refreshHealth, 60000); return () => window.clearInterval(timer) }, [refreshHealth])
+  useEffect(() => {
+    let active = true
+    let pending = false
+    const refresh = async () => {
+      if (pending || (isCloudMode() && document.hidden)) return
+      pending = true
+      try {
+        const next = await getHealth()
+        if (active) setHealth(next)
+      } finally { pending = false }
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 60000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', refresh) }
+  }, [])
   if (!authReady) return <LoadingState label="Checking access…" />
+  if (authUnavailable) return <ErrorState error="Cloud access is temporarily unavailable. The backend may be starting. Retry without signing in again." retry={() => setAuthAttempt(value => value + 1)} />
   return <AppShell health={health} actor={actor} users={users} setActor={setActor} staff={staff} onLogout={logout} theme={theme} isolatedFullDemo={isolatedFullDemo} onThemeToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>
     {authError && <ErrorState error={authError} />}
     {!isHostedPreview && !staff ? <Routes>

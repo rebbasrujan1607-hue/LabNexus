@@ -15,7 +15,7 @@ from app.models import AgentCredential, CloudRateBucket, CloudStaffIdentity, Com
 from app.models.base import utc_now
 from app.services.cloud_access import CLOUD_COOKIE, create_cloud_staff, hash_token, provision_initial_admin, rate_limit
 
-pytestmark = pytest.mark.skipif(not get_settings().is_cloud_runtime, reason="Requires explicitly isolated cloud PostgreSQL profile")
+pytestmark = pytest.mark.skipif(not get_settings().cloud_isolated_test, reason="Requires explicitly isolated cloud PostgreSQL profile")
 ORIGIN = "https://labnexus.test"
 PASSWORD = "synthetic test passphrase only"
 

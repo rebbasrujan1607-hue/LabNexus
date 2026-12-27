@@ -5,7 +5,8 @@ import re
 import secrets
 from datetime import timedelta
 from uuid import uuid4
-from threading import Lock
+from threading import BoundedSemaphore, Lock
+from contextlib import contextmanager
 from weakref import WeakKeyDictionary
 
 from fastapi import HTTPException
@@ -21,6 +22,22 @@ CSRF_HEADER = "X-CSRF-Token"
 STUDENT_HEADER = "X-LabNexus-Student-Access"
 _rate_engines = WeakKeyDictionary()
 _rate_lock = Lock()
+# Argon2id consumes 32 MiB per invocation. A persistent request rate limit
+# alone does not bound simultaneous memory use on a small hosted instance.
+# The deployment runs one worker; this caps that worker to two hash jobs.
+_password_slots = BoundedSemaphore(2)
+
+
+@contextmanager
+def _password_slot():
+    if not _password_slots.acquire(timeout=2):
+        raise HTTPException(503, "Authentication is temporarily busy. Please retry shortly.",
+                            headers={"Retry-After": "3"})
+    try:
+        yield
+    finally:
+        _password_slots.release()
+
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -41,13 +58,15 @@ def _hasher():
 def cloud_password_hash(password: str) -> str:
     if not 14 <= len(password) <= 256:
         raise HTTPException(422, "Cloud staff passwords must contain 14–256 characters.")
-    return _hasher().hash(password)
+    with _password_slot():
+        return _hasher().hash(password)
 
 
 def cloud_password_valid(password: str, stored: str) -> bool:
     from argon2.exceptions import VerificationError, InvalidHashError
     try:
-        return stored.startswith("$argon2id$") and _hasher().verify(stored, password)
+        with _password_slot():
+            return stored.startswith("$argon2id$") and _hasher().verify(stored, password)
     except (VerificationError, InvalidHashError, ValueError):
         return False
 

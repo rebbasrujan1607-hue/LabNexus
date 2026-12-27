@@ -1,0 +1,36 @@
+# Single public HTTPS origin: institutional React build and FastAPI.
+# Existing Dockerfile.render remains the protected fictional preview.
+FROM node:22-alpine AS frontend-build
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/index.html frontend/vite.config.js ./
+COPY frontend/src ./src
+COPY frontend/public ./public
+ENV VITE_CLOUD_MODE=true
+RUN npm run build
+
+FROM python:3.12-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    APP_ENV=production \
+    APP_MODE=cloud \
+    DEMO_MODE=false \
+    CLOUD_HOSTED_ENABLED=false \
+    CLOUD_ISOLATED_TEST=false \
+    CLOUD_AGENT_ENABLED=false \
+    AI_PROVIDER=disabled \
+    AI_FALLBACK_ENABLED=true \
+    FRONTEND_DIST_DIR=/app/frontend-dist
+WORKDIR /app
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && pip check \
+    && useradd --system --uid 10001 --create-home labnexus
+COPY backend/app ./app
+COPY lab-agent/agent.py lab-agent/checks.py lab-agent/advanced.py lab-agent/windows_activity.py lab-agent/application_icons.py lab-agent/client.py lab-agent/config.py lab-agent/credential_store.py lab-agent/requirements.txt lab-agent/Update-LabNexus-Server.ps1 /lab-agent/
+COPY lab-agent/windows /lab-agent/windows
+COPY --from=frontend-build /src/frontend/dist ./frontend-dist
+USER labnexus
+EXPOSE 10000
+# Never trust client-controlled forwarding before the application guard.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-10000}\" --workers 1 --no-proxy-headers --no-access-log --limit-concurrency 48 --timeout-keep-alive 5 --timeout-graceful-shutdown 30"]

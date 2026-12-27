@@ -31,7 +31,7 @@ from app.services.cloud_access import create_cloud_staff, provision_initial_admi
 settings = get_settings()
 CA = os.environ.get("LABNEXUS_PHASE5_TLS_CA")
 ORIGIN = settings.app_public_base_url
-pytestmark = pytest.mark.skipif(not (settings.is_cloud_runtime and settings.cloud_agent_enabled and CA),
+pytestmark = pytest.mark.skipif(not (settings.cloud_isolated_test and settings.cloud_agent_enabled and CA),
                                 reason="Requires disposable PostgreSQL and isolated HTTPS test API")
 PASSWORD = "synthetic agent test passphrase"
 AGENT = Path(__file__).resolve().parents[2] / "lab-agent"

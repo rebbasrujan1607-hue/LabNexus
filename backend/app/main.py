@@ -39,7 +39,9 @@ from app.routes.monitoring import router as monitoring_router
 from app.routes.readiness import router as readiness_router
 from app.routes.analytics import router as analytics_router
 from app.services.cloud_deployment import trusted_cloud_transport, verify_cloud_database
-from app.services.cloud_connectivity import probe_cloud_connectivity
+from app.services.hosted_connectivity import (
+    probe_hosted_connectivity as probe_cloud_connectivity, format_connectivity_report,
+)
 from app.services import lab_scope  # Register request-scoped ORM access filters.
 from app.services.common_faults import mark_startup
 from app.services.preview_auth import basic_credentials_match
@@ -72,7 +74,7 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
                 )
                 logging.getLogger("uvicorn.error").info(
                     "LabNexus Phase 8B connectivity: %s",
-                    " ".join(f"{key}={str(value).lower()}" for key, value in report.items()),
+                    format_connectivity_report(report),
                 )
         else:
             initialize_database(database_engine, demo_mode=demo_mode)

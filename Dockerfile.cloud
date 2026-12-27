@@ -24,10 +24,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CLOUD_AGENT_ENABLED=false \
     AI_PROVIDER=disabled \
     AI_FALLBACK_ENABLED=true \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     FRONTEND_DIST_DIR=/app/frontend-dist
 WORKDIR /app
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt && pip check \
+RUN test -s /etc/ssl/certs/ca-certificates.crt \
+    && pip install --no-cache-dir -r requirements.txt && pip check \
     && useradd --system --uid 10001 --create-home labnexus
 COPY backend/app ./app
 COPY lab-agent/agent.py lab-agent/checks.py lab-agent/advanced.py lab-agent/windows_activity.py lab-agent/application_icons.py lab-agent/client.py lab-agent/config.py lab-agent/credential_store.py lab-agent/requirements.txt lab-agent/Update-LabNexus-Server.ps1 /lab-agent/

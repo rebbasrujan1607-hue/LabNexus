@@ -9,6 +9,165 @@ not deployed. Keep hosted mode, agent access, student access and external AI
 disabled. No migration, provisioning, billing change or hosted database write
 is authorized by this phase.
 
+## Phase 8B.3 — consolidated connectivity evidence (current procedure)
+
+**Authoritative baseline:** GitHub `cloud-mode-development` commit
+`1bf88f59a100e4a309734de5033c1996f2a3c993`. Supersedes earlier deployment
+procedures in this historical guide. The 8B.2 hosted quarantine started:
+`diagnostic_only_candidate=true`, `matches=false`, CPU classification
+`unexpected_numeric`; the database target and verify-full configuration
+matched, but `connected=false`, `checks_completed=false`. The operator's
+native psql connection to Neon using the restricted runtime role succeeded
+with TLS 1.3, system roots, verify-full, channel binding required and IPv6.
+The actual hosted failure is **not established**.
+
+### Provider and driver evidence
+
+| Official source | Implication |
+|---|---|
+| [Render connectivity guidance](https://render.com/articles/how-to-connect-a-render-service-to-supabase-postgres), [outbound IP addresses](https://render.com/docs/outbound-ip-addresses), [Free limitations](https://render.com/docs/free) | Render documents no outbound IPv6 support. Its external database guidance uses IPv4-capable endpoints. Free services restrict outbound SMTP ports, not generally PostgreSQL port 5432. This does not prove reachability of this particular endpoint. |
+| [Neon application connectivity](https://neon.com/docs/connect/connect-from-any-app), [connection errors](https://neon.com/docs/connect/connection-errors) | AWS-region Neon supports IPv4 and IPv6. Native IPv6 success does not establish hosted A-record resolution or IPv4 reachability. A suspended compute may take time to resume; a successful retry alone is not proof of a cold start. |
+| [Neon connection security](https://neon.com/docs/connect/connect-securely), [libpq connection parameters](https://www.postgresql.org/docs/current/libpq-connect.html), [libpq SSL](https://www.postgresql.org/docs/current/libpq-ssl.html) | System root option requires libpq 16+, channel binding requires 13+ and compatible SCRAM server authentication. Preserve original hostname for SNI and verify-full even when selecting a resolved transport address with hostaddr. |
+| [Psycopg installation](https://www.psycopg.org/psycopg3/docs/basic/install.html), [Psycopg pq](https://www.psycopg.org/psycopg3/docs/api/pq.html), [Python Docker base](https://github.com/docker-library/python/blob/master/Dockerfile-linux.template), [SQLAlchemy connection hooks](https://docs.sqlalchemy.org/en/20/core/engines.html#controlling-how-parameters-are-passed-to-the-dbapi-connect-function) | psycopg[binary] bundles its own libpq/OpenSSL; native psql may use different versions, roots, environment, and timeout behavior. Docker's CA bundle is explicitly checked at build time and selected via SSL_CERT_FILE. Hosted runtime versions and trust outcome are not yet known. |
+
+The old probe caught exceptions without categorizing them and marked connected
+only after SQLAlchemy initialization. It applied the application engine's
+five-second libpq timeout. Native psql success does not establish that the
+hosted secret URL contains the same percent-encoded password, complete options,
+or that SQLAlchemy initializes successfully. Requirements remain psycopg[binary]
+3.2–<4 and SQLAlchemy 2–<3; no version change is justified without hosted
+evidence. The existing direct endpoint restriction is retained; do not switch
+to a pooled hostname, relax TLS, set a raw IP as host, or remove channel binding.
+
+### New inactive-only probe
+
+One subprocess has an absolute 45-second deadline including DNS, TCP, driver,
+and read-only checks. DSN is passed only through private stdin, not argv.
+The worker emits only allowlisted fixed labels, booleans and validated version
+numbers; raw exceptions, stdout/stderr, addresses, URL, usernames, file paths,
+and environment values are never forwarded to logs. It first checks the
+configured target, verify-full, CA and required channel binding (no network
+if invalid), then runtime/build libpq versions, psycopg implementation and
+CA availability; endpoint-altering libpq environment variables cause refusal.
+It resolves A/AAAA via the system resolver; any non-public answer is rejected.
+TCP checks sample at most two addresses per family, two seconds per address,
+without credentials. The driver probe prefers reachable IPv4, otherwise
+reachable IPv6; original DNS host is retained for TLS hostname verification.
+Address selection applies **only to this diagnostic**, not the runtime engine.
+One 12-second retry is permitted only after a five-second driver attempt
+fails with a timeout or explicit server-not-ready result, before authentication.
+No retry for password, channel-binding or TLS failure.
+
+The same SQLAlchemy engine factory and existing catalog checks are used.
+The probe does not create a schema, insert data, migrate, provision an admin
+or activate readiness. Catalog queries run in a read-only transaction with
+five-second statement timeout; connections are closed and disposed. A worker
+deadline kills/reaps the subprocess and preserves its last safe progress frame.
+
+| Sanitized evidence | Interpretation |
+|---|---|
+| `failure=invalid_tls_config/target_mismatch/channel_binding_not_required` | Fix only the private configuration to match the approved secure DSN; no connection attempted. |
+| `failure=driver_incompatible/ca_bundle_unavailable/libpq_env_conflict` | Inspect reported libpq runtime/build versions, implementation and CA booleans; investigate conflicting environment or packaging without sharing values. |
+| `failure=dns_failure/dns_no_addresses/dns_nonpublic` | DNS failed, returned no supported addresses, or returned a non-public address; no driver connection attempted. |
+| `dns_ipv4`, `dns_ipv6`, `ipv4_tcp`, `ipv6_tcp`, `*_sample_limited` | Distinguish no record, reachable, refused, timeout, no route, unsupported and other/mixed failure. Limited sampling is not proof all endpoint addresses fail. IPv6-only plus no route would support the Render egress hypothesis; missing IPv4 warrants provider investigation. |
+| `selected_family`, `driver_connected`, `driver_tls`, `connected` | TCP success is not TLS/auth success. Driver connected + TLS proves the libpq phase succeeded; connected means SQLAlchemy also initialized. |
+| `failure=authentication_failure/tls_verification_failure/tls_failure/channel_binding_failure/database_rejected` | Indicates the libpq-reported category; check the matching secure option or restricted role privately. An unsupported client option is driver_incompatible. Never copy passwords or raw exceptions. |
+| `first_failure`, `retry_attempted`, `retry_succeeded`, `failure=connection_timeout/server_not_ready` | Identify transient versus persistent symptoms. Cold start remains a hypothesis (not proven by retry). |
+| `failure=sqlalchemy_initialization_failure/read_only_check_failure/unexpected_connection_error/unexpected_diagnostic_error` | Do not invent a cause. Stage and driver/check booleans narrow the failure; investigate only the indicated layer. |
+| `deadline_exceeded=true`, `stage`, `worker_finished=false` | Hard deadline at indicated stage, not successful diagnostic. No unbounded worker remains. |
+| `checks_completed=true`, `verified_tls=true`, `read_only=true`, catalog booleans | Inspect **each** expected role, privilege, emptiness, migration prerequisite and version flag independently. Completed does not mean all invariants passed. |
+
+### Active ingress: one-time operator verification, separate from DB connectivity
+
+The Phase 8B.2 strict active predicate and quarantine are unchanged. Unexpected
+CPU remains rejected in the active path; no alternative effective-plan
+attestation invented. Free compute resources do not prove absence of private
+ingress. First verify the **existing pilot** in Render Dashboard: its service ID,
+canonical URL, Docker web type, Free plan, no preview, one instance, applied
+deploy checkpoint, and no pending plan change. Ask Render support to explain CPU
+metadata and confirm the effective Free plan and exclusion of private inbound
+traffic for the exact deployed instance. Do not rely on a dashboard screenshot
+alone as runtime enforcement.
+
+[Retrieve Service](https://api-docs.render.com/reference/retrieve-service)
+provides service identity, type, runtime, URL and `serviceDetails.plan` via
+`GET /v1/services/{serviceId}`. If separately approved, an operator can retrieve
+it once from the MacBook using a Services Read scoped API key
+([Render permissions](https://render.com/docs/api-keys)), privately compare
+ID/type/Docker runtime/URL/Free plan and report only matches as booleans.
+Do not use an environment-variable retrieval API, embed the key in the app,
+paste it into chat, or log the full JSON. No credentials or API calls are
+introduced here. [Plan changes apply on a successful deploy](https://render.com/docs/compute-plans#changing-a-services-compute-plan);
+the documented deploy/instance responses do not establish a per-instance
+effective plan. Confirm the API metadata binds to the applied deployment and
+that a change cannot invalidate proof in a running process. Even a verified
+one-time operator result alone does not replace the active runtime predicate.
+If Render cannot supply authoritative effective-plan/topology proof, remain
+quarantined; alternative hosting or a verifiable ingress design requires
+separate approval. No phase 8C authorization follows from connectivity success.
+
+### Local verification of 8B.3
+
+- Targeted configuration, ingress/quarantine, DB diagnostic, deployment,
+  public demo and protected preview regression: **213 passed**, three tests
+  deselected because they create or populate disposable PostgreSQL databases;
+  one existing Starlette deprecation warning. No hosted database was contacted.
+- Real local Psycopg 3.3.11 binary/libpq 18.7 TLS-refusal test used a disposable
+  loopback protocol listener, not a PostgreSQL database. Real subprocess
+  preflight/loopback DNS rejection and the secret-canary tests passed.
+  Other failure cases are simulations, not hosted observations.
+- The Dockerfile CMD executed locally with synthetic metadata/credentials;
+  HTTP 503 cloud_boundary, no-store, and sanitized target mismatch passed.
+  Docker itself is unavailable in this workspace, so no container image build
+  or actual Render-to-Neon verification has been performed.
+- No change to active ingress or other application auth/authorization code,
+  no database writes by the new diagnostic, and no external API calls.
+  Active ingress and actual hosted connectivity remain blocked pending evidence.
+
+### Exact next steps — one subsequent diagnostic deployment, approval required
+
+1. In **MacBook Terminal**, verify the actual repository:
+   `git branch --show-current` = cloud-mode-development,
+   `git rev-parse HEAD` = 1bf88f59a100e4a309734de5033c1996f2a3c993,
+   `git status --short` empty. Run
+   `git apply --check /path/to/LabNexus_Cloud_Mode_Phase8B3.patch`,
+   `git apply /path/to/LabNexus_Cloud_Mode_Phase8B3.patch`, then
+   `git diff --check`. Review the seven changed files.
+2. With the existing backend test environment, from the repository root run:
+   ```sh
+   PYTHONPATH=backend python -m pytest -q backend/tests/test_hosted_connectivity.py \
+     backend/tests/test_cloud_connectivity.py backend/tests/test_cloud_deployment.py \
+     backend/tests/test_runtime_modes.py backend/tests/test_render_preview.py \
+     backend/tests/test_vercel_preview.py backend/tests/test_public_demo.py \
+     -k 'not real_pg and not real_postgres and not migration_rejects_unversioned_populated_database'
+   ```
+   Do not supply live database credentials for tests. Docker verification may
+   be performed with a local build only, if Docker is available:
+   `docker build -f Dockerfile.cloud -t labnexus-phase8b3-check .`
+3. Privately verify the existing Render DSN is the same direct endpoint as the
+   successful native connection, restricted role/database, URL-encoded
+   password, `sslmode=verify-full&sslrootcert=system&channel_binding=require`.
+   Do not print the value or use it in a command history. Verify no endpoint
+   override environment variables. Do not change settings before approval.
+4. Stop for approval before any commit/push/deploy. If approved, commit and
+   push only cloud-mode-development; manually deploy that exact commit to
+   the existing labnexus-cloud-pilot service, Auto-Deploy Off. Preserve the
+   sole canonical APP_PUBLIC_BASE_URL and CORS_ORIGINS already approved.
+   Keep CLOUD_RENDER_FREE_INGRESS=true,
+   CLOUD_RENDER_UNVERIFIED_PLAN_DIAGNOSTIC=true,
+   CLOUD_CONNECTIVITY_DIAGNOSTIC=true, CLOUD_HOSTED_ENABLED=false,
+   CLOUD_AGENT_ENABLED=false, CLOUD_STUDENT_ENABLED=false,
+   CLOUD_ISOLATED_TEST=false and AI_PROVIDER=disabled. Do not set or override
+   RENDER_* or IS_PULL_REQUEST. No change to compute plan, billing, or resources.
+5. Allow up to 45 seconds for the diagnostic plus ordinary startup. Capture
+   just the sanitized `LabNexus Phase 8B.2 ingress:` and
+   `LabNexus Phase 8B connectivity:` lines. Expected ingress remains
+   matches=false and diagnostic_only_candidate=true. Test public HTTPS health
+   for HTTP 503 cloud_boundary and private, no-store. No data access.
+   Share only these safe lines, no raw environment, connection exception,
+   URL, resolved IP or secret. Stop after this single deployment regardless
+   of result. Any config correction, rollback or next phase requires approval.
+
 ## Phase 8B.2 — CPU metadata mismatch: inactive diagnostic quarantine
 
 **Authoritative baseline:** `cloud-mode-development` at

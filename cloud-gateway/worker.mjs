@@ -9,7 +9,8 @@ const MAX_RESPONSE_FRAME = 4 + MAX_METADATA + MAX_RESPONSE_BODY + 28
 const DIAGNOSTICS = new Set([
   'upstream_status', 'upstream_marker', 'upstream_content_type', 'upstream_body',
   'response_authentication', 'response_frame', 'response_metadata', 'response_headers',
-  'response_cookie_policy', 'request_signing', 'response_validation', 'upstream_fetch',
+  'response_cookie_policy', 'request_signing', 'request_nonce', 'request_encryption',
+  'request_mac', 'upstream_request', 'response_validation', 'upstream_fetch',
   'upstream_network', 'upstream_dns', 'upstream_tls', 'upstream_connection', 'upstream_timeout',
 ])
 const METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PATCH', 'DELETE'])
@@ -66,6 +67,17 @@ const PRIVATE_HEADERS = {
 
 class Reject extends Error {
   constructor(status) { super('Gateway request rejected'); this.status = status }
+}
+class StageFailure extends Error {
+  constructor(stage) { super('Gateway operation failed'); this.stage = stage }
+}
+
+async function stage(stageName, operation) {
+  try { return await operation() }
+  catch (error) {
+    if (error instanceof Reject || error instanceof StageFailure) throw error
+    throw new StageFailure(stageName)
+  }
 }
 
 function error(status, diagnostic = null) {
@@ -171,7 +183,7 @@ export async function signedRequest(request, env) {
       url.pathname.length > 4096 || url.search.length > 4097) throw new Reject(403)
   const headers = originalHeaders(request)
   const body = await boundedBody(request)
-  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)))
+  const nonce = hex(await stage('request_nonce', () => crypto.getRandomValues(new Uint8Array(16))))
   const metadata = encoder.encode(JSON.stringify({
     v: 1, active: env.LABNEXUS_GATEWAY_ACTIVE === 'true', issued: Math.floor(Date.now() / 1000), nonce,
     public_origin: env.LABNEXUS_PUBLIC_ORIGIN, upstream_origin: env.LABNEXUS_UPSTREAM_ORIGIN,
@@ -184,21 +196,23 @@ export async function signedRequest(request, env) {
   frame.set(body, 4 + metadata.byteLength)
   // Separate derived keys for request confidentiality, MAC and response
   // confidentiality. The proxy-facing wire payload contains no raw credentials.
-  const sealed = await encrypt(env.LABNEXUS_GATEWAY_SECRET, 'request-aead',
-    concat(DOMAIN,encoder.encode('request')), frame)
-  const key = await crypto.subtle.importKey('raw', await derived(env.LABNEXUS_GATEWAY_SECRET,'request-mac'),
-    {name:'HMAC',hash:'SHA-256'},false,['sign'])
-  const mac = hex(new Uint8Array(await crypto.subtle.sign('HMAC',key,concat(DOMAIN,sealed))))
+  const sealed = await stage('request_encryption', () => encrypt(env.LABNEXUS_GATEWAY_SECRET, 'request-aead',
+    concat(DOMAIN,encoder.encode('request')), frame))
+  const mac = await stage('request_mac', async () => {
+    const key = await crypto.subtle.importKey('raw', await derived(env.LABNEXUS_GATEWAY_SECRET,'request-mac'),
+      {name:'HMAC',hash:'SHA-256'},false,['sign'])
+    return hex(new Uint8Array(await crypto.subtle.sign('HMAC',key,concat(DOMAIN,sealed))))
+  })
   // All client headers, including Host, Cookie, Authorization, forwarded,
   // Cloudflare and ingress headers, are absent from the outer request.
-  return new Request(env.LABNEXUS_UPSTREAM_ORIGIN + ENTRANCE, {
+  return stage('upstream_request', () => new Request(env.LABNEXUS_UPSTREAM_ORIGIN + ENTRANCE, {
     method: 'POST', body: sealed, redirect: 'error',
     cache: 'no-store', headers: {
       'Content-Type': 'application/octet-stream',
       'X-LabNexus-Ingress-MAC': mac,
       'Cache-Control': 'no-store',
     },
-  })
+  }))
 }
 
 async function boundedResponse(upstream) {
@@ -271,7 +285,10 @@ export default {
   async fetch(request, env) {
     let signed
     try { signed = await signedRequest(request, env) }
-    catch (e) { return error(e instanceof Reject ? e.status : 502, e instanceof Reject ? null : 'request_signing') }
+    catch (e) {
+      return error(e instanceof Reject ? e.status : 502,
+        e instanceof Reject ? null : e instanceof StageFailure ? e.stage : 'request_signing')
+    }
     let upstream
     try {
       // HTTPS-only fixed origin, native TLS verification; never follow a redirect

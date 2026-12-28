@@ -9,7 +9,8 @@ const MAX_RESPONSE_FRAME = 4 + MAX_METADATA + MAX_RESPONSE_BODY + 28
 const DIAGNOSTICS = new Set([
   'upstream_status', 'upstream_marker', 'upstream_content_type', 'upstream_body',
   'response_authentication', 'response_frame', 'response_metadata', 'response_headers',
-  'response_cookie_policy', 'request_signing', 'request_nonce', 'request_encryption',
+  'response_cookie_policy', 'request_signing', 'request_config', 'request_target',
+  'request_headers', 'request_body', 'request_metadata', 'request_frame_build', 'request_nonce', 'request_encryption',
   'request_mac', 'upstream_request', 'response_validation', 'upstream_fetch',
   'upstream_network', 'upstream_dns', 'upstream_tls', 'upstream_connection', 'upstream_timeout',
 ])
@@ -175,25 +176,31 @@ async function boundedBody(request) {
 
 // Exported only for local protocol tests (not an HTTP route).
 export async function signedRequest(request, env) {
-  validateConfig(env)
-  const url = new URL(request.url)
-  if (url.origin !== env.LABNEXUS_PUBLIC_ORIGIN || url.protocol !== 'https:' ||
-      url.username || url.password || url.hash || !METHODS.has(request.method) ||
-      url.pathname === ENTRANCE || url.pathname.startsWith('//') ||
-      url.pathname.length > 4096 || url.search.length > 4097) throw new Reject(403)
-  const headers = originalHeaders(request)
-  const body = await boundedBody(request)
+  await stage('request_config', () => validateConfig(env))
+  const url = await stage('request_target', () => {
+    const parsed = new URL(request.url)
+    if (parsed.origin !== env.LABNEXUS_PUBLIC_ORIGIN || parsed.protocol !== 'https:' ||
+        parsed.username || parsed.password || parsed.hash || !METHODS.has(request.method) ||
+        parsed.pathname === ENTRANCE || parsed.pathname.startsWith('//') ||
+        parsed.pathname.length > 4096 || parsed.search.length > 4097) throw new Reject(403)
+    return parsed
+  })
+  const headers = await stage('request_headers', () => originalHeaders(request))
+  const body = await stage('request_body', () => boundedBody(request))
   const nonce = hex(await stage('request_nonce', () => crypto.getRandomValues(new Uint8Array(16))))
-  const metadata = encoder.encode(JSON.stringify({
+  const metadata = await stage('request_metadata', () => encoder.encode(JSON.stringify({
     v: 1, active: env.LABNEXUS_GATEWAY_ACTIVE === 'true', issued: Math.floor(Date.now() / 1000), nonce,
     public_origin: env.LABNEXUS_PUBLIC_ORIGIN, upstream_origin: env.LABNEXUS_UPSTREAM_ORIGIN,
     method: request.method, path: url.pathname, query: url.search.slice(1), headers,
-  }))
+  })))
   if (metadata.byteLength > MAX_METADATA) throw new Reject(413)
-  const frame = new Uint8Array(4 + metadata.byteLength + body.byteLength)
-  new DataView(frame.buffer).setUint32(0, metadata.byteLength, false)
-  frame.set(metadata, 4)
-  frame.set(body, 4 + metadata.byteLength)
+  const frame = await stage('request_frame_build', () => {
+    const output = new Uint8Array(4 + metadata.byteLength + body.byteLength)
+    new DataView(output.buffer).setUint32(0, metadata.byteLength, false)
+    output.set(metadata, 4)
+    output.set(body, 4 + metadata.byteLength)
+    return output
+  })
   // Separate derived keys for request confidentiality, MAC and response
   // confidentiality. The proxy-facing wire payload contains no raw credentials.
   const sealed = await stage('request_encryption', () => encrypt(env.LABNEXUS_GATEWAY_SECRET, 'request-aead',

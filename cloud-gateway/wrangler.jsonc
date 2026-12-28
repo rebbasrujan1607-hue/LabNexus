@@ -3,6 +3,7 @@
   "name": "labnexus-pilot-ingress",
   "main": "worker.mjs",
   "compatibility_date": "2025-10-01",
+  "compatibility_flags": ["fetch_redirect_error"],
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": false },

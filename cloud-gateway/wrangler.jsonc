@@ -6,7 +6,10 @@
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": false },
-  "vars": { "LABNEXUS_GATEWAY_ACTIVE": "false" }
-  // Configure LABNEXUS_PUBLIC_ORIGIN, LABNEXUS_UPSTREAM_ORIGIN
-  // and encrypted LABNEXUS_GATEWAY_SECRET in the approved Worker only.
+  "vars": {
+    "LABNEXUS_GATEWAY_ACTIVE": "false",
+    "LABNEXUS_PUBLIC_ORIGIN": "https://labnexus-pilot-ingress.rebba-srujan1607.workers.dev",
+    "LABNEXUS_UPSTREAM_ORIGIN": "https://labnexus-cloud-pilot.onrender.com"
+  }
+  // Configure LABNEXUS_GATEWAY_SECRET as an encrypted secret in the approved Worker.
 }

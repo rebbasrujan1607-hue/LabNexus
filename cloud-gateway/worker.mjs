@@ -95,6 +95,12 @@ function fetchDiagnostic(error) {
     if (code === 'ETIMEDOUT') return 'upstream_timeout'
   }
   if (error?.name === 'TypeError') return 'upstream_network'
+  const message = typeof error?.message === 'string' ? error.message.slice(0, 256) : ''
+  if (/tls|ssl|certificate|cert verify/i.test(message)) return 'upstream_tls'
+  if (/dns|resolve|lookup|hostname/i.test(message)) return 'upstream_dns'
+  if (/timeout|timed out|deadline/i.test(message)) return 'upstream_timeout'
+  if (/econnreset|econnrefused|ehostunreach|enetunreach|connection reset|connection refused|socket hang up/i.test(message)) return 'upstream_connection'
+  if (/network|fetch failed|failed to fetch|request failed/i.test(message)) return 'upstream_network'
   return 'upstream_fetch'
 }
 

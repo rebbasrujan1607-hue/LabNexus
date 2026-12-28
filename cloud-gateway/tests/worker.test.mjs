@@ -139,6 +139,7 @@ test('provider cold start/error pages and redirects fail closed with sanitized s
     [()=>new Response('provider redirect', {status:302,headers:{Location:'https://evil.invalid'}}),'upstream_status'],
     [request=>accepted(request,'redirect',307,{Location:'https://evil.invalid'}),'response_metadata'],
     [()=>{throw new TypeError('secret-canary')},'upstream_network'],
+    [()=>{throw new Error('fetch failed: ECONNRESET to https://synthetic.invalid')},'upstream_connection'],
     [()=>{throw new Error('secret-canary')},'upstream_fetch'],
   ]) {
     let calls=0

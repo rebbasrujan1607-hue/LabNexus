@@ -133,18 +133,20 @@ test('preserves cookie revocation; rejects weak or domain cookies',async()=>{
   }
 })
 
-test('provider cold start/error pages and redirects fail closed; no retry',async()=>{
-  for(const upstream of [
-    ()=>new Response('provider HTML', {status:200}),
-    ()=>new Response('provider redirect', {status:302,headers:{Location:'https://evil.invalid'}}),
-    request=>accepted(request,'redirect',307,{Location:'https://evil.invalid'}),
-    ()=>{throw new Error('secret-canary')},
+test('provider cold start/error pages and redirects fail closed with sanitized stages; no retry',async()=>{
+  for(const [upstream,stage] of [
+    [()=>new Response('provider HTML', {status:200}),'upstream_marker'],
+    [()=>new Response('provider redirect', {status:302,headers:{Location:'https://evil.invalid'}}),'upstream_status'],
+    [request=>accepted(request,'redirect',307,{Location:'https://evil.invalid'}),'response_metadata'],
+    [()=>{throw new Error('secret-canary')},'upstream_fetch'],
   ]) {
     let calls=0
     globalThis.fetch=async request=>{calls++;return upstream(request)}
     const response=await proxy(req())
     assert.equal(response.status,502)
     assert.equal(response.headers.get('x-labnexus-gateway-verified'),null)
+    assert.equal(response.headers.get('x-labnexus-gateway-diagnostic'),stage)
+    assert.equal(response.headers.get('cache-control'),'private, no-store')
     assert.equal(calls,1)
     assert.ok(!(await response.text()).includes('secret-canary'))
   }
@@ -185,4 +187,5 @@ test('rejects forged response marker, ciphertext tampering and cross-request rep
   assert.equal((await proxy(req())).status,502)
   globalThis.fetch=async()=>new Response('synthetic canary',{status:200,headers:{'X-LabNexus-Ingress-Response':'v1','Content-Type':'application/octet-stream'}})
   const rejected=await proxy(req());assert.equal(rejected.status,502);assert.ok(!(await rejected.text()).includes('canary'))
+  assert.equal(rejected.headers.get('x-labnexus-gateway-diagnostic'),'response_authentication')
 })

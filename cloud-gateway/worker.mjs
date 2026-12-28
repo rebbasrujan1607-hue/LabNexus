@@ -6,6 +6,11 @@ const MAX_BODY = 1024 * 1024
 const MAX_METADATA = 32768
 const MAX_RESPONSE_BODY = 4 * 1024 * 1024
 const MAX_RESPONSE_FRAME = 4 + MAX_METADATA + MAX_RESPONSE_BODY + 28
+const DIAGNOSTICS = new Set([
+  'upstream_status', 'upstream_marker', 'upstream_content_type', 'upstream_body',
+  'response_authentication', 'response_frame', 'response_metadata', 'response_headers',
+  'response_cookie_policy', 'upstream_fetch',
+])
 const METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PATCH', 'DELETE'])
 const SAFE = new Set(['GET', 'HEAD', 'OPTIONS'])
 const FORWARD = [
@@ -62,9 +67,13 @@ class Reject extends Error {
   constructor(status) { super('Gateway request rejected'); this.status = status }
 }
 
-function error(status) {
+function error(status, diagnostic = null) {
+  const headers = {...PRIVATE_HEADERS, 'Content-Type': 'application/json'}
+  // The enum reports only a failure stage; it never includes response bodies,
+  // request data, URLs, exceptions, or credentials.
+  if (status === 502 && DIAGNOSTICS.has(diagnostic)) headers['X-LabNexus-Gateway-Diagnostic'] = diagnostic
   return new Response(JSON.stringify({error: {code: 'cloud_boundary', message: 'Cloud ingress unavailable.'}}),
-    {status, headers: {...PRIVATE_HEADERS, 'Content-Type': 'application/json'}})
+    {status, headers})
 }
 
 function validateConfig(env) {
@@ -198,26 +207,34 @@ async function boundedResponse(upstream) {
 
 // Public only as a module export for offline interop tests, not a route.
 export async function validatedResponse(upstream, method, env, requestMac) {
-  if (upstream.status !== 200 || upstream.headers.get('x-labnexus-ingress-response') !== 'v1' ||
-      upstream.headers.get('content-type') !== 'application/octet-stream') return error(502)
-  const ciphertext = await boundedResponse(upstream)
-  const plain = await decrypt(env.LABNEXUS_GATEWAY_SECRET,'response-aead',
-    concat(DOMAIN,encoder.encode('response\0'),unhex(requestMac)),ciphertext)
-  if (plain.byteLength<4) return error(502)
+  if (upstream.status !== 200) return error(502, 'upstream_status')
+  if (upstream.headers.get('x-labnexus-ingress-response') !== 'v1') return error(502, 'upstream_marker')
+  if (upstream.headers.get('content-type') !== 'application/octet-stream') return error(502, 'upstream_content_type')
+  let ciphertext
+  try { ciphertext = await boundedResponse(upstream) }
+  catch { return error(502, 'upstream_body') }
+  let plain
+  try {
+    plain = await decrypt(env.LABNEXUS_GATEWAY_SECRET,'response-aead',
+      concat(DOMAIN,encoder.encode('response\0'),unhex(requestMac)),ciphertext)
+  } catch { return error(502, 'response_authentication') }
+  if (plain.byteLength<4) return error(502, 'response_frame')
   const size = new DataView(plain.buffer,plain.byteOffset,plain.byteLength).getUint32(0)
-  if (size<1 || size>MAX_METADATA || 4+size>plain.byteLength || plain.byteLength-4-size>MAX_RESPONSE_BODY) return error(502)
-  const meta = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(plain.slice(4,4+size)))
+  if (size<1 || size>MAX_METADATA || 4+size>plain.byteLength || plain.byteLength-4-size>MAX_RESPONSE_BODY) return error(502, 'response_frame')
+  let meta
+  try { meta = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(plain.slice(4,4+size))) }
+  catch { return error(502, 'response_metadata') }
   const status = meta.status
   if (meta.v!==1 || !Number.isInteger(status) || status<200 || status>599 ||
-      (status>=300 && status<400 && status!==304) || !Array.isArray(meta.headers)) return error(502)
+      (status>=300 && status<400 && status!==304) || !Array.isArray(meta.headers)) return error(502, 'response_metadata')
   const headers = new Headers(PRIVATE_HEADERS)
   for (const pair of meta.headers) {
-    if (!Array.isArray(pair) || pair.length!==2 || typeof pair[0]!=='string' || typeof pair[1]!=='string') return error(502)
+    if (!Array.isArray(pair) || pair.length!==2 || typeof pair[0]!=='string' || typeof pair[1]!=='string') return error(502, 'response_headers')
     const [name,value] = pair
     if (name==='set-cookie') {
       if (!value.startsWith('__Host-labnexus_staff=') || /;\s*domain=/i.test(value) ||
           !/;\s*secure(?:;|$)/i.test(value) || !/;\s*httponly(?:;|$)/i.test(value) ||
-          !/;\s*path=\/(?:;|$)/i.test(value) || !/;\s*samesite=strict(?:;|$)/i.test(value)) return error(502)
+          !/;\s*path=\/(?:;|$)/i.test(value) || !/;\s*samesite=strict(?:;|$)/i.test(value)) return error(502, 'response_cookie_policy')
       headers.append('Set-Cookie',value)
     } else if (RESPONSE.includes(name)) {
       headers.set(name,value)
@@ -240,7 +257,7 @@ export default {
       return await validatedResponse(upstream, request.method, env, signed.headers.get('x-labnexus-ingress-mac'))
     } catch (e) {
       // Intentionally no console logs, exception details, URL or credentials.
-      return error(e instanceof Reject ? e.status : 502)
+      return error(e instanceof Reject ? e.status : 502, e instanceof Reject ? null : 'upstream_fetch')
     }
   },
 }

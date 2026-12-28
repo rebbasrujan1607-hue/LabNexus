@@ -1,0 +1,246 @@
+// Stateless authenticated ingress for the synthetic LabNexus pilot.
+// Neither this module nor any browser/agent contains the HMAC secret.
+const ENTRANCE = '/_labnexus_ingress/v1'
+const DOMAIN = new TextEncoder().encode('LabNexus signed ingress v1\0')
+const MAX_BODY = 1024 * 1024
+const MAX_METADATA = 32768
+const MAX_RESPONSE_BODY = 4 * 1024 * 1024
+const MAX_RESPONSE_FRAME = 4 + MAX_METADATA + MAX_RESPONSE_BODY + 28
+const METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PATCH', 'DELETE'])
+const SAFE = new Set(['GET', 'HEAD', 'OPTIONS'])
+const FORWARD = [
+  'accept', 'content-type', 'cookie', 'authorization', 'origin',
+  'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user',
+  'x-csrf-token', 'x-labnexus-student-access', 'if-none-match',
+  'if-modified-since', 'if-range', 'range', 'user-agent',
+]
+const COMBINABLE = new Set(['accept', 'if-none-match', 'if-modified-since', 'if-range', 'user-agent'])
+const RESPONSE = [
+  'content-type', 'content-disposition', 'content-encoding', 'content-language',
+  'etag', 'last-modified', 'accept-ranges', 'content-range', 'retry-after',
+  'allow', 'vary', 'www-authenticate', 'content-security-policy',
+  'x-content-type-options', 'x-frame-options', 'referrer-policy', 'permissions-policy',
+  'strict-transport-security', 'x-labnexus-computer-id', 'x-labnexus-server-url',
+]
+const LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+const PUBLIC = new RegExp('^https://' + LABEL + '\\.' + LABEL + '\\.workers\\.dev$')
+const UPSTREAM = new RegExp('^https://' + LABEL + '\\.onrender\\.com$')
+const encoder = new TextEncoder()
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+const unhex = text => Uint8Array.from(text.match(/../g), pair => Number.parseInt(pair, 16))
+const concat = (...parts) => {
+  const data = new Uint8Array(parts.reduce((n, part) => n + part.byteLength, 0))
+  let offset = 0
+  for (const part of parts) { data.set(part, offset); offset += part.byteLength }
+  return data
+}
+async function derived(master, label) {
+  const key = await crypto.subtle.importKey('raw', unhex(master), {name:'HMAC', hash:'SHA-256'}, false, ['sign'])
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, concat(DOMAIN, encoder.encode(label))))
+}
+async function aeadKey(master, label, usage) {
+  return crypto.subtle.importKey('raw', await derived(master, label), 'AES-GCM', false, [usage])
+}
+async function encrypt(master, label, aad, plaintext) {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const key = await aeadKey(master, label, 'encrypt')
+  return concat(iv, new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},key,plaintext)))
+}
+async function decrypt(master, label, aad, ciphertext) {
+  if (ciphertext.byteLength < 28) throw new Reject(502)
+  const key = await aeadKey(master, label, 'decrypt')
+  return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ciphertext.slice(0,12),additionalData:aad,tagLength:128},
+    key,ciphertext.slice(12)))
+}
+const PRIVATE_HEADERS = {
+  'Cache-Control': 'private, no-store', 'Pragma': 'no-cache',
+  'Strict-Transport-Security': 'max-age=31536000', 'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+}
+
+class Reject extends Error {
+  constructor(status) { super('Gateway request rejected'); this.status = status }
+}
+
+function error(status) {
+  return new Response(JSON.stringify({error: {code: 'cloud_boundary', message: 'Cloud ingress unavailable.'}}),
+    {status, headers: {...PRIVATE_HEADERS, 'Content-Type': 'application/json'}})
+}
+
+function validateConfig(env) {
+  if (!['true','false'].includes(env.LABNEXUS_GATEWAY_ACTIVE) ||
+      !PUBLIC.test(env.LABNEXUS_PUBLIC_ORIGIN || '') ||
+      !UPSTREAM.test(env.LABNEXUS_UPSTREAM_ORIGIN || '') ||
+      !/^[0-9a-f]{64}$/.test(env.LABNEXUS_GATEWAY_SECRET || '') ||
+      env.LABNEXUS_GATEWAY_SECRET === '0'.repeat(64)) throw new Reject(503)
+}
+
+function originalHeaders(request) {
+  const result = []
+  // Browser fetch metadata is meaningful to existing CSRF/agent restrictions.
+  // Never silently strip an unfamiliar sec-fetch field into a non-browser request.
+  for (const name of request.headers.keys()) {
+    if (name.startsWith('sec-fetch-') && !FORWARD.includes(name)) throw new Reject(403)
+  }
+  if (request.headers.has('content-encoding')) throw new Reject(415)
+  for (const name of FORWARD) {
+    const value = request.headers.get(name)
+    if (value === null) continue
+    if (value.length > 8192 || !/^[\x20-\x7e]*$/.test(value) || value !== value.trim() ||
+        (!COMBINABLE.has(name) && value.includes(','))) throw new Reject(400)
+    if (name === 'cookie') {
+      const names = value.split(';').map(part => part.split('=', 1)[0].trim())
+      if (names.some(name => !name) || names.length !== new Set(names).size) throw new Reject(400)
+    }
+    result.push([name, value])
+  }
+  return result
+}
+
+async function boundedBody(request) {
+  const length = request.headers.get('content-length')
+  if (length !== null && (!/^\d{1,8}$/.test(length) || Number(length) > MAX_BODY)) throw new Reject(413)
+  if (SAFE.has(request.method) && request.body !== null) throw new Reject(400)
+  if (!request.body) return new Uint8Array()
+  const reader = request.body.getReader()
+  const buffer = new Uint8Array(MAX_BODY)
+  let bytes = 0
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Reject(408)), 15000)
+  })
+  try {
+    while (true) {
+      const {done, value} = await Promise.race([reader.read(), timeout])
+      if (done) break
+      bytes += value.byteLength
+      if (bytes > MAX_BODY) {
+        // Stop consuming immediately. Never leave an unbounded body in memory.
+        void reader.cancel().catch(() => {})
+        throw new Reject(413)
+      }
+      buffer.set(value,bytes-value.byteLength)
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {})
+    throw error
+  } finally {
+    clearTimeout(timer)
+    reader.releaseLock()
+  }
+  if (length !== null && Number(length) !== bytes) throw new Reject(400)
+  return buffer.slice(0,bytes)
+}
+
+// Exported only for local protocol tests (not an HTTP route).
+export async function signedRequest(request, env) {
+  validateConfig(env)
+  const url = new URL(request.url)
+  if (url.origin !== env.LABNEXUS_PUBLIC_ORIGIN || url.protocol !== 'https:' ||
+      url.username || url.password || url.hash || !METHODS.has(request.method) ||
+      url.pathname === ENTRANCE || url.pathname.startsWith('//') ||
+      url.pathname.length > 4096 || url.search.length > 4097) throw new Reject(403)
+  const headers = originalHeaders(request)
+  const body = await boundedBody(request)
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)))
+  const metadata = encoder.encode(JSON.stringify({
+    v: 1, active: env.LABNEXUS_GATEWAY_ACTIVE === 'true', issued: Math.floor(Date.now() / 1000), nonce,
+    public_origin: env.LABNEXUS_PUBLIC_ORIGIN, upstream_origin: env.LABNEXUS_UPSTREAM_ORIGIN,
+    method: request.method, path: url.pathname, query: url.search.slice(1), headers,
+  }))
+  if (metadata.byteLength > MAX_METADATA) throw new Reject(413)
+  const frame = new Uint8Array(4 + metadata.byteLength + body.byteLength)
+  new DataView(frame.buffer).setUint32(0, metadata.byteLength, false)
+  frame.set(metadata, 4)
+  frame.set(body, 4 + metadata.byteLength)
+  // Separate derived keys for request confidentiality, MAC and response
+  // confidentiality. The proxy-facing wire payload contains no raw credentials.
+  const sealed = await encrypt(env.LABNEXUS_GATEWAY_SECRET, 'request-aead',
+    concat(DOMAIN,encoder.encode('request')), frame)
+  const key = await crypto.subtle.importKey('raw', await derived(env.LABNEXUS_GATEWAY_SECRET,'request-mac'),
+    {name:'HMAC',hash:'SHA-256'},false,['sign'])
+  const mac = hex(new Uint8Array(await crypto.subtle.sign('HMAC',key,concat(DOMAIN,sealed))))
+  // All client headers, including Host, Cookie, Authorization, forwarded,
+  // Cloudflare and ingress headers, are absent from the outer request.
+  return new Request(env.LABNEXUS_UPSTREAM_ORIGIN + ENTRANCE, {
+    method: 'POST', body: sealed, redirect: 'error',
+    cache: 'no-store', headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-LabNexus-Ingress-MAC': mac,
+      'Cache-Control': 'no-store',
+    },
+  })
+}
+
+async function boundedResponse(upstream) {
+  const length = upstream.headers.get('content-length')
+  if (length !== null && (!/^\d{1,8}$/.test(length) || Number(length)>MAX_RESPONSE_FRAME)) throw new Reject(502)
+  if (!upstream.body) throw new Reject(502)
+  const reader = upstream.body.getReader()
+  const buffer = new Uint8Array(MAX_RESPONSE_FRAME)
+  let size = 0
+  let timer
+  const timeout = new Promise((_, reject) => { timer = setTimeout(()=>reject(new Reject(502)),15000) })
+  try {
+    while (true) {
+      const {done,value} = await Promise.race([reader.read(),timeout])
+      if (done) break
+      size += value.byteLength
+      if (size > MAX_RESPONSE_FRAME) throw new Reject(502)
+      buffer.set(value,size-value.byteLength)
+    }
+  } catch (err) {
+    void reader.cancel().catch(()=>{})
+    throw err
+  } finally { clearTimeout(timer); reader.releaseLock() }
+  return buffer.slice(0,size)
+}
+
+// Public only as a module export for offline interop tests, not a route.
+export async function validatedResponse(upstream, method, env, requestMac) {
+  if (upstream.status !== 200 || upstream.headers.get('x-labnexus-ingress-response') !== 'v1' ||
+      upstream.headers.get('content-type') !== 'application/octet-stream') return error(502)
+  const ciphertext = await boundedResponse(upstream)
+  const plain = await decrypt(env.LABNEXUS_GATEWAY_SECRET,'response-aead',
+    concat(DOMAIN,encoder.encode('response\0'),unhex(requestMac)),ciphertext)
+  if (plain.byteLength<4) return error(502)
+  const size = new DataView(plain.buffer,plain.byteOffset,plain.byteLength).getUint32(0)
+  if (size<1 || size>MAX_METADATA || 4+size>plain.byteLength || plain.byteLength-4-size>MAX_RESPONSE_BODY) return error(502)
+  const meta = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(plain.slice(4,4+size)))
+  const status = meta.status
+  if (meta.v!==1 || !Number.isInteger(status) || status<200 || status>599 ||
+      (status>=300 && status<400 && status!==304) || !Array.isArray(meta.headers)) return error(502)
+  const headers = new Headers(PRIVATE_HEADERS)
+  for (const pair of meta.headers) {
+    if (!Array.isArray(pair) || pair.length!==2 || typeof pair[0]!=='string' || typeof pair[1]!=='string') return error(502)
+    const [name,value] = pair
+    if (name==='set-cookie') {
+      if (!value.startsWith('__Host-labnexus_staff=') || /;\s*domain=/i.test(value) ||
+          !/;\s*secure(?:;|$)/i.test(value) || !/;\s*httponly(?:;|$)/i.test(value) ||
+          !/;\s*path=\/(?:;|$)/i.test(value) || !/;\s*samesite=strict(?:;|$)/i.test(value)) return error(502)
+      headers.append('Set-Cookie',value)
+    } else if (RESPONSE.includes(name)) {
+      headers.set(name,value)
+    }
+  }
+  // Public boolean evidence of a decrypted, request-bound origin response.
+  // Never present on gateway-local errors or unverified provider responses.
+  headers.set('X-LabNexus-Gateway-Verified','v1')
+  const noBody = method==='HEAD' || [204,205,304].includes(status)
+  return new Response(noBody ? null : plain.slice(4+size),{status,headers})
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      const signed = await signedRequest(request, env)
+      // HTTPS-only fixed origin, native TLS verification; never follow a redirect
+      // nor send secrets/records to a destination chosen by the client.
+      const upstream = await fetch(signed, {redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(100000)})
+      return await validatedResponse(upstream, request.method, env, signed.headers.get('x-labnexus-ingress-mac'))
+    } catch (e) {
+      // Intentionally no console logs, exception details, URL or credentials.
+      return error(e instanceof Reject ? e.status : 502)
+    }
+  },
+}

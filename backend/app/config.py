@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     # Hosted activation is independent of the disposable integration profile.
     cloud_hosted_enabled: bool = False
     cloud_trusted_proxy_cidrs: str = ""
+    # Authenticated HTTPS gateway is an independent hosted ingress profile.
+    cloud_signed_gateway_enabled: bool = False
+    cloud_signed_gateway_upstream: str = ""
+    cloud_signed_gateway_secret: SecretStr | None = None
     # Select the Render Free metadata profile, not a topology attestation.
     cloud_render_free_ingress: bool = False
     # Legacy-named explicit inactive quarantine; probe is independently optional.
@@ -135,7 +139,8 @@ class Settings(BaseSettings):
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
         if self.app_mode != "cloud" and (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or self.cloud_isolated_test
                                          or self.cloud_render_free_ingress or self.cloud_connectivity_diagnostic
-                                         or self.cloud_render_unverified_plan_diagnostic):
+                                         or self.cloud_render_unverified_plan_diagnostic or self.cloud_signed_gateway_enabled
+                                         or self.cloud_signed_gateway_upstream or self.cloud_signed_gateway_secret):
             raise ValueError("Cloud activation and proxy settings require APP_MODE=cloud.")
         if self.cloud_agent_enabled and self.app_mode != "cloud":
             raise ValueError("CLOUD_AGENT_ENABLED requires Cloud Mode.")
@@ -246,6 +251,24 @@ class Settings(BaseSettings):
             and not self.cloud_agent_enabled and not self.cloud_student_enabled
         ):
             raise ValueError("Unverified Render plan quarantine requires the explicitly inactive hosted profile.")
+        if self.cloud_signed_gateway_enabled:
+            if (not self.is_hosted_cloud or self.cloud_render_free_ingress
+                    or self.cloud_render_unverified_plan_diagnostic or self.cloud_connectivity_diagnostic
+                    or self.cloud_trusted_proxy_cidrs):
+                raise ValueError("Signed gateway requires an exclusive hosted ingress profile.")
+            # Canonical provider origins; no path, credentials, port, IP,
+            # wildcard, preview alias or user-controlled upstream.
+            if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev", self.app_public_base_url):
+                raise ValueError("Signed gateway requires a canonical Workers HTTPS origin.")
+            if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.onrender\.com", self.cloud_signed_gateway_upstream):
+                raise ValueError("Signed gateway requires a canonical Render HTTPS upstream.")
+            key = self.cloud_signed_gateway_secret
+            if not key or not re.fullmatch(r"[0-9a-f]{64}", key.get_secret_value()) or key.get_secret_value() == "0" * 64:
+                raise ValueError("Signed gateway requires an independently generated 32-byte hex secret.")
+            if self.cloud_rate_limit_secret and key.get_secret_value() == self.cloud_rate_limit_secret.get_secret_value():
+                raise ValueError("Signed gateway and rate-limit secrets must be independent.")
+        elif self.cloud_signed_gateway_upstream or self.cloud_signed_gateway_secret:
+            raise ValueError("Signed gateway settings require explicit gateway opt-in.")
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
@@ -300,8 +323,8 @@ class Settings(BaseSettings):
                     raise ValueError("Hosted PostgreSQL cannot target local or private addresses.")
             if "-pooler." in database.hostname:
                 raise ValueError("Phase 7 uses direct PostgreSQL connections; pooled endpoints require separate validation.")
-            if self.cloud_hosted_enabled and not self.cloud_render_free_ingress and not self.trusted_cloud_proxies:
-                raise ValueError("Hosted activation requires verified trusted ingress CIDRs or Render Free ingress.")
+            if self.cloud_hosted_enabled and not self.cloud_render_free_ingress and not self.cloud_signed_gateway_enabled and not self.trusted_cloud_proxies:
+                raise ValueError("Hosted activation requires a verified trusted ingress profile.")
             if self.cloud_trusted_proxy_cidrs:
                 _ = self.trusted_cloud_proxies
         origin = urlsplit(self.app_public_base_url)

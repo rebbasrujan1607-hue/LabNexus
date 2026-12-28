@@ -1,0 +1,12 @@
+{
+  // Example local configuration only. Create no resource until approved.
+  "name": "labnexus-pilot-ingress",
+  "main": "worker.mjs",
+  "compatibility_date": "2025-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "vars": { "LABNEXUS_GATEWAY_ACTIVE": "false" }
+  // Configure LABNEXUS_PUBLIC_ORIGIN, LABNEXUS_UPSTREAM_ORIGIN
+  // and encrypted LABNEXUS_GATEWAY_SECRET in the approved Worker only.
+}

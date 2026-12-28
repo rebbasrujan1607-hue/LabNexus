@@ -9,6 +9,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import select, text
 
 from app.models import CloudStaffIdentity, StaffAccount, User
+from app.services.signed_gateway import verified_gateway_scope
 
 
 def schema_at_head(connection):
@@ -47,6 +48,14 @@ def _forwarding_header(name: str) -> bool:
 
 def trusted_cloud_transport(request, settings):
     """Validate the selected ingress boundary; never accept forwarded identity."""
+    if settings.cloud_signed_gateway_enabled:
+        # Only the authenticated ASGI gateway middleware can mint this marker.
+        # Browser headers, scheme assertions and actual peer IP are irrelevant.
+        return (settings.is_hosted_cloud and settings.cloud_hosted_enabled
+                and not settings.cloud_render_free_ingress and not settings.cloud_trusted_proxy_cidrs
+                and not settings.cloud_render_unverified_plan_diagnostic and not settings.cloud_connectivity_diagnostic
+                and verified_gateway_scope(request.scope) and request.scope["scheme"] == "https"
+                and request.headers.getlist("host") == [urlsplit(settings.app_public_base_url).netloc])
     try:
         peer = ip_address(request.client.host if request.client else "")
     except ValueError:

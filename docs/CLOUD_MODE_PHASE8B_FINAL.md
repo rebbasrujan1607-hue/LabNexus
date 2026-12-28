@@ -7,6 +7,8 @@ Do not run the Phase 8C commands or switch on hosted access without separate
 approval. No billing, resources, live database writes, deployment or Git writes
 were performed in this task.
 
+> **Subsequent ingress option:** [authenticated signed gateway](CLOUD_MODE_SIGNED_INGRESS.md). The historical direct Render Free blocker below is unchanged. The alternative requires a separately approved, verified parked Worker handshake before Phase 8C.
+
 ## 1. Status, decision and acceptance
 
 | Requirement | Evidence and disposition |

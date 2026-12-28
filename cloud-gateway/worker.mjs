@@ -9,7 +9,8 @@ const MAX_RESPONSE_FRAME = 4 + MAX_METADATA + MAX_RESPONSE_BODY + 28
 const DIAGNOSTICS = new Set([
   'upstream_status', 'upstream_marker', 'upstream_content_type', 'upstream_body',
   'response_authentication', 'response_frame', 'response_metadata', 'response_headers',
-  'response_cookie_policy', 'upstream_fetch',
+  'response_cookie_policy', 'request_signing', 'response_validation', 'upstream_fetch',
+  'upstream_network', 'upstream_dns', 'upstream_tls', 'upstream_connection', 'upstream_timeout',
 ])
 const METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PATCH', 'DELETE'])
 const SAFE = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -82,6 +83,19 @@ function validateConfig(env) {
       !UPSTREAM.test(env.LABNEXUS_UPSTREAM_ORIGIN || '') ||
       !/^[0-9a-f]{64}$/.test(env.LABNEXUS_GATEWAY_SECRET || '') ||
       env.LABNEXUS_GATEWAY_SECRET === '0'.repeat(64)) throw new Reject(503)
+}
+
+function fetchDiagnostic(error) {
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return 'upstream_timeout'
+  const code = error?.cause?.code
+  if (typeof code === 'string') {
+    if (['ENOTFOUND', 'EAI_AGAIN', 'ERR_DNS_FAILURE'].includes(code)) return 'upstream_dns'
+    if (code.startsWith('ERR_TLS') || code.startsWith('CERT_') || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE') return 'upstream_tls'
+    if (['ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) return 'upstream_connection'
+    if (code === 'ETIMEDOUT') return 'upstream_timeout'
+  }
+  if (error?.name === 'TypeError') return 'upstream_network'
+  return 'upstream_fetch'
 }
 
 function originalHeaders(request) {
@@ -249,15 +263,19 @@ export async function validatedResponse(upstream, method, env, requestMac) {
 
 export default {
   async fetch(request, env) {
+    let signed
+    try { signed = await signedRequest(request, env) }
+    catch (e) { return error(e instanceof Reject ? e.status : 502, e instanceof Reject ? null : 'request_signing') }
+    let upstream
     try {
-      const signed = await signedRequest(request, env)
       // HTTPS-only fixed origin, native TLS verification; never follow a redirect
       // nor send secrets/records to a destination chosen by the client.
-      const upstream = await fetch(signed, {redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(100000)})
-      return await validatedResponse(upstream, request.method, env, signed.headers.get('x-labnexus-ingress-mac'))
+      upstream = await fetch(signed, {redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(100000)})
     } catch (e) {
-      // Intentionally no console logs, exception details, URL or credentials.
-      return error(e instanceof Reject ? e.status : 502, e instanceof Reject ? null : 'upstream_fetch')
+      // Only an allowlisted category is returned; exception details stay private.
+      return error(502, fetchDiagnostic(e))
     }
+    try { return await validatedResponse(upstream, request.method, env, signed.headers.get('x-labnexus-ingress-mac')) }
+    catch { return error(502, 'response_validation') }
   },
 }

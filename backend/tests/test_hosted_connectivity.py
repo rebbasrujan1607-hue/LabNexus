@@ -273,3 +273,37 @@ def test_explicit_missing_ca_is_rejected_without_revealing_path(monkeypatch):
     assert hc._preflight(report, url, DB, ROLE)
     assert hc._driver_metadata(report, url) == "ca_bundle_unavailable"
     assert "secret-path-canary" not in hc.format_connectivity_report(report)
+
+
+def successful_report():
+    report = hc._empty_report()
+    report.update(dict.fromkeys(hc._DATABASE_PREREQUISITES, True))
+    report.update(stage="complete", failure="none")
+    return report
+
+
+@pytest.mark.parametrize("no_temp", [True, False])
+def test_database_acceptance_treats_temp_as_optional_hardening(no_temp):
+    report = successful_report()
+    report["no_temp"] = no_temp
+    assert hc.database_prerequisites_passed(report)
+    log = hc.format_connectivity_report(report)
+    assert f"no_temp={str(no_temp).lower()}" in log
+    assert "database_prerequisites_passed=true" in log
+
+
+@pytest.mark.parametrize("key", hc._DATABASE_PREREQUISITES)
+def test_database_acceptance_requires_all_mandatory_evidence(key):
+    report = successful_report()
+    report[key] = False
+    assert not hc.database_prerequisites_passed(report)
+    report["database_prerequisites_passed"] = True
+    assert "database_prerequisites_passed=false" in hc.format_connectivity_report(report)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"stage": "read_only_checks"}, {"failure": "worker_failure"},
+    {"deadline_exceeded": True}, {"checks_completed": "true"},
+])
+def test_database_acceptance_rejects_partial_or_invalid_worker_report(overrides):
+    assert not hc.database_prerequisites_passed(successful_report() | overrides)

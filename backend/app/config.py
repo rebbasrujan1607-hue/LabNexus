@@ -36,9 +36,9 @@ class Settings(BaseSettings):
     # Hosted activation is independent of the disposable integration profile.
     cloud_hosted_enabled: bool = False
     cloud_trusted_proxy_cidrs: str = ""
-    # Explicit topology attestation; never inferred from provider headers.
+    # Select the Render Free metadata profile, not a topology attestation.
     cloud_render_free_ingress: bool = False
-    # Temporary, explicit connectivity-only quarantine. Never confers ingress trust.
+    # Legacy-named explicit inactive quarantine; probe is independently optional.
     cloud_render_unverified_plan_diagnostic: bool = False
     cloud_connectivity_diagnostic: bool = False
     cloud_connectivity_expected_database: str = "labnexus"
@@ -226,24 +226,26 @@ class Settings(BaseSettings):
         # Emit only the fixed-schema report, before any subsequent validator can
         # abort startup. Never print Settings, the environment, or raw values.
         render_checks = None
-        diagnostic_only_candidate = False
+        quarantine_candidate = False
         if self.cloud_render_free_ingress:
             render_checks, metadata = self._render_free_environment_report()
             matches = all(render_checks.values())
-            diagnostic_only_candidate = self._unverified_render_diagnostic_allowed(render_checks, metadata)
+            quarantine_candidate = self._unverified_render_quarantine_allowed(render_checks, metadata)
             logging.getLogger("uvicorn.error").log(
-                logging.INFO if matches else logging.WARNING,
+                logging.WARNING,
                 "LabNexus Phase 8B.2 ingress: %s",
-                json.dumps({"matches": matches, "checks": render_checks, "metadata": metadata,
-                            "diagnostic_only_candidate": diagnostic_only_candidate},
+                json.dumps({"matches": False, "metadata_matches": all(status == "match" for status in metadata.values()),
+                            "profile_checks_match": matches,
+                            "active_ingress_verified": False, "checks": render_checks, "metadata": metadata,
+                            "inactive_quarantine_candidate": quarantine_candidate,
+                            "diagnostic_only_candidate": quarantine_candidate and self.cloud_connectivity_diagnostic},
                            sort_keys=True),
             )
         if self.cloud_render_unverified_plan_diagnostic and not (
-            self.cloud_render_free_ingress and self.cloud_connectivity_diagnostic
-            and self.is_hosted_cloud and not self.cloud_hosted_enabled
+            self.cloud_render_free_ingress and self.is_hosted_cloud and not self.cloud_hosted_enabled
             and not self.cloud_agent_enabled and not self.cloud_student_enabled
         ):
-            raise ValueError("Unverified Render plan diagnostic requires the explicitly inactive read-only connectivity profile.")
+            raise ValueError("Unverified Render plan quarantine requires the explicitly inactive hosted profile.")
         if self.app_env.lower() not in {"production", "prod"}:
             raise ValueError("APP_MODE=cloud requires APP_ENV=production.")
         if self.demo_mode or self.public_demo_enabled or self.preview_auth_enabled:
@@ -316,8 +318,13 @@ class Settings(BaseSettings):
                 pass
             else:
                 raise ValueError("Hosted Cloud Mode requires a DNS origin, not an IP address.")
-        if render_checks is not None and not all(render_checks.values()) and not diagnostic_only_candidate:
-            raise ValueError("Render Free ingress requires the explicitly confirmed Free web service and matching canonical Render HTTPS origin.")
+        # CPU count is resource metadata, not a verified plan identity or proof
+        # of absence of a private inbound route. No documented effective-instance
+        # attestation is available. Even a matching CPU cannot authorize ingress.
+        if self.cloud_render_free_ingress and self.cloud_hosted_enabled:
+            raise ValueError("Render Free active ingress requires authoritative effective-plan or topology verification; hosted activation is blocked.")
+        if render_checks is not None and not all(render_checks.values()) and not quarantine_candidate:
+            raise ValueError("Render Free ingress requires consistent provider metadata and matching canonical Render HTTPS origin.")
         if not self.cloud_rate_limit_secret or len(self.cloud_rate_limit_secret.get_secret_value()) < 32:
             raise ValueError("Cloud Mode requires an independently generated rate-limit secret of at least 32 characters.")
         if not self.ai_fallback_enabled:
@@ -334,7 +341,7 @@ class Settings(BaseSettings):
         return self.is_cloud_runtime and not self.cloud_isolated_test
 
     def _render_free_environment_report(self) -> tuple[dict[str, bool], dict[str, str]]:
-        """Evaluate the same ingress predicates for startup and request handling.
+        """Evaluate provider metadata and inactive profile consistency at startup.
 
         Render documents the six fields for all runtimes (including Docker).
         Only fixed labels and booleans may escape this function: arbitrary
@@ -419,35 +426,32 @@ class Settings(BaseSettings):
         checks.update({name: status == "match" for name, status in metadata.items()})
         return checks, metadata
 
-    def _unverified_render_diagnostic_allowed(
+    def _unverified_render_quarantine_allowed(
         self, checks: dict[str, bool], metadata: dict[str, str]
     ) -> bool:
-        """Permit only the outbound read-only probe for the observed discrepancy.
+        """Permit inactive quarantine, optionally with the outbound read-only probe.
 
-        This is not plan verification: the CPU predicate stays false, the
-        diagnostic quarantine predicate stays false, and no request is
-        granted trusted transport. A missing/malformed or recognized paid
-        allocation, or any other failed predicate, still rejects startup.
+        A positive unexpected numeric CPU allocation or corrected nominal CPU
+        metadata is admitted only for the inactive profile. Other mismatches,
+        missing/malformed metadata and recognized paid allocations still reject.
+        CPU metadata can never authorize active ingress, even if it matches.
         """
+        failed = {name for name, passed in checks.items() if not passed}
         return (
             self.cloud_render_unverified_plan_diagnostic
-            and self.cloud_connectivity_diagnostic
             and not self.cloud_hosted_enabled
             and not self.cloud_agent_enabled
             and not self.cloud_student_enabled
-            and metadata["RENDER_CPU_COUNT"] == "unexpected_numeric"
-            and {name for name, passed in checks.items() if not passed}
-            == {"RENDER_CPU_COUNT", "not_unverified_plan_diagnostic"}
+            and metadata["RENDER_CPU_COUNT"] in {"unexpected_numeric", "match"}
+            and failed in (
+                {"RENDER_CPU_COUNT", "not_unverified_plan_diagnostic"},
+                {"not_unverified_plan_diagnostic"},
+            )
         )
 
     @property
-    def render_free_environment_matches(self) -> bool:
-        """Deployment consistency check, not proof of per-request peer identity.
-
-        Trust the documented Free web service isolation only after an operator's
-        explicit topology confirmation. A plan or service-type change fails closed.
-        Never manufacture or override the provider's runtime environment values.
-        """
+    def render_free_metadata_matches(self) -> bool:
+        """Metadata consistency only; this is never active ingress attestation."""
         checks, _ = self._render_free_environment_report()
         return all(checks.values())
 

@@ -112,9 +112,11 @@ def test_render_metadata_valid_startup(render_environment, monkeypatch, caplog, 
         settings = render_settings()
         # A request-time check uses precisely the same predicates but does
         # not emit a second report.
-        assert settings.render_free_environment_matches
+        assert settings.render_free_metadata_matches
     report = ingress_record(caplog)
-    assert report["matches"] is True
+    assert report["matches"] is False
+    assert report["metadata_matches"] is True
+    assert report["active_ingress_verified"] is False
     assert all(report["checks"].values())
     assert set(report["metadata"]) == set(render_environment)
     assert set(report["metadata"].values()) == {"match"}
@@ -204,57 +206,53 @@ def make_request(headers=(), *, host=HOST, scheme="http", peer="192.0.2.10"):
                     "headers": [(b"host", host.encode())] + [(k.encode(), v.encode()) for k,v in headers]})
 
 
+@pytest.mark.parametrize("cpu", ["0.1", "0.10", "0.2", "0.5", "NaN"])
+def test_cpu_metadata_never_authorizes_active_render_startup(render_environment, monkeypatch, cpu):
+    monkeypatch.setenv("RENDER_CPU_COUNT", cpu)
+    with pytest.raises(ValueError, match="Render Free"):
+        render_settings(cloud_hosted_enabled=True)
+
+
 @pytest.mark.parametrize("headers", [
     [],
-    [("x-forwarded-proto", "http"), ("x-forwarded-for", "127.0.0.1")],
-    [("x-forwarded-host", "evil.invalid"), ("forwarded", "for=127.0.0.1;proto=http")],
+    [("x-forwarded-proto", "https"), ("x-forwarded-for", "127.0.0.1")],
+    [("x-forwarded-host", "evil.invalid"), ("forwarded", "for=127.0.0.1;proto=https")],
     [("x-forwarded-proto", "https"), ("x-forwarded-proto", "http"), ("x-rewrite-url", "/api/admin")],
     [("x-real-ip", "127.0.0.1"), ("x-original-url", "/api/admin")],
 ])
-def test_render_inference_ignores_and_strips_forwarded_assertions(render_environment, headers):
-    settings = render_settings(cloud_hosted_enabled=True)
+def test_render_rejects_even_corrupted_activation_with_matching_cpu(render_environment, headers):
+    settings = render_settings().model_copy(update={"cloud_hosted_enabled": True})
     req = make_request(headers)
-    assert trusted_cloud_transport(req, settings)
-    assert req.url.scheme == "https"
-    assert req.url.hostname == HOST
-    assert req.url.path == "/api/health"
-    assert req.client.host == "192.0.2.10"
-    assert req.scope["headers"] == [(b"host", HOST.encode())]
+    original = list(req.scope["headers"])
+    assert not trusted_cloud_transport(req, settings)
+    assert req.scope["scheme"] == "http"
+    assert req.scope["headers"] == original
 
 
-def test_render_ingress_fails_closed_on_plan_change_or_wrong_host(render_environment, monkeypatch):
-    settings = render_settings(cloud_hosted_enabled=True)
-    assert not trusted_cloud_transport(make_request(host="evil.invalid"), settings)
-    assert not trusted_cloud_transport(make_request([("host", HOST)]), settings)
-    assert not trusted_cloud_transport(make_request(scheme="https"), settings)
-    assert not trusted_cloud_transport(make_request(peer="not-an-ip"), settings)
-    monkeypatch.setenv("RENDER_CPU_COUNT", "0.5")
-    assert not trusted_cloud_transport(make_request([("x-forwarded-proto", "https")]), settings)
-
-
-def test_render_middleware_preserves_origin_and_auth_boundaries(render_environment, monkeypatch):
-    # Simulated edge only: never activate a hosted service or connect to a live DB.
+def test_render_middleware_denies_all_requests_even_with_stale_readiness(render_environment, monkeypatch):
+    # Configuration and startup checks are not the only security boundary.
     from app import main
-    from app.routes import dependencies, health
-    settings = render_settings(cloud_hosted_enabled=True)
+    settings = render_settings().model_copy(update={"cloud_hosted_enabled": True})
     monkeypatch.setattr(main, "get_settings", lambda: settings)
-    monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
-    monkeypatch.setattr(health, "get_settings", lambda: settings)
-    monkeypatch.setattr(health, "check_database_connection", lambda: True)
     monkeypatch.setattr(main.app.state, "hosted_cloud_ready", True, raising=False)
     client = TestClient(main.app, base_url=f"http://{HOST}", client=("192.0.2.10", 123))
-    spoof = {"X-Forwarded-Proto": "http", "X-Forwarded-For": "127.0.0.1",
-             "X-Forwarded-Host": "evil.invalid", "Forwarded": "proto=https"}
-    response = client.get("/api/health", headers=spoof)
-    assert response.status_code == 200
-    assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["strict-transport-security"] == "max-age=31536000"
-    assert client.get("/api/dashboard", headers=spoof).status_code == 401
-    assert client.get("/api/health", headers=spoof | {"Origin": "https://evil.invalid"}).status_code == 403
-    assert client.get("/api/health", headers=spoof | {"Host": "evil.invalid"}).status_code == 403
-    assert client.get("/api/health", headers=spoof | {"Sec-Fetch-Site": "cross-site"}).status_code == 403
-    assert client.post("/api/staff/session", headers=spoof, json={}).status_code == 403
-    assert client.post("/api/agent/report", headers=spoof, json={}).status_code == 403
+    spoof = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1",
+             "X-Forwarded-Host": HOST, "Forwarded": "proto=https"}
+    for method, path in (("GET", "/api/health"), ("GET", "/api/dashboard"),
+                         ("POST", "/api/staff/session"), ("POST", "/api/agent/report")):
+        assert client.request(method, path, headers=spoof).status_code == 403
+    for headers in (spoof | {"Host": "evil.invalid"}, spoof | {"Origin": "https://evil.invalid"}):
+        assert client.get("/api/health", headers=headers).status_code == 403
+
+
+def test_render_lifespan_rejects_corrupted_activation_before_database(render_environment, monkeypatch):
+    from app import main
+    settings = render_settings().model_copy(update={"cloud_hosted_enabled": True})
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "verify_cloud_database", lambda *_a, **_kw: pytest.fail("unexpected DB check"))
+    with pytest.raises(RuntimeError, match="active ingress is unverified"):
+        with TestClient(main.app):
+            pytest.fail("unexpected startup")
 
 
 def test_startup_diagnostic_is_opt_in_private_and_inactive(render_environment, monkeypatch, caplog):
@@ -295,23 +293,25 @@ def test_unverified_cpu_only_allows_explicit_outbound_diagnostic(render_environm
     settings = quarantined_settings()
     report = ingress_record(caplog)
     assert report["diagnostic_only_candidate"] is True
+    assert report["inactive_quarantine_candidate"] is True
+    assert report["active_ingress_verified"] is False
     assert report["matches"] is False
     assert report["metadata"]["RENDER_CPU_COUNT"] == "unexpected_numeric"
     assert {name for name, passed in report["checks"].items() if not passed} == {
         "RENDER_CPU_COUNT", "not_unverified_plan_diagnostic"}
-    assert not settings.render_free_environment_matches
+    assert not settings.render_free_metadata_matches
     assert not settings.cloud_hosted_enabled and not settings.cloud_agent_enabled and not settings.cloud_student_enabled
     assert not trusted_cloud_transport(make_request([("x-forwarded-proto", "https")]), settings)
     # Even a later metadata correction cannot confer trust on quarantine.
     monkeypatch.setenv("RENDER_CPU_COUNT", "0.1")
     corrupted = settings.model_copy(update={"cloud_hosted_enabled": True})
-    assert not corrupted.render_free_environment_matches
+    assert not corrupted.render_free_metadata_matches
     req = make_request([("x-forwarded-proto", "https")])
     assert not trusted_cloud_transport(req, corrupted)
     assert req.scope["scheme"] == "http"
 
 
-@pytest.mark.parametrize("value", [None, "", "NaN", "0", "0.5", "0.50", "1", "2", "4", "8", "16", "32", "0.1"])
+@pytest.mark.parametrize("value", [None, "", "NaN", "0", "0.5", "0.50", "1", "2", "4", "8", "16", "32"])
 def test_quarantine_rejects_other_cpu_classifications(render_environment, monkeypatch, caplog, value):
     if value is None:
         monkeypatch.delenv("RENDER_CPU_COUNT")
@@ -342,7 +342,6 @@ def test_quarantine_cannot_mask_other_metadata_failure(render_environment, monke
     {"cloud_hosted_enabled": True},
     {"cloud_agent_enabled": True},
     {"cloud_student_enabled": True},
-    {"cloud_connectivity_diagnostic": False},
     {"cloud_render_free_ingress": False},
     {"cloud_trusted_proxy_cidrs": "192.0.2.10/32"},
     {"cloud_isolated_test": True},
@@ -392,6 +391,31 @@ def test_quarantine_probe_once_and_never_routes_requests(render_environment, mon
                 assert "connected" not in response.text
     assert calls == [{"expected_database": "labnexus", "expected_role": "labnexus_runtime"}]
     assert "LabNexus Phase 8B connectivity: connected=true checks_completed=true" in caplog.text
+
+
+@pytest.mark.parametrize("cpu", ["0.2", "0.1"])
+def test_parked_quarantine_never_probes_or_accesses_db(render_environment, monkeypatch, caplog, cpu):
+    from app import main
+    monkeypatch.setenv("RENDER_CPU_COUNT", cpu)
+    settings = quarantined_settings(cloud_connectivity_diagnostic=False)
+    report = ingress_record(caplog)
+    assert report["inactive_quarantine_candidate"] and not report["diagnostic_only_candidate"]
+    assert not report["matches"] and not report["active_ingress_verified"]
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "initialize_database", lambda *_a, **_kw: pytest.fail("unexpected migration"))
+    monkeypatch.setattr(main, "verify_cloud_database", lambda *_a, **_kw: pytest.fail("unexpected DB connection"))
+    monkeypatch.setattr(main, "probe_cloud_connectivity", lambda *_a, **_kw: pytest.fail("unexpected probe"))
+    with TestClient(main.app, base_url=f"http://{HOST}") as client:
+        assert not main.app.state.hosted_cloud_ready
+        monkeypatch.setattr(main.app.state, "hosted_cloud_ready", True)
+        for method, path in (("GET", "/api/health"), ("GET", "/"), ("GET", "/api/dashboard"),
+                             ("POST", "/api/staff/session"), ("POST", "/api/agent/report"),
+                             ("POST", "/api/complaints")):
+            result = client.request(method, path, headers={"X-Forwarded-Proto": "https"})
+            assert result.status_code == 503
+            assert result.json()["error"]["code"] == "cloud_boundary"
+            assert result.headers["Cache-Control"] == "private, no-store"
+    assert "Phase 8B connectivity:" not in caplog.text
 
 
 def test_quarantine_lifespan_rejects_corrupted_activation(render_environment, monkeypatch):

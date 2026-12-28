@@ -1,5 +1,7 @@
 # LabNexus Cloud Mode — Phase 8B: security and connectivity
 
+**Current procedure:** [Phase 8B consolidated closeout and Phase 8C preparation](CLOUD_MODE_PHASE8B_FINAL.md). The historical instructions below are superseded; active Render ingress remains blocked and the inactive quarantine may now run without a diagnostic connection.
+
 **Target:** `cloud-mode-development`, deployed checkpoint
 `231584318df716a056e2423dd51d8061bcceaa24`. Source reconstructed from the
 accepted Phase 6.2 archive plus the intervening GitHub commit diff; critical

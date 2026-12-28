@@ -92,9 +92,29 @@ def _safe_report(data):
     return result
 
 
+# TEMP is optional hardening, not required by LabNexus, its migrations, or
+# Psycopg. Exact patch version is informational; require PostgreSQL 18.x.
+_DATABASE_PREREQUISITES = (
+    "configured_verify_full", "configured_channel_binding_required", "target_matches",
+    "driver_connected", "driver_tls", "connected", "verified_tls", "read_only",
+    "postgresql_18", "database_matches", "role_matches", "runtime_restricted",
+    "schema_ready", "database_empty", "no_migration_revision", "checks_completed",
+    "worker_finished",
+)
+
+
+def database_prerequisites_passed(report):
+    """Only full successful evidence qualifies; TEMP remains separately reported."""
+    return (all(report.get(key) is True for key in _DATABASE_PREREQUISITES)
+            and report.get("deadline_exceeded") is False
+            and report.get("failure") == "none" and report.get("stage") == "complete")
+
+
 def format_connectivity_report(report):
     """Never interpolate arbitrary data, even if a worker or callback misbehaves."""
-    return " ".join(f"{key}={str(value).lower()}" for key, value in _safe_report(report).items())
+    safe = _safe_report(report)
+    safe["database_prerequisites_passed"] = database_prerequisites_passed(safe)
+    return " ".join(f"{key}={str(value).lower()}" for key, value in safe.items())
 
 
 def _preflight(report, url, expected_database, expected_role):

@@ -55,9 +55,10 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
         if current.is_hosted_cloud:
             if current.cloud_render_unverified_plan_diagnostic and (
                 current.cloud_hosted_enabled or current.cloud_agent_enabled or current.cloud_student_enabled
-                or not current.cloud_connectivity_diagnostic
             ):
                 raise RuntimeError("Unverified Render plan diagnostic cannot activate hosted access.")
+            if current.cloud_hosted_enabled and current.cloud_render_free_ingress:
+                raise RuntimeError("Render Free active ingress is unverified; hosted activation is blocked.")
             if current.cloud_hosted_enabled:
                 try:
                     verify_cloud_database(database_engine)

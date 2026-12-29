@@ -16,24 +16,24 @@ const enc = new TextEncoder()
 const domain = enc.encode('LabNexus signed ingress v1\0')
 const unhex = val => Uint8Array.from(val.match(/../g), part => Number.parseInt(part,16))
 const join = (...parts) => new Uint8Array(parts.flatMap(p=>Array.from(p)))
-async function key(label, usage) {
-  const secret = await crypto.subtle.importKey('raw',unhex(ENV.LABNEXUS_GATEWAY_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign'])
+async function key(label, usage, secretHex=ENV.LABNEXUS_GATEWAY_SECRET) {
+  const secret = await crypto.subtle.importKey('raw',unhex(secretHex),{name:'HMAC',hash:'SHA-256'},false,['sign'])
   const data = await crypto.subtle.sign('HMAC',secret,join(domain,enc.encode(label)))
   return crypto.subtle.importKey('raw',data,'AES-GCM',false,[usage])
 }
-async function accepted(request,body='{}',status=200,headers={}) {
+async function accepted(request,body='{}',status=200,headers={},secretHex=ENV.LABNEXUS_GATEWAY_SECRET) {
   const meta=enc.encode(JSON.stringify({v:1,status,headers:Object.entries(headers).map(([k,v])=>[k.toLowerCase(),v])}))
   const length=new Uint8Array(4); new DataView(length.buffer).setUint32(0,meta.length)
   const plain=join(length,meta,typeof body==='string'?enc.encode(body):body||new Uint8Array())
   const iv=crypto.getRandomValues(new Uint8Array(12))
   const aad=join(domain,enc.encode('response\0'),unhex(request.headers.get('x-labnexus-ingress-mac')))
-  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},await key('response-aead','encrypt'),plain)
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},await key('response-aead','encrypt',secretHex),plain)
   return new Response(join(iv,new Uint8Array(ciphertext)),{status:200,headers:{'X-LabNexus-Ingress-Response':'v1','Content-Type':'application/octet-stream'}})
 }
-async function decode(signed) {
+async function decode(signed, secretHex=ENV.LABNEXUS_GATEWAY_SECRET) {
   const ciphertext = new Uint8Array(await signed.arrayBuffer())
   assert.ok(!new TextDecoder().decode(ciphertext).includes('__Host-labnexus_staff'))
-  const bytes = new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ciphertext.slice(0,12),additionalData:join(domain,enc.encode('request'))},await key('request-aead','decrypt'),ciphertext.slice(12)))
+  const bytes = new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ciphertext.slice(0,12),additionalData:join(domain,enc.encode('request'))},await key('request-aead','decrypt',secretHex),ciphertext.slice(12)))
   const len = new DataView(bytes.buffer).getUint32(0)
   return {meta:JSON.parse(new TextDecoder().decode(bytes.slice(4,4+len))), body:bytes.slice(4+len)}
 }
@@ -69,6 +69,18 @@ test('nonce generated per request, no client nonce or MAC injection', async () =
   const a=await signedRequest(req(),ENV), b=await signedRequest(req(),ENV)
   assert.notEqual(a.headers.get('x-labnexus-ingress-mac'),b.headers.get('x-labnexus-ingress-mac'))
   assert.notEqual((await decode(a)).meta.nonce,(await decode(b)).meta.nonce)
+})
+
+test('derived-key cache follows secret rotation and rejects the previous key', async () => {
+  const rotatedSecret=Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2,'0')).join('')
+  const rotatedEnv={...ENV,LABNEXUS_GATEWAY_SECRET:rotatedSecret}
+  const signed=await signedRequest(req(),rotatedEnv)
+  assert.equal((await decode(signed,rotatedSecret)).meta.active,true)
+  await assert.rejects(()=>decode(signed,ENV.LABNEXUS_GATEWAY_SECRET))
+  globalThis.fetch=async request=>accepted(request,'synthetic rotated response',200,{},rotatedSecret)
+  const response=await proxy(req(),rotatedEnv)
+  assert.equal(response.status,200)
+  assert.equal(await response.text(),'synthetic rotated response')
 })
 
 for(const [name, request, env, status] of [

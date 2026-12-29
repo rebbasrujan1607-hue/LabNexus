@@ -42,23 +42,40 @@ const concat = (...parts) => {
   for (const part of parts) { data.set(part, offset); offset += part.byteLength }
   return data
 }
-async function derived(master, label) {
-  const key = await crypto.subtle.importKey('raw', unhex(master), {name:'HMAC', hash:'SHA-256'}, false, ['sign'])
-  return new Uint8Array(await crypto.subtle.sign('HMAC', key, concat(DOMAIN, encoder.encode(label))))
+let keyCache = null
+async function protocolKeys(master) {
+  if (keyCache?.master === master) return keyCache.promise
+  const entry = {master, promise: null}
+  entry.promise = (async () => {
+    const root = await crypto.subtle.importKey('raw', unhex(master), {name:'HMAC', hash:'SHA-256'}, false, ['sign'])
+    const derive = label => crypto.subtle.sign('HMAC', root, concat(DOMAIN, encoder.encode(label)))
+    const [requestAead, requestMac, responseAead] = await Promise.all([
+      derive('request-aead'), derive('request-mac'), derive('response-aead'),
+    ])
+    const [requestAeadKey, requestMacKey, responseAeadKey] = await Promise.all([
+      crypto.subtle.importKey('raw', requestAead, 'AES-GCM', false, ['encrypt']),
+      crypto.subtle.importKey('raw', requestMac, {name:'HMAC', hash:'SHA-256'}, false, ['sign']),
+      crypto.subtle.importKey('raw', responseAead, 'AES-GCM', false, ['decrypt']),
+    ])
+    return {requestAeadKey, requestMacKey, responseAeadKey}
+  })()
+  keyCache = entry
+  try { return await entry.promise }
+  catch (error) {
+    if (keyCache === entry) keyCache = null
+    throw error
+  }
 }
-async function aeadKey(master, label, usage) {
-  return crypto.subtle.importKey('raw', await derived(master, label), 'AES-GCM', false, [usage])
-}
-async function encrypt(master, label, aad, plaintext) {
+async function encrypt(master, aad, plaintext) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const key = await aeadKey(master, label, 'encrypt')
-  return concat(iv, new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},key,plaintext)))
+  const {requestAeadKey} = await protocolKeys(master)
+  return concat(iv, new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},requestAeadKey,plaintext)))
 }
-async function decrypt(master, label, aad, ciphertext) {
+async function decrypt(master, aad, ciphertext) {
   if (ciphertext.byteLength < 28) throw new Reject(502)
-  const key = await aeadKey(master, label, 'decrypt')
+  const {responseAeadKey} = await protocolKeys(master)
   return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ciphertext.slice(0,12),additionalData:aad,tagLength:128},
-    key,ciphertext.slice(12)))
+    responseAeadKey,ciphertext.slice(12)))
 }
 const PRIVATE_HEADERS = {
   'Cache-Control': 'private, no-store', 'Pragma': 'no-cache',
@@ -203,12 +220,11 @@ export async function signedRequest(request, env) {
   })
   // Separate derived keys for request confidentiality, MAC and response
   // confidentiality. The proxy-facing wire payload contains no raw credentials.
-  const sealed = await stage('request_encryption', () => encrypt(env.LABNEXUS_GATEWAY_SECRET, 'request-aead',
+  const sealed = await stage('request_encryption', () => encrypt(env.LABNEXUS_GATEWAY_SECRET,
     concat(DOMAIN,encoder.encode('request')), frame))
   const mac = await stage('request_mac', async () => {
-    const key = await crypto.subtle.importKey('raw', await derived(env.LABNEXUS_GATEWAY_SECRET,'request-mac'),
-      {name:'HMAC',hash:'SHA-256'},false,['sign'])
-    return hex(new Uint8Array(await crypto.subtle.sign('HMAC',key,concat(DOMAIN,sealed))))
+    const {requestMacKey} = await protocolKeys(env.LABNEXUS_GATEWAY_SECRET)
+    return hex(new Uint8Array(await crypto.subtle.sign('HMAC',requestMacKey,concat(DOMAIN,sealed))))
   })
   // All client headers, including Host, Cookie, Authorization, forwarded,
   // Cloudflare and ingress headers, are absent from the outer request.
@@ -256,7 +272,7 @@ export async function validatedResponse(upstream, method, env, requestMac) {
   catch { return error(502, 'upstream_body') }
   let plain
   try {
-    plain = await decrypt(env.LABNEXUS_GATEWAY_SECRET,'response-aead',
+    plain = await decrypt(env.LABNEXUS_GATEWAY_SECRET,
       concat(DOMAIN,encoder.encode('response\0'),unhex(requestMac)),ciphertext)
   } catch { return error(502, 'response_authentication') }
   if (plain.byteLength<4) return error(502, 'response_frame')

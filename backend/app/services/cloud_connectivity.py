@@ -64,6 +64,13 @@ CONNECTIVITY_FLAGS = (
 )
 
 
+def runtime_role_checks(connection, *, expected_database, expected_role):
+    """Read-only target, role and schema checks shared with pilot startup."""
+    return connection.execute(_ROLE_CHECKS, {
+        "expected_role": expected_role, "expected_database": expected_database,
+    }).mappings().one()
+
+
 def probe_cloud_connectivity(engine, *, expected_database: str, expected_role: str,
                              on_progress=None, on_failure=None) -> dict[str, bool]:
     """Run the existing read-only checks; optional callbacks are internal diagnostics."""
@@ -94,8 +101,8 @@ def probe_cloud_connectivity(engine, *, expected_database: str, expected_role: s
             version = int(connection.scalar(text("SELECT current_setting('server_version_num')")))
             result["postgresql_18"] = 180000 <= version < 190000
             result["postgresql_18_7"] = version == 180007
-            row = connection.execute(_ROLE_CHECKS, {"expected_role": expected_role,
-                                                  "expected_database": expected_database}).mappings().one()
+            row = runtime_role_checks(connection, expected_database=expected_database,
+                                      expected_role=expected_role)
             for key in ("database_matches", "role_matches", "runtime_restricted", "schema_ready", "no_temp"):
                 result[key] = row[key] is True
             result["database_empty"] = connection.scalar(_EMPTY_DATABASE) is True

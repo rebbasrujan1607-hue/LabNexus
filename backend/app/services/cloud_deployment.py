@@ -8,8 +8,10 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import select, text
 
+from app.config import PILOT_HOST
 from app.models import CloudStaffIdentity, StaffAccount, User
-from app.services.signed_gateway import verified_gateway_scope
+from app.services.cloud_connectivity import runtime_role_checks
+from app.services.signed_gateway import GATEWAY_PATH, verified_gateway_scope
 
 
 def schema_at_head(connection):
@@ -19,7 +21,7 @@ def schema_at_head(connection):
     return set(MigrationContext.configure(connection).get_current_heads()) == expected
 
 
-def verify_cloud_database(engine, *, require_admin=True):
+def verify_cloud_database(engine, *, require_admin=True, direct_pilot=False):
     """Read-only preflight: verified TLS, exact revision, active real admin."""
     if engine.dialect.name != "postgresql" or engine.url.query.get("sslmode") != "verify-full":
         raise RuntimeError("Verified PostgreSQL transport is required.")
@@ -28,6 +30,14 @@ def verify_cloud_database(engine, *, require_admin=True):
         # This remains valid when the provider terminates TLS at its pooler.
         if not connection.connection.driver_connection.pgconn.ssl_in_use:
             raise RuntimeError("Encrypted PostgreSQL transport is required.")
+        if direct_pilot:
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            checks = runtime_role_checks(connection, expected_database="labnexus",
+                                         expected_role="labnexus_runtime")
+            if not all(checks[k] is True for k in (
+                "database_matches", "role_matches", "runtime_restricted", "schema_ready"
+            )):
+                raise RuntimeError("Pilot database identity or privileges are unsafe.")
         if not schema_at_head(connection):
             raise RuntimeError("Cloud database migrations are not current.")
         if require_admin:
@@ -48,6 +58,26 @@ def _forwarding_header(name: str) -> bool:
 
 def trusted_cloud_transport(request, settings):
     """Validate the selected ingress boundary; never accept forwarded identity."""
+    if settings.cloud_render_direct_pilot:
+        # Render terminates TLS and redirects HTTP at the managed edge. Never
+        # recover identity, scheme or routing from a client-supplied assertion.
+        if (not settings.direct_pilot_matches() or not settings.pilot_window_open()
+                or request.headers.getlist("host") != [PILOT_HOST]
+                or request.scope["path"].rstrip("/") == GATEWAY_PATH
+                or any(k.startswith("x-labnexus-ingress-") for k in request.headers)):
+            return False
+        for key in ("origin", "cookie", "authorization", "x-csrf-token", "sec-fetch-site",
+                    "x-labnexus-student-access", "content-type", "content-length"):
+            if len(request.headers.getlist(key)) > 1:
+                return False
+        # Starlette binds Request.headers to this list. Strip before dispatch.
+        headers = request.scope["headers"]
+        headers[:] = [(k, v) for k, v in headers
+                      if not _forwarding_header(k.decode("latin-1").lower())
+                      and not k.lower().startswith((b"cf-", b"true-client-", b"x-auth-request-",
+                                                   b"x-demo-", b"x-user-", b"x-remote-"))]
+        request.scope["scheme"] = "https"
+        return True
     if settings.cloud_signed_gateway_enabled:
         # Only the authenticated ASGI gateway middleware can mint this marker.
         # Browser headers, scheme assertions and actual peer IP are irrelevant.

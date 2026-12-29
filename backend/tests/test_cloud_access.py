@@ -320,3 +320,71 @@ def test_write_role_matrix(role):
     for method,path,body,allowed in cases:
         response = c.request(method,path,json=body)
         assert response.status_code == (404 if role in allowed else 403), (role,path,response.text)
+
+
+@pytest.fixture
+def direct_origin(records, monkeypatch):
+    # Retain the isolated PostgreSQL engine. Simulate the external URL and
+    # deployment boundary only after the disposable fixtures have been created.
+    from test_render_direct import META, PILOT_ORIGIN, pilot
+    for name, value in META.items():
+        monkeypatch.setenv(name, value)
+    current = get_settings()
+    profile = pilot()
+    for key in ("cloud_isolated_test", "cloud_hosted_enabled", "cloud_render_direct_pilot",
+                "cloud_pilot_until", "app_public_base_url", "cors_origins"):
+        monkeypatch.setattr(current, key, getattr(profile, key))
+    monkeypatch.setattr(app.state, "hosted_cloud_ready", True, raising=False)
+    return PILOT_ORIGIN
+
+
+def test_direct_render_pilot_with_disposable_sessions(records, direct_origin):
+    c = TestClient(app, base_url=direct_origin)
+    c.headers.update({"Origin": direct_origin, "X-Forwarded-For": "127.0.0.1",
+                      "X-Demo-Actor-Id": "1", "X-User-Role": "admin"})
+    assert c.get("/api/dashboard").status_code == 401
+    result = c.post("/api/staff/session", json={"username": "test-faculty", "password": PASSWORD})
+    assert result.status_code == 200
+    assert all(s in result.headers["set-cookie"] for s in ("HttpOnly", "Secure", "SameSite=strict"))
+    assert c.get("/api/dashboard").status_code == 200
+    assert c.get("/api/computers/" + str(records["pcs"][1])).status_code in (403, 404)
+    assert c.delete("/api/staff/session").status_code == 403
+    assert c.delete("/api/staff/session", headers={"X-CSRF-Token": result.json()["csrf_token"]}).status_code == 200
+
+
+def test_direct_agent_lifecycle(records, direct_origin, monkeypatch):
+    from contextlib import closing
+    from uuid import uuid4
+    import test_cloud_agent as agent
+
+    monkeypatch.setattr(get_settings(), "cloud_agent_enabled", True)
+    monkeypatch.setattr(agent, "ORIGIN", direct_origin)
+    # Synthetic ASGI clients only. Avoid a second lifespan on the isolated DB.
+    monkeypatch.setattr(agent, "client", lambda: closing(TestClient(app, base_url=direct_origin)))
+    staff = TestClient(app, base_url=direct_origin)
+    staff.headers.update({"Origin": direct_origin})
+    login = staff.post("/api/staff/session", json={"username": "test-assistant", "password": PASSWORD})
+    assert login.status_code == 200
+    staff.headers.update({"X-CSRF-Token": login.json()["csrf_token"]})
+    values = agent.package(staff.post("/api/monitoring/devices", json={
+        "lab_id": records["labs"][0], "pc_code": "SYN-" + uuid4().hex[:8],
+        "display_name": "Synthetic direct pilot", "operating_system": "Linux",
+    }))
+    pc = values["expected_computer_id"]
+    token = agent.enroll(values)
+    with agent.client() as device:
+        assert device.post("/api/agent/enroll", json={
+            "enrollment_token": values["enrollment_token"]
+        }).status_code == 401
+    assert agent.heartbeat(token).status_code == 200
+    data = agent.report()
+    initial = agent.post("diagnostics", token, data)
+    assert initial.status_code == 200
+    assert agent.post("diagnostics", token, data).json()["received_at"] == initial.json()["received_at"]
+    data["diagnostics"][0]["result"] = "passed"
+    assert agent.post("diagnostics", token, data).status_code == 409
+    rows = staff.get("/api/monitoring/status").json()["items"]
+    device = next(row for row in rows if row["computer_id"] == pc)
+    assert device["connection_status"] == "connected" and len(device["diagnostics"]) == 2
+    assert staff.post(f"/api/monitoring/devices/{pc}/revoke", json={"confirm": True}).status_code == 200
+    assert agent.heartbeat(token).status_code == 401

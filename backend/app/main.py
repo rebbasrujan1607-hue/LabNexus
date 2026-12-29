@@ -60,7 +60,15 @@ def make_lifespan(database_engine: Engine, *, demo_mode: bool):
                 raise RuntimeError("Unverified Render plan diagnostic cannot activate hosted access.")
             if current.cloud_hosted_enabled and current.cloud_render_free_ingress:
                 raise RuntimeError("Render Free active ingress is unverified; hosted activation is blocked.")
-            if current.cloud_hosted_enabled:
+            if current.cloud_render_direct_pilot:
+                if not current.direct_pilot_matches():
+                    raise RuntimeError("Invalid direct pilot deployment.")
+                try:
+                    verify_cloud_database(database_engine, direct_pilot=True)
+                except Exception:
+                    raise RuntimeError("Pilot database readiness failed.") from None
+                _app.state.hosted_cloud_ready = current.pilot_window_open()
+            elif current.cloud_hosted_enabled:
                 try:
                     verify_cloud_database(database_engine)
                 except Exception:
@@ -206,7 +214,7 @@ async def protect_cloud_boundary(request: Request, call_next):
         request.state.cloud_transport_verified = True
     origins = request.headers.getlist("origin")
     unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
-    path = request.url.path
+    path = request.scope["path"]
     agent = path.startswith("/api/agent/")
     agent_paths = {"/api/agent/enroll", "/api/agent/heartbeat", "/api/agent/diagnostics", "/api/agent/report",
                    "/api/agent/icons/check", "/api/agent/icons"}
@@ -215,6 +223,7 @@ async def protect_cloud_boundary(request: Request, call_next):
     body_limit = {"/api/agent/report": 1024 * 1024, "/api/agent/diagnostics": 1024 * 1024, "/api/agent/icons": 720000}.get(path, 65536)
     if current.is_hosted_cloud and (
         not current.cloud_hosted_enabled or current.cloud_render_unverified_plan_diagnostic
+        or (current.cloud_render_direct_pilot and not current.pilot_window_open())
         or not getattr(request.app.state, "hosted_cloud_ready", False)
     ):
         response = rejected(503, "Hosted Cloud Mode is inactive.")

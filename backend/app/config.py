@@ -4,6 +4,7 @@ from functools import lru_cache
 from decimal import Decimal
 import json
 import logging
+import time
 import re
 from ipaddress import ip_address, ip_network, AddressValueError
 import os
@@ -15,6 +16,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+PILOT_HOST = "labnexus-cloud-pilot.onrender.com"
+PILOT_ORIGIN = f"https://{PILOT_HOST}"
 RuntimeMode = Literal["local", "cloud", "demo"]
 
 
@@ -36,6 +39,9 @@ class Settings(BaseSettings):
     # Hosted activation is independent of the disposable integration profile.
     cloud_hosted_enabled: bool = False
     cloud_trusted_proxy_cidrs: str = ""
+    # Operator confirms Free service isolation before opening a bounded window.
+    cloud_render_direct_pilot: bool = False
+    cloud_pilot_until: int = Field(default=0, ge=0)
     # Authenticated HTTPS gateway is an independent hosted ingress profile.
     cloud_signed_gateway_enabled: bool = False
     cloud_signed_gateway_upstream: str = ""
@@ -135,6 +141,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_runtime_profile(self):
+        if self.cloud_pilot_until and not self.cloud_render_direct_pilot:
+            raise ValueError("A pilot deadline requires the direct Render profile.")
+        if self.cloud_render_direct_pilot and not self.direct_pilot_matches():
+            raise ValueError("Direct pilot requires exclusive production ingress on the canonical Render service.")
         if self.app_mode is None:
             self.app_mode = "demo" if self.public_demo_enabled or self.preview_auth_enabled else "local"
         if self.app_mode != "cloud" and (self.cloud_hosted_enabled or self.cloud_trusted_proxy_cidrs or self.cloud_isolated_test
@@ -228,6 +238,12 @@ class Settings(BaseSettings):
 
     def _validate_cloud(self) -> None:
         """Require explicit, disjoint isolated and hosted Cloud Mode profiles."""
+        if self.cloud_render_direct_pilot:
+            if self.cloud_hosted_enabled:
+                if not self.pilot_window_open():
+                    raise ValueError("Set an absolute pilot deadline within the next two hours.")
+            elif self.cloud_pilot_until:
+                raise ValueError("Clear the pilot deadline when disabling hosted access.")
         # Emit only the fixed-schema report, before any subsequent validator can
         # abort startup. Never print Settings, the environment, or raw values.
         render_checks = None
@@ -323,7 +339,20 @@ class Settings(BaseSettings):
                     raise ValueError("Hosted PostgreSQL cannot target local or private addresses.")
             if "-pooler." in database.hostname:
                 raise ValueError("Phase 7 uses direct PostgreSQL connections; pooled endpoints require separate validation.")
-            if self.cloud_hosted_enabled and not self.cloud_render_free_ingress and not self.cloud_signed_gateway_enabled and not self.trusted_cloud_proxies:
+            if self.cloud_render_direct_pilot and (
+                any(os.getenv(k) for k in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGPORT", "PGOPTIONS"))
+                or database.port not in (None, 5432)
+                or database.username != "labnexus_runtime" or database.path != "/labnexus"
+                or not database.hostname.startswith("ep-falling-hill-brrpx5ui.")
+                or not database.hostname.endswith(".neon.tech")
+                or params.get("channel_binding") != ["require"]
+                or params.get("sslrootcert") != ["system"]
+                or set(params) - {"sslmode", "sslrootcert", "channel_binding"}
+            ):
+                raise ValueError("Direct pilot requires the restricted Neon runtime target and channel binding.")
+            if (self.cloud_hosted_enabled and not self.cloud_render_free_ingress
+                    and not self.cloud_render_direct_pilot and not self.cloud_signed_gateway_enabled
+                    and not self.trusted_cloud_proxies):
                 raise ValueError("Hosted activation requires a verified trusted ingress profile.")
             if self.cloud_trusted_proxy_cidrs:
                 _ = self.trusted_cloud_proxies
@@ -362,6 +391,25 @@ class Settings(BaseSettings):
     @property
     def is_hosted_cloud(self) -> bool:
         return self.is_cloud_runtime and not self.cloud_isolated_test
+
+    def direct_pilot_matches(self) -> bool:
+        # Deployment consistency checks only. Free tier and absence of alternate
+        # inbound routes must be confirmed in the control plane before opt-in.
+        return (
+            self.cloud_render_direct_pilot and self.is_hosted_cloud
+            and self.app_env == "production" and not self.demo_mode
+            and not self.cloud_signed_gateway_enabled and not self.cloud_render_free_ingress
+            and not self.cloud_connectivity_diagnostic and not self.cloud_render_unverified_plan_diagnostic
+            and not self.cloud_trusted_proxy_cidrs
+            and self.app_public_base_url == PILOT_ORIGIN and self.cors_origins == PILOT_ORIGIN
+            and os.getenv("RENDER") == "true" and os.getenv("RENDER_SERVICE_TYPE") == "web"
+            and os.getenv("IS_PULL_REQUEST") == "false"
+            and os.getenv("RENDER_EXTERNAL_HOSTNAME") == PILOT_HOST
+            and os.getenv("RENDER_EXTERNAL_URL") == PILOT_ORIGIN
+        )
+
+    def pilot_window_open(self) -> bool:
+        return self.cloud_hosted_enabled and 0 < self.cloud_pilot_until - time.time() <= 7200
 
     def _render_free_environment_report(self) -> tuple[dict[str, bool], dict[str, str]]:
         """Evaluate provider metadata and inactive profile consistency at startup.

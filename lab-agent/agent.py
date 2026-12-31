@@ -182,6 +182,10 @@ def collect_application_icons(advanced, enabled, client, system):
             from application_icons import attach_icons
             stats = {}
             blobs = attach_icons(advanced["software"], advanced["activity"], system, stats=stats)
+            if system == "Windows":
+                logger.info("Icon sources unresolved=%d ambiguous=%d conflicts=%d unsupported=%d extraction_failures=%d",
+                            stats.get("unresolved", 0), stats.get("ambiguous", 0), stats.get("conflicts", 0),
+                            stats.get("unsupported", 0), stats.get("extraction_failures", 0))
             state = "upload_failed"
             confirmed = client.sync_icons(blobs)
             for item in advanced["software"] + advanced["activity"]:
@@ -205,6 +209,41 @@ def collect_application_icons(advanced, enabled, client, system):
         }
 
 
+def _local_control(config_path, action):
+    """Ask only the lock holder in this installation to exit. Never signal a PID."""
+    if _acquire_instance_lock(config_path):
+        print("Agent stopped.")
+        return 0
+    if action == "status":
+        print("Agent lock held.")
+        return 3
+    request = Path(config_path).resolve().parent / ".stop-request"
+    try:
+        with request.open("xb"):
+            pass
+    except FileExistsError:
+        pass
+    for _ in range(180):
+        time.sleep(0.5)
+        if _acquire_instance_lock(config_path):
+            request.unlink(missing_ok=True)
+            print("Agent stopped.")
+            return 0
+    print("Stop not confirmed. Leave the installation in place.")
+    return 1
+
+
+def _wait_for_stop(request, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        if request.exists():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 1))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Read-only LabNexus PC monitoring agent")
     parser.add_argument("--config", default="config.json")
@@ -212,7 +251,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--configure-extended-monitoring", action="store_true")
     parser.add_argument("--configure-application-icons", action="store_true")
+    parser.add_argument("--local-control", choices=["status", "stop"])
     args = parser.parse_args()
+    if args.local_control:
+        raise SystemExit(_local_control(args.config, args.local_control))
     if args.configure_application_icons:
         try:
             configure_application_icons(args.config)
@@ -234,6 +276,9 @@ def main():
     if not args.dry_run and not _acquire_instance_lock(args.config):
         logger.info("An agent is already running for this device configuration; no duplicate was started.")
         return
+    request = Path(args.config).resolve().parent / ".stop-request"
+    if config.runtime_mode == "local" and not args.dry_run:
+        request.unlink(missing_ok=True)
     failures = 0
     while True:
         failure = None
@@ -281,7 +326,12 @@ def main():
             time.sleep(cloud_retry_delay(failures, config.check_interval_seconds, failure))
         else:
             delay = retry_delay(failures, config.check_interval_seconds) if failures else config.check_interval_seconds
-            time.sleep(delay + random.uniform(0, min(1.0, delay / 20)))
+            wait = delay + random.uniform(0, min(1.0, delay / 20))
+            if config.runtime_mode == "local":
+                if _wait_for_stop(request, wait):
+                    return
+            else:
+                time.sleep(wait)
 
 
 if __name__ == "__main__":

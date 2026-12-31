@@ -33,7 +33,7 @@ foreach ($File in @($Path, (Split-Path -Parent $Path))) {
 exit 0
 """
         try:
-            checked = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            checked = subprocess.run([str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script],
                 env={**os.environ, "LABNEXUS_PRIVATE_CONFIG_PATH": str(path.resolve())},
                 capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.TimeoutExpired):

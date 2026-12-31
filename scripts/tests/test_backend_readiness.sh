@@ -195,7 +195,7 @@ sample() { printf 'sample pid=%s\n' "$1" > "$5"; }
 ln_capture_backend_stack || fail "stack sample helper did not save a sample from the test sampler"
 stack_file="$(ln_logfile backend).startup-stack-987654.txt"
 [ -f "$stack_file" ] || fail "backend stack sample file was not created"
-[ "$(stat -f '%Lp' "$stack_file" 2>/dev/null || stat -c '%a' "$stack_file")" = 600 ] || fail "backend stack sample permissions are not private"
+[ "$(ln_file_stat %Lp "$stack_file")" = 600 ] || fail "backend stack sample permissions are not private"
 rm -f "$stack_file"
 pass "backend stack sample is captured to a private log file before rollback"
 

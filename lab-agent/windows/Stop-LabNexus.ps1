@@ -1,9 +1,5 @@
 $App = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ErrorActionPreference = 'Stop'
-. (Join-Path $App 'Find-LabNexusProcess.ps1')
-$Processes = @(Find-LabNexusProcess $App)
-foreach ($Process in $Processes) {
-  $Current = Find-LabNexusProcess $App | Where-Object { $_.ProcessId -eq $Process.ProcessId }
-  if ($Current) { Stop-Process -Id $Process.ProcessId -Confirm:$true }
-}
-if (-not $Processes) { Write-Host 'LabNexus agent is not running.' }
+$Python = Join-Path $App '.venv\Scripts\python.exe'
+& $Python (Join-Path $App 'agent.py') --config (Join-Path $App 'config.json') --local-control stop
+if ($LASTEXITCODE -ne 0) { throw 'Could not confirm agent shutdown. Leave the installation in place.' }

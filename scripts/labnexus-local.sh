@@ -51,6 +51,18 @@ ln_capture_secret_environment() {
   unset MONITORING_OPERATOR_TOKEN LABNEXUS_AGENT_TOKEN AI_API_KEY OPENAI_API_KEY GROQ_API_KEY PREVIEW_AUTH_USERNAME PREVIEW_AUTH_PASSWORD
 }
 
+# GNU stat -f can emit filesystem data even when it fails. Select the
+# platform format first so owner and mode comparisons receive one value.
+ln_file_stat() {
+  if [ "$(uname -s)" = Darwin ]; then
+    stat -f "$1" "$2" 2>/dev/null
+  elif [ "$1" = '%Lp' ]; then
+    stat -c '%a' "$2" 2>/dev/null
+  else
+    stat -c '%u' "$2" 2>/dev/null
+  fi
+}
+
 ln_init_paths() {
   local root_key
   root_key="$(printf '%s' "$LN_ROOT" | cksum | awk '{print $1}')"
@@ -148,8 +160,8 @@ ln_load_network_configuration() {
   elif [ -L "$network_file" ]; then
     fallback_reason="the saved network profile file is a symbolic link"
   else
-    mode="$(stat -f '%Lp' "$network_file" 2>/dev/null || stat -c '%a' "$network_file" 2>/dev/null || true)"
-    owner="$(stat -f '%u' "$network_file" 2>/dev/null || stat -c '%u' "$network_file" 2>/dev/null || true)"
+    mode="$(ln_file_stat %Lp "$network_file")"
+    owner="$(ln_file_stat %u "$network_file")"
     if [ -n "$owner" ] && [ "$owner" != "$(id -u)" ]; then
       fallback_reason="the network profile file is owned by another user"
     elif [ "$mode" != "600" ] && ! chmod 600 "$network_file"; then
@@ -198,7 +210,7 @@ ln_load_network_configuration() {
     ln_fallback_local_only "the trusted CA, stable hostname certificate, or current DHCP-address certificate could not be verified"
     return 0
   fi
-  mode="$(stat -f '%Lp' "$server_key" 2>/dev/null || stat -c '%a' "$server_key" 2>/dev/null || true)"
+  mode="$(ln_file_stat %Lp "$server_key")"
   if [ "$mode" != "600" ] && ! chmod 600 "$server_key"; then ln_fallback_local_only "the TLS private-key permissions could not be secured"; return 0; fi
   if [ "${1:-}" = "refresh" ]; then rm -f "$network_file.invalidated" "$approval_file.invalidated"; fi
   LN_BACKEND_BIND="$LN_LAN_ADDRESS"
@@ -312,8 +324,8 @@ ln_secret_file_check() {
     return 1
   }
   local owner mode
-  owner="$(stat -f '%u' "$LN_SECRET_FILE" 2>/dev/null || stat -c '%u' "$LN_SECRET_FILE" 2>/dev/null || true)"
-  mode="$(stat -f '%Lp' "$LN_SECRET_FILE" 2>/dev/null || stat -c '%a' "$LN_SECRET_FILE" 2>/dev/null || true)"
+  owner="$(ln_file_stat %u "$LN_SECRET_FILE")"
+  mode="$(ln_file_stat %Lp "$LN_SECRET_FILE")"
   [ -z "$owner" ] || [ "$owner" = "$(id -u)" ] || { ln_error "Local credential file is not owned by the current user."; return 1; }
   if [ "$mode" != "600" ]; then
     chmod 600 "$LN_SECRET_FILE" || { ln_error "Could not restrict local credential file permissions."; return 1; }
@@ -345,8 +357,8 @@ PY
 ln_read_dotenv_operator_token() {
   local env_file="$LN_ROOT/.env" mode owner
   [ -f "$env_file" ] && [ ! -L "$env_file" ] || return 0
-  mode="$(stat -f '%Lp' "$env_file" 2>/dev/null || stat -c '%a' "$env_file" 2>/dev/null || true)"
-  owner="$(stat -f '%u' "$env_file" 2>/dev/null || stat -c '%u' "$env_file" 2>/dev/null || true)"
+  mode="$(ln_file_stat %Lp "$env_file")"
+  owner="$(ln_file_stat %u "$env_file")"
   if { [ "$mode" != "600" ] && [ "$mode" != "400" ]; } || { [ -n "$owner" ] && [ "$owner" != "$(id -u)" ]; }; then
     ln_note "Ignoring operator credentials in .env because its permissions are not owner-only; secure the file or enter the token when prompted."
     return 0
@@ -356,8 +368,8 @@ ln_read_dotenv_operator_token() {
 
 ln_read_config_agent_token() {
   local config_file="$LN_ROOT/lab-agent/config.json" mode owner
-  mode="$(stat -f '%Lp' "$config_file" 2>/dev/null || stat -c '%a' "$config_file" 2>/dev/null || true)"
-  owner="$(stat -f '%u' "$config_file" 2>/dev/null || stat -c '%u' "$config_file" 2>/dev/null || true)"
+  mode="$(ln_file_stat %Lp "$config_file")"
+  owner="$(ln_file_stat %u "$config_file")"
   if { [ "$mode" != "600" ] && [ "$mode" != "400" ]; } || { [ -n "$owner" ] && [ "$owner" != "$(id -u)" ]; }; then
     "$LN_AGENT_PY" - "$config_file" <<'PY' >/dev/null 2>&1
 import json, sys

@@ -42,23 +42,52 @@ def build_agent_setup_package(*, pc_code: str, display_name: str, operating_syst
         archive.writestr("config.json", json.dumps(config, indent=2) + "\n")
         if not cloud:
             archive.write(ca_certificate_path, "labnexus-ca.pem")
-        instructions = _instructions(pc_code, display_name, operating_system, server_url)
         if cloud:
-            instructions += "\nCloud Mode: public HTTPS certificate verification is mandatory. No LAN CA or LAN endpoint updater is included. This isolated-only package expires in 15 minutes. Stop the old agent before reinstalling a rotated package. Hosted activation is not approved. For a disposable loopback test with a private test CA, follow docs/CLOUD_MODE_PHASE5.md; never disable certificate verification.\n"
-        archive.writestr("README-INSTALL.txt", instructions)
-        _write_script(archive, "install-macos.command", _MAC_INSTALL, executable=True)
-        _write_script(archive, "install-linux.sh", _LINUX_INSTALL, executable=True)
-        archive.writestr("Install-LabNexus.ps1", _WINDOWS_INSTALL)
-        archive.writestr("start-agent.sh", _UNIX_START)
-        archive.writestr("stop-agent.sh", _UNIX_STOP)
-        archive.writestr("status-agent.sh", _UNIX_STATUS)
-        archive.writestr("uninstall-agent.sh", _UNIX_UNINSTALL)
-        archive.write(agent_root / "windows" / "Start-LabNexus.ps1", "Start-LabNexus.ps1")
-        archive.write(agent_root / "windows" / "Find-LabNexusProcess.ps1", "Find-LabNexusProcess.ps1")
-        archive.write(agent_root / "windows" / "Stop-LabNexus.ps1", "Stop-LabNexus.ps1")
-        archive.write(agent_root / "windows" / "Status-LabNexus.ps1", "Status-LabNexus.ps1")
-        archive.writestr("Uninstall-LabNexus.ps1", _WINDOWS_UNINSTALL)
+            archive.write(agent_root / "cloud_setup.py", "cloud_setup.py")
+            if operating_system == "Windows":
+                launcher = "Install-LabNexus.ps1"
+                archive.writestr(launcher, """$ErrorActionPreference = 'Stop'
+& py -3 -I (Join-Path $PSScriptRoot 'cloud_setup.py') install
+if ($LASTEXITCODE -ne 0) { throw 'Cloud setup stopped.' }
+""")
+            elif operating_system in {"macOS", "Linux"}:
+                launcher = "install-macos.command" if operating_system == "macOS" else "install-linux.sh"
+                _write_script(archive, launcher, '#!/bin/sh\nset -eu\nexec python3 -I "$(dirname "$0")/cloud_setup.py" install\n', executable=True)
+            else:
+                launcher = "python3 -I cloud_setup.py install (Windows: py -3 -I cloud_setup.py install)"
+            archive.writestr("README-INSTALL.txt", f"""LabNexus Cloud Mode
+Keep this ZIP private. Its one-use code expires in 15 minutes.
+Extract in a private local folder. Run {launcher} as the device owner.
+Requires Python 3.10+ with venv and access to the Python package index.
+Respect OS security warnings. Do not change execution policy.
+Check the HTTPS origin and device code with staff before accepting.
+Use Ctrl+C to stop. Delete this ZIP and extracted setup after enrollment.
+From the printed installation directory use python3 -I cloud_setup.py start
+(or py -3 -I cloud_setup.py start on Windows). Use status to check the lock.
+Revoke through the dashboard before uninstall. See docs/PHASE10_RELEASE.md.
+""")
+            # Exiting this context finalizes the archive before reading its bytes.
+        else:
+            _local_installers(archive, agent_root, pc_code, display_name, operating_system, server_url)
     return output.getvalue()
+
+
+def _local_installers(archive, agent_root, pc_code, display_name, operating_system, server_url):
+    archive.write(agent_root / "cloud_setup.py", "private_directory.py")
+    instructions = _instructions(pc_code, display_name, operating_system, server_url)
+    archive.writestr("README-INSTALL.txt", instructions)
+    _write_script(archive, "install-macos.command", _MAC_INSTALL, executable=True)
+    _write_script(archive, "install-linux.sh", _LINUX_INSTALL, executable=True)
+    archive.writestr("Install-LabNexus.ps1", _WINDOWS_INSTALL)
+    archive.writestr("start-agent.sh", _UNIX_START)
+    archive.writestr("stop-agent.sh", _UNIX_STOP)
+    archive.writestr("status-agent.sh", _UNIX_STATUS)
+    archive.writestr("uninstall-agent.sh", _UNIX_UNINSTALL)
+    archive.write(agent_root / "windows" / "Start-LabNexus.ps1", "Start-LabNexus.ps1")
+    archive.write(agent_root / "windows" / "Find-LabNexusProcess.ps1", "Find-LabNexusProcess.ps1")
+    archive.write(agent_root / "windows" / "Stop-LabNexus.ps1", "Stop-LabNexus.ps1")
+    archive.write(agent_root / "windows" / "Status-LabNexus.ps1", "Status-LabNexus.ps1")
+    archive.writestr("Uninstall-LabNexus.ps1", _WINDOWS_UNINSTALL)
 
 
 def _write_script(archive: zipfile.ZipFile, filename: str, content: str, *, executable: bool) -> None:
@@ -83,11 +112,9 @@ read -r -p "I am authorized to configure monitoring for this computer. Continue?
 if [[ "$CONSENT" != "y" && "$CONSENT" != "Y" ]]; then echo "Cancelled before agent installation."; exit 0; fi
 APP="$HOME/Library/Application Support/LabNexus/agents/$CODE"
 LOGDIR="$HOME/Library/Logs/LabNexus/agents/$CODE"
-mkdir -p "$APP" "$LOGDIR" "$HOME/Library/LaunchAgents"
-chmod 700 "$APP" "$LOGDIR"
-if [[ "$CODE" == cloud-* ]] && [ -e "$APP/.labnexus-agent.lock" ]; then
-  python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a+b"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)' "$APP/.labnexus-agent.lock" || { echo "Stop the existing agent before replacing its configuration."; exit 1; }
-fi
+mkdir -p "$(dirname "$APP")" "$LOGDIR" "$HOME/Library/LaunchAgents"
+mkdir -m 700 "$APP" || { echo "Existing installation left untouched."; exit 1; }
+chmod 700 "$LOGDIR"
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements.txt"
 for file in agent.py checks.py advanced.py windows_activity.py application_icons.py client.py config.py credential_store.py requirements.txt config.json status-agent.sh uninstall-agent.sh; do cp "$ROOT/$file" "$APP/$file"; done
@@ -104,19 +131,11 @@ set -euo pipefail
 APP="$APP"
 LOGDIR="$LOGDIR"
 mkdir -p "\$LOGDIR"
-if [ -f "\$APP/agent.pid" ] && kill -0 "\$(cat "\$APP/agent.pid")" 2>/dev/null; then echo "LabNexus agent already running."; exit 0; fi
 nohup "\$APP/.venv/bin/python" "\$APP/agent.py" --config "\$APP/config.json" >>"\$LOGDIR/agent.log" 2>&1 </dev/null &
 echo \$! > "\$APP/agent.pid"
 echo "LabNexus agent started. Logs: \$LOGDIR/agent.log"
 EOF
-cat > "$APP/stop-agent.sh" <<EOF
-#!/bin/bash
-set -euo pipefail
-APP="$APP"
-if [ -f "\$APP/agent.pid" ]; then PID=\$(cat "\$APP/agent.pid"); CMD=\$(ps -p "\$PID" -o command= 2>/dev/null || true); case "\$CMD" in *"\$APP/agent.py"*) kill -TERM "\$PID"; rm -f "\$APP/agent.pid"; echo "LabNexus agent stopped.";; *) echo "PID does not identify this agent; left untouched."; exit 1;; esac; else echo "LabNexus agent is not running."; fi
-EOF
-# A Cloud installer must also stop a login-managed instance before rotation.
-if [[ "$CODE" == cloud-* ]]; then cp "$ROOT/stop-agent.sh" "$APP/stop-agent.sh"; fi
+cp "$ROOT/stop-agent.sh" "$APP/stop-agent.sh"
 chmod 700 "$APP/start-agent.sh" "$APP/stop-agent.sh" "$APP/status-agent.sh" "$APP/uninstall-agent.sh"
 read -r -p "Start automatically at your next login? [y/N] " ANSWER
 AUTO_START=0
@@ -152,10 +171,9 @@ read -r -p "I am authorized to configure monitoring for this computer. Continue?
 if [[ "$CONSENT" != "y" && "$CONSENT" != "Y" ]]; then echo "Cancelled before agent installation."; exit 0; fi
 APP="${XDG_DATA_HOME:-$HOME/.local/share}/labnexus/agents/$CODE"
 LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/labnexus/agents/$CODE"
-mkdir -p "$APP" "$LOGDIR"; chmod 700 "$APP" "$LOGDIR"
-if [[ "$CODE" == cloud-* ]] && [ -e "$APP/.labnexus-agent.lock" ]; then
-  python3 -c 'import fcntl,sys; f=open(sys.argv[1],"a+b"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)' "$APP/.labnexus-agent.lock" || { echo "Stop the existing agent before replacing its configuration."; exit 1; }
-fi
+mkdir -p "$(dirname "$APP")" "$LOGDIR"
+mkdir -m 700 "$APP" || { echo "Existing installation left untouched."; exit 1; }
+chmod 700 "$LOGDIR"
 python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/python" -m pip install --disable-pip-version-check -r "$ROOT/requirements.txt"
 cp "$ROOT"/{agent.py,checks.py,advanced.py,windows_activity.py,application_icons.py,client.py,config.py,credential_store.py,requirements.txt,config.json} "$APP/"
@@ -197,11 +215,6 @@ set -euo pipefail
 APP="$(cd "$(dirname "$0")" && pwd -P)"
 LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/labnexus/agents/$(basename "$APP")"
 mkdir -p "$LOGDIR"
-if [ -f "$APP/agent.pid" ] && kill -0 "$(cat "$APP/agent.pid")" 2>/dev/null; then
- PID="$(cat "$APP/agent.pid")"; CMD="$(ps -p "$PID" -o command= 2>/dev/null || true)"
- case "$CMD" in *"$APP/agent.py"*) echo "LabNexus agent already running."; exit 0;; esac
- rm -f "$APP/agent.pid"
-fi
 nohup "$APP/.venv/bin/python" "$APP/agent.py" --config "$APP/config.json" >>"$LOGDIR/agent.log" 2>&1 </dev/null & echo $! > "$APP/agent.pid"
 echo "Started; local log: $LOGDIR/agent.log"
 '''
@@ -211,20 +224,22 @@ APP="$(cd "$(dirname "$0")" && pwd -P)"
 CODE="$(basename "$APP")"
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "labnexus-agent-$CODE.service" 2>/dev/null; then systemctl --user stop "labnexus-agent-$CODE.service"; fi
 if command -v launchctl >/dev/null 2>&1; then launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.labnexus.agent.$CODE.plist" 2>/dev/null || true; fi
-if [ -f "$APP/agent.pid" ]; then PID="$(cat "$APP/agent.pid")"; CMD="$(ps -p "$PID" -o command= 2>/dev/null || true)"; case "$CMD" in *"$APP/agent.py"*) kill -TERM "$PID"; rm -f "$APP/agent.pid"; echo "Stopped.";; *) echo "PID mismatch; left process untouched."; exit 1;; esac; else echo "Not running."; fi
+exec "$APP/.venv/bin/python" "$APP/agent.py" --config "$APP/config.json" --local-control stop
 '''
 _UNIX_STATUS = r'''#!/bin/bash
 APP="$(cd "$(dirname "$0")" && pwd -P)"
 CODE="$(basename "$APP")"
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "labnexus-agent-$CODE.service" 2>/dev/null; then echo "Agent process running (user service)."; exit 0; fi
 if command -v launchctl >/dev/null 2>&1 && launchctl list "org.labnexus.agent.$CODE" >/dev/null 2>&1; then echo "Agent process running (login service)."; exit 0; fi
-if [ -f "$APP/agent.pid" ] && kill -0 "$(cat "$APP/agent.pid")" 2>/dev/null; then PID="$(cat "$APP/agent.pid")"; CMD="$(ps -p "$PID" -o command= 2>/dev/null || true)"; case "$CMD" in *"$APP/agent.py"*) echo "Agent process running."; exit 0;; esac; fi
-echo "Agent process stopped."
+result=0
+"$APP/.venv/bin/python" "$APP/agent.py" --config "$APP/config.json" --local-control status || result=$?
+if [ "$result" -eq 3 ]; then echo "Agent process running."; exit 0; fi
+exit "$result"
 '''
 _UNIX_UNINSTALL = r'''#!/bin/bash
 set -euo pipefail
 APP="$(cd "$(dirname "$0")" && pwd -P)"
-"$APP/stop-agent.sh" || true
+"$APP/stop-agent.sh"
 read -r -p "Remove this user's LabNexus agent files and local credential? [y/N] " ANSWER
 if [[ "$ANSWER" == "y" || "$ANSWER" == "Y" ]]; then
   CODE="$(basename "$APP")"
@@ -232,8 +247,8 @@ if [[ "$ANSWER" == "y" || "$ANSWER" == "Y" ]]; then
   launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
   rm -f "$PLIST"
   if command -v systemctl >/dev/null 2>&1; then systemctl --user disable --now "labnexus-agent-$CODE.service" 2>/dev/null || true; rm -f "$HOME/.config/systemd/user/labnexus-agent-$CODE.service"; systemctl --user daemon-reload 2>/dev/null || true; fi
-  case "$APP" in
-    "$HOME/Library/Application Support/LabNexus/agents/"*|"$HOME/.local/share/labnexus/agents/"*) rm -rf "$APP";;
+  case "$(dirname "$APP")" in
+    "$HOME/Library/Application Support/LabNexus/agents"|"$HOME/.local/share/labnexus/agents") rm -rf "$APP";;
     *) echo "Unexpected install path; no files removed."; exit 1;;
   esac
   echo "Agent application files removed. Logs are retained."
@@ -250,33 +265,16 @@ $Instance = if ($Config.installation_id) { $Config.installation_id } else { $Con
 if ($Instance -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$') { throw 'Invalid agent installation identity.' }
 $App = Join-Path $env:LOCALAPPDATA ("LabNexus\agents\" + $Instance)
 $LogDir = Join-Path $env:LOCALAPPDATA ("LabNexus\logs\" + $Instance)
-New-Item -ItemType Directory -Force -Path $App,$LogDir | Out-Null
-if ($Config.runtime_mode -eq 'cloud') {
-  # Remove inherited and explicit permissions by installing a fresh protected DACL.
-  $Identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-  $Acl = New-Object System.Security.AccessControl.DirectorySecurity
-  $Acl.SetAccessRuleProtection($true, $false)
-  $Rule = [System.Security.AccessControl.FileSystemAccessRule]::new($Identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-  $Acl.AddAccessRule($Rule)
-  Set-Acl -LiteralPath $App -AclObject $Acl
-  if (Test-Path (Join-Path $App 'Find-LabNexusProcess.ps1')) {
-    . (Join-Path $App 'Find-LabNexusProcess.ps1')
-    if (Find-LabNexusProcess $App) { throw 'Stop the existing agent before replacing its configuration.' }
-  }
-} else {
-  try { icacls $App /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null } catch { Write-Warning 'Could not tighten folder permissions. Use a private Windows user account and contact the administrator.' }
-}
-py -3 -m venv (Join-Path $App '.venv')
-& (Join-Path $App '.venv\Scripts\python.exe') -m pip install --disable-pip-version-check -r (Join-Path $Root 'requirements.txt')
+if ($Config.runtime_mode -eq 'cloud') { throw 'Use the dedicated Cloud setup.' }
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $App),$LogDir | Out-Null
+py -3 -I -c 'import sys; sys.path.insert(0,sys.argv[1]); import private_directory as d; root=d.Path(sys.argv[2]); d.create_windows(root); d.verify_directory(root)' $Root $App
+if ($LASTEXITCODE -ne 0) { throw 'Installation exists or private ACL validation failed. Existing files left untouched.' }
+py -3 -I -m venv (Join-Path $App '.venv')
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the agent environment.' }
+& (Join-Path $App '.venv\Scripts\python.exe') -I -m pip --isolated install --only-binary=:all: --disable-pip-version-check -r (Join-Path $Root 'requirements.txt')
+if ($LASTEXITCODE -ne 0) { throw 'Agent dependency installation failed.' }
 Copy-Item (Join-Path $Root 'agent.py'),(Join-Path $Root 'checks.py'),(Join-Path $Root 'advanced.py'),(Join-Path $Root 'application_icons.py'),(Join-Path $Root 'client.py'),(Join-Path $Root 'config.py'),(Join-Path $Root 'credential_store.py'),(Join-Path $Root 'requirements.txt'),(Join-Path $Root 'config.json'),(Join-Path $Root 'Start-LabNexus.ps1'),(Join-Path $Root 'Stop-LabNexus.ps1'),(Join-Path $Root 'Status-LabNexus.ps1'),(Join-Path $Root 'Uninstall-LabNexus.ps1') -Destination $App -Force
 foreach ($Optional in @('labnexus-ca.pem','Update-LabNexus-Server.ps1')) { if (Test-Path (Join-Path $Root $Optional)) { Copy-Item (Join-Path $Root $Optional) -Destination $App -Force } }
-if ($Config.runtime_mode -eq 'cloud') {
-  $Private = Join-Path $App 'config.json'
-  $PrivateAcl = New-Object System.Security.AccessControl.FileSecurity
-  $PrivateAcl.SetAccessRuleProtection($true, $false)
-  $PrivateAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($Identity, 'FullControl', 'Allow'))
-  Set-Acl -LiteralPath $Private -AclObject $PrivateAcl
-}
 Copy-Item (Join-Path $Root 'windows_activity.py'),(Join-Path $Root 'Find-LabNexusProcess.ps1') -Destination $App -Force
 Write-Host 'Extended monitoring adds software, Python package and process names, window presence and battery details. No window titles or contents are sent.'
 $Extended = Read-Host 'Enable extended monitoring on this authorized computer? [y/N]'
@@ -302,5 +300,5 @@ _WINDOWS_UNINSTALL = r'''$ErrorActionPreference = 'Stop'
 $App = Split-Path -Parent $MyInvocation.MyCommand.Path
 & (Join-Path $App 'Stop-LabNexus.ps1')
 $Answer = Read-Host 'Remove this user’s LabNexus agent files and local credential? [y/N]'
-if ($Answer -match '^(y|Y)$') { $Expected = Join-Path $env:LOCALAPPDATA 'LabNexus\agents'; if ($App.StartsWith($Expected,[StringComparison]::OrdinalIgnoreCase)) { $Code = Split-Path $App -Leaf; $Startup = [Environment]::GetFolderPath('Startup'); Remove-Item -LiteralPath (Join-Path $Startup ("LabNexus-" + $Code + '.cmd')) -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $App -Recurse -Force; Write-Host 'Agent files removed; logs retained.' } else { throw 'Unexpected install path; nothing removed.' } } else { Write-Host 'Cancelled.' }
+if ($Answer -match '^(y|Y)$') { $Expected = Join-Path $env:LOCALAPPDATA 'LabNexus\agents'; if ((Split-Path -Parent $App) -eq $Expected) { $Code = Split-Path $App -Leaf; $Startup = [Environment]::GetFolderPath('Startup'); Remove-Item -LiteralPath (Join-Path $Startup ("LabNexus-" + $Code + '.cmd')) -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $App -Recurse -Force; Write-Host 'Agent files removed; logs retained.' } else { throw 'Unexpected install path; nothing removed.' } } else { Write-Host 'Cancelled.' }
 '''

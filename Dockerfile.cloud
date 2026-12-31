@@ -30,14 +30,24 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     FRONTEND_DIST_DIR=/app/frontend-dist
 WORKDIR /app
 COPY backend/requirements.txt ./requirements.txt
+# CVE-2025-69720 is in infocmp's CLI parser. LabNexus does not use it;
+# ncurses-bin is essential on Debian, so retain the package and remove only this unused entry point.
+# The four util-linux HIGH CVEs are reached through mount/nsenter options; neither command is used here.
 RUN test -s /etc/ssl/certs/ca-certificates.crt \
-    && pip install --no-cache-dir -r requirements.txt && pip check \
-    && useradd --system --uid 10001 --create-home labnexus
+    && sed '/^pytest[<>=]/d' requirements.txt > runtime-requirements.txt \
+    && pip install --no-cache-dir -r runtime-requirements.txt && pip check \
+    && rm -f /usr/bin/infocmp /usr/bin/mount /usr/bin/nsenter \
+    && test ! -e /usr/bin/infocmp && test ! -e /usr/bin/mount && test ! -e /usr/bin/nsenter \
+    && useradd --system --uid 10001 --create-home labnexus \
+    && find / -xdev -type f -perm -4000 -exec chmod u-s {} + \
+    && test -z "$(find / -xdev -type f -perm -4000 -print -quit)"
 COPY backend/app ./app
-COPY lab-agent/agent.py lab-agent/checks.py lab-agent/advanced.py lab-agent/windows_activity.py lab-agent/application_icons.py lab-agent/client.py lab-agent/config.py lab-agent/credential_store.py lab-agent/requirements.txt lab-agent/Update-LabNexus-Server.ps1 /lab-agent/
+COPY lab-agent/cloud_setup.py lab-agent/agent.py lab-agent/checks.py lab-agent/advanced.py lab-agent/windows_activity.py lab-agent/application_icons.py lab-agent/client.py lab-agent/config.py lab-agent/credential_store.py lab-agent/requirements.txt lab-agent/Update-LabNexus-Server.ps1 /lab-agent/
 COPY lab-agent/windows /lab-agent/windows
 COPY --from=frontend-build /src/frontend/dist ./frontend-dist
+COPY backend/docker_health.py /app/docker_health.py
 USER labnexus
+HEALTHCHECK --interval=60s --timeout=5s --start-period=45s --retries=3 CMD ["python","-I","/app/docker_health.py"]
 EXPOSE 10000
 # Never trust client-controlled forwarding before the application guard.
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-10000}\" --workers 1 --no-proxy-headers --no-access-log --limit-concurrency 48 --timeout-keep-alive 5 --timeout-graceful-shutdown 30"]

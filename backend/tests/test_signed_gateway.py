@@ -247,9 +247,9 @@ def test_inactive_authentic_gateway_handshake_never_claims(gateway_app, monkeypa
 
 def test_missing_readiness_or_store_failure_never_dispatches(gateway_app, monkeypatch):
     main, _, consumed, client = gateway_app
-    monkeypatch.setattr(main.app.state, "hosted_cloud_ready", False)
+    main.app.state.hosted_cloud_ready = False  # gateway_app restores this dynamic attribute
     assert send(client, *frame()).status_code == 503 and not consumed
-    monkeypatch.setattr(main.app.state, "hosted_cloud_ready", True)
+    main.app.state.hosted_cloud_ready = True
     def unavailable(*_args):
         raise RuntimeError("credential-canary-from-database")
     monkeypatch.setattr(main, "claim_gateway_nonce", unavailable)

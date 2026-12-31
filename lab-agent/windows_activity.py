@@ -127,8 +127,8 @@ def installed_apps():
                                 if icon_target in all_targets:
                                     targets = {icon_target}
                                 else:
-                                    location = read("InstallLocation")
-                                    targets = {target for target in targets if _within_install(target, location)}
+                                    install_location = read("InstallLocation")
+                                    targets = {target for target in targets if _within_install(target, install_location)}
                                 # A shortcut is stronger evidence than a DisplayIcon resource,
                                 # which may point to an uninstaller or a shared DLL.
                                 target = next(iter(targets)) if len(targets) == 1 else None

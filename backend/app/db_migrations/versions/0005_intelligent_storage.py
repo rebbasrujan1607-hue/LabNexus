@@ -60,6 +60,9 @@ def upgrade():
             WHERE data_source = 'agent' AND is_demo = false
         ) AS ranked
         WHERE current_rank = 1
+          -- Legacy SQLite imports may have orphaned history. Keep the event,
+          -- but only bind current state to an existing computer.
+          AND EXISTS (SELECT 1 FROM computers c WHERE c.id = ranked.computer_id)
     """))
 
     op.create_table(

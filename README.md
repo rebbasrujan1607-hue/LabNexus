@@ -1,5 +1,7 @@
 # LabNexus
 
+[Release candidate runbook and outstanding acceptance gates](docs/PHASE10_RELEASE.md)
+
 **LabNexus – AI-Powered Campus Lab Health Monitoring and Exam Readiness System** is a voice-first campus laboratory health and readiness platform for the **Wispr Flow × Scaler** hackathon, under the **Inclusive Education** theme. Its mission is uninterrupted practical education for every student.
 
 LabNexus is intended to help lab assistants and faculty report computer faults through speech, retrieve verified repair knowledge and prepare laboratories for practical examinations. Administrators can use actual records to understand recurring issues; students benefit from improved access to functional lab computers.

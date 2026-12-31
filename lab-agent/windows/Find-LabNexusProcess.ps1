@@ -1,9 +1,8 @@
 function Find-LabNexusProcess {
   param([string]$App)
-  $Script = [regex]::Escape([IO.Path]::GetFullPath((Join-Path $App 'agent.py')))
-  $Config = [regex]::Escape([IO.Path]::GetFullPath((Join-Path $App 'config.json')))
-  # Match complete arguments, including quoted paths; never interpret path characters as wildcards.
-  $Pattern = '^\s*(?:"[^"]+"|\S+)\s+(?:"' + $Script + '"|' + $Script + ')\s+--config\s+(?:"' + $Config + '"|' + $Config + ')(?:\s|$)'
-  Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction Stop |
-    Where-Object { $_.CommandLine -and [regex]::IsMatch($_.CommandLine, $Pattern, 'IgnoreCase') }
+  $Python = Join-Path $App '.venv\Scripts\python.exe'
+  & $Python (Join-Path $App 'agent.py') --config (Join-Path $App 'config.json') --local-control status | Out-Null
+  if ($LASTEXITCODE -eq 3) { return $true }
+  if ($LASTEXITCODE -ne 0) { throw 'Could not verify the agent lock.' }
+  return $false
 }

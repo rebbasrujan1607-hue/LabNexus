@@ -119,7 +119,12 @@ def test_windows_resource_paths_exclude_network_and_relative_locations(monkeypat
         return 3 if root == "C:\\" else 4
     monkeypatch.setattr(icons.ctypes, "windll", SimpleNamespace(
         kernel32=SimpleNamespace(GetDriveTypeW=drive_type)), raising=False)
+    import stat
+    monkeypatch.setattr(PureWindowsPath, "lstat", lambda entry: SimpleNamespace(
+        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT if entry.name == "junction" else 0), raising=False)
     assert icons._fixed_windows_path(PureWindowsPath("C:/Apps/editor.exe"))
+    assert not icons._fixed_windows_path(PureWindowsPath("C:/junction/editor.exe"))
+    assert not icons._fixed_windows_path(PureWindowsPath("C:/Apps/editor.exe:secret"))
     assert not icons._fixed_windows_path(PureWindowsPath("Z:/Apps/editor.exe"))
     assert not icons._fixed_windows_path(PureWindowsPath("//server/share/editor.exe"))
     assert not icons._fixed_windows_path(PureWindowsPath("editor.exe"))

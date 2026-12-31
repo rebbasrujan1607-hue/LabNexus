@@ -6,7 +6,6 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
-import sys
 
 import psutil
 
@@ -29,23 +28,28 @@ def _run(args, timeout=4):
 
 
 def _check_executable(name, executable, category, version_args=("--version",)):
+    label = "Configured Python" if name == "python_installed" else executable
     path = shutil.which(executable)
     if not path:
-        return _item(name, category, "unknown", details=f"{executable} was not found on PATH; absence from PATH does not prove it is uninstalled.")
+        return _item(name, category, "unknown", details=f"{label} was not found on PATH; absence from PATH does not prove it is uninstalled.")
     result = _run([path, *version_args])
     if result is None:
-        return _item(name, category, "warning", details=f"{executable} is present but its version check timed out or could not run.")
+        return _item(name, category, "warning", details=f"{label} is present but its version check timed out or could not run.")
     output = (result.stdout or result.stderr).strip().splitlines()
-    return _item(name, category, "passed" if result.returncode == 0 else "warning", details=(output[0][:250] if output else f"{executable} returned exit code {result.returncode}."))
+    return _item(name, category, "passed" if result.returncode == 0 else "warning", details=(output[0][:250] if output else f"{label} returned exit code {result.returncode}."))
 
 
 def _package_check(name, package, executable):
-    path = executable or sys.executable
-    result = _run([path, "-c", "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)", package])
-    if result is None:
-        return _item(name, "software", "unknown", details=f"Could not check package in configured Python environment: {path}.")
-    label = "configured academic Python environment" if executable else "monitoring agent Python environment"
-    return _item(name, "software", "passed" if result.returncode == 0 else "failed", details=f"Checked the {label}.")
+    if not executable:
+        return _item(name, "software", "unknown",
+                     details="Academic Python is not configured. Agent dependencies do not establish exam readiness.")
+    # Ignore the working directory and ambient Python path. Do not import the package.
+    result = _run([executable, "-I", "-c",
+                   "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 42)", package])
+    if result is None or result.returncode not in (0, 42):
+        return _item(name, "software", "unknown", details="Academic Python check could not run.")
+    return _item(name, "software", "passed" if result.returncode == 0 else "failed",
+                 details="Checked the configured academic Python environment.")
 
 
 def _mysql_service_check():
@@ -91,8 +95,9 @@ def collect_diagnostics(config: AgentConfig) -> tuple[dict, list[dict]]:
     except OSError:
         network = _item("network_connected", "network", "failed", details=f"TCP connection to configured test target {config.network_test_host}:{config.network_test_port} failed or timed out.")
     result.append(network)
-    py = config.academic_python_executable or sys.executable
-    py_check = _check_executable("python_installed", py, "software", ("--version",))
+    py = config.academic_python_executable
+    py_check = (_check_executable("python_installed", py, "software", ("--version",)) if py else
+                _item("python_installed", "software", "unknown", details="No academic Python selected."))
     result.append(py_check)
     result.extend([_package_check("jupyter_installed", "jupyter", py), _package_check("numpy_installed", "numpy", py),
                    _package_check("pandas_installed", "pandas", py), _package_check("sklearn_installed", "sklearn", py)])

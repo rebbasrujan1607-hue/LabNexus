@@ -21,6 +21,7 @@ SIZE = 64
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 REFRESH_SECONDS = 900
 _sources = {}
+_ambiguous_names = set()
 _source_time = 0
 _cache = {}
 
@@ -103,7 +104,14 @@ def _fixed_windows_path(path):
         return False
     get_type = ctypes.windll.kernel32.GetDriveTypeW
     get_type.argtypes, get_type.restype = [ctypes.c_wchar_p], ctypes.c_uint
-    return get_type(str(path.anchor)) == 3
+    if get_type(str(path.anchor)) != 3 or ":" in str(path)[2:] or ".." in path.parts:
+        return False
+    # A junction on a fixed drive can redirect a subsequent file read to a share.
+    import stat
+    for entry in [*reversed(path.parents), path]:
+        if entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    return True
 
 
 def _linux_sources():
@@ -244,6 +252,11 @@ def _mac_workspace_extract(paths):
 
 def _windows_extract(source):
     """Extract a resource without starting the executable."""
+    if Path(source.path).suffix.casefold() == ".ico":
+        if Path(source.path).stat().st_size > MAX_SOURCE_BYTES:
+            return None
+        with Image.open(source.path, formats=["ICO"]) as image:
+            return _png(image)
     from ctypes import wintypes as w
     user = ctypes.WinDLL("user32", use_last_error=True)
     gdi = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -468,7 +481,7 @@ def _installed_windows_executable(item):
 
 def attach_icons(software, activity, system, limit=None, stats=None):
     """Attach only unambiguous native matches; return hash -> PNG for separate upload."""
-    global _sources, _source_time, _cache
+    global _sources, _source_time, _cache, _ambiguous_names
     now = time.monotonic()
     if not _source_time or now - _source_time >= REFRESH_SECONDS:
         sources = discover(system)
@@ -480,6 +493,7 @@ def attach_icons(software, activity, system, limit=None, stats=None):
                 by_process.setdefault(_key(source.process), {})[resource] = source
             if source.identity:
                 by_identity.setdefault(source.identity, {})[resource] = source
+        _ambiguous_names = {name for name, values in by_name.items() if len(values) > 1}
         _sources = {name: next(iter(values.values())) for name, values in by_name.items() if len(values) == 1}
         _sources.update({"\0" + name: next(iter(values.values())) for name, values in by_process.items() if len(values) == 1})
         _sources.update({"\1" + identity: next(iter(values.values())) for identity, values in by_identity.items() if len(values) == 1})
@@ -502,11 +516,33 @@ def attach_icons(software, activity, system, limit=None, stats=None):
                 source = _running_windows_executable(item["name"], processes.get(key, set()))
             if source and _matches_process(source, processes.get(key, set()), system):
                 matched.append((item, source))
+    fallbacks = {}
+    unresolved = ambiguous = conflicts = unsupported = 0
     for item in software:
         identity = item.get("_application_id")
         has_windows_target = system == "Windows" and bool(item.get("_windows_executable"))
         source = _installed_windows_executable(item) if has_windows_target else None
-        if not has_windows_target:
+        if system == "Windows" and item.get("source") == "installed":
+            # A product can point to artwork in a separate DLL/ICO or a nonzero
+            # resource index. A unique registry display name is required.
+            declared = _sources.get(_key(item["name"]))
+            if declared and has_windows_target and declared.process:
+                import ntpath
+                if ntpath.normcase(declared.path) != ntpath.normcase(item["_windows_executable"]):
+                    conflicts += 1
+                    declared = None
+            if declared and source and (declared.path, declared.index) != (source.path, source.index):
+                fallbacks[id(item)] = source
+            source = declared or source
+            if not source:
+                if _key(item["name"]) in _ambiguous_names:
+                    ambiguous += 1
+                else:
+                    unresolved += 1
+        elif system == "Windows" and item.get("category") == "desktop" and item.get("source") != "executable":
+            unsupported += 1
+            continue
+        elif not has_windows_target:
             source = _sources.get("\1" + identity) if identity else _sources.get(_key(item["name"]))
         if source and (item.get("source") in {"installed", "desktop_entry"} or
                        (item.get("source") == "executable" and source.process and
@@ -532,12 +568,28 @@ def attach_icons(software, activity, system, limit=None, stats=None):
             except (OSError, ValueError, AttributeError, TypeError):
                 _cache[source] = (None, None)
     blobs = {}
+    failures = 0
+    remaining = max(0, budget - len(pending))
     for item, source in matched:
+        if system == "Windows" and source in _cache and not _cache[source][1]:
+            fallback = fallbacks.get(id(item))
+            if fallback and fallback not in _cache and remaining:
+                remaining -= 1
+                try:
+                    _cache[fallback] = (_fingerprint(fallback), _windows_extract(fallback))
+                except (OSError, ValueError, AttributeError, TypeError):
+                    _cache[fallback] = (None, None)
+            source = fallback or source
+            if not _cache.get(source, (None, None))[1]:
+                failures += 1
         raw = _cache.get(source, (None, None))[1]
         if raw:
             digest = sha256(raw).hexdigest()
             item["icon_sha256"] = digest
             blobs[digest] = raw
     if stats is not None:
+        if system == "Windows":
+            stats.update(unresolved=unresolved, extraction_failures=failures, ambiguous=ambiguous,
+                         conflicts=conflicts, unsupported=unsupported)
         stats.update(matched=len(matched), extracted=len(blobs))
     return blobs

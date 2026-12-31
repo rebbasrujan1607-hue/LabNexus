@@ -4,6 +4,17 @@ import { downloadMonitoringSetup, getEligibleMonitoringComputers, getMonitoringL
 
 const initialForm = { lab_id: '', pc_code: '', display_name: '', operating_system: '', description: '', check_interval_seconds: 60, existing_computer_id: '', confirm_reprovision: false }
 
+async function packageDigest(blob) {
+  if (!globalThis.crypto?.subtle) return null
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  } catch {
+    // Registration already succeeded. Never repeat the mutation after a display error.
+    return null
+  }
+}
+
 function savePackage(result, code) {
   const url = URL.createObjectURL(result.blob)
   const link = document.createElement('a')
@@ -50,7 +61,7 @@ export function MonitoringDeviceOnboarding({ refresh }) {
         : { lab_id: Number(form.lab_id), pc_code: form.pc_code.trim(), display_name: form.display_name.trim(), operating_system: form.operating_system, description: form.description.trim() || null, check_interval_seconds: Number(form.check_interval_seconds) }
       const result = await provisionMonitoringDevice(payload)
       const code = mode === 'existing' ? selectedExisting?.pc_code : form.pc_code.trim()
-      setPackageInfo({ ...result, code, displayName: mode === 'existing' ? (selectedExisting?.display_name || code) : form.display_name.trim(), os: mode === 'existing' ? selectedExisting?.operating_system : form.operating_system })
+      setPackageInfo({ ...result, checksum: await packageDigest(result.blob), code, displayName: mode === 'existing' ? (selectedExisting?.display_name || code) : form.display_name.trim(), os: mode === 'existing' ? selectedExisting?.operating_system : form.operating_system })
       refresh?.()
     } catch (failure) { setError(failure.message) } finally { setBusy(false) }
   }
@@ -92,7 +103,8 @@ export function MonitoringDeviceOnboarding({ refresh }) {
           <h3>{packageInfo.displayName} · {packageInfo.code}</h3>
           <p>{packageInfo.os || 'Selected operating system'} · setup package is ready. {isCloudMode() ? 'It contains a 15-minute, single-use enrollment code; public HTTPS certificate verification is required.' : 'It contains a 30-minute, single-use enrollment code and the public TLS certificate only.'}</p>
           <button className="button button--primary" onClick={() => savePackage(packageInfo, packageInfo.code)}>Download Agent Setup (.zip)</button>
-          <div className="monitoring-onboarding__instructions"><strong>Next steps</strong><ol><li>Move the ZIP to the registered computer and do not share it.</li><li>Extract it and run the installer for that computer’s operating system.</li><li>Approve monitoring only after reviewing the included data collection notice.</li><li>Return here; the device will appear as awaiting connection until its authenticated heartbeat arrives.</li></ol></div>
+          {packageInfo.checksum && <p>Verify the ZIP before opening. SHA-256 <code style={{ overflowWrap: 'anywhere' }}>{packageInfo.checksum}</code></p>}
+          <div className="monitoring-onboarding__instructions"><strong>Next steps</strong><ol><li>Move the ZIP to the registered computer and do not share it.</li><li>{isCloudMode() ? `Extract privately and run ${packageInfo.os === 'Windows' ? 'Install-LabNexus.ps1' : packageInfo.os === 'macOS' ? 'install-macos.command' : packageInfo.os === 'Linux' ? 'install-linux.sh' : 'the command in README-INSTALL.txt'} as the owner with Python 3.10+. Keep the terminal open. Ctrl+C stops monitoring.` : 'Extract it and run the installer for that computer’s operating system.'}</li><li>Approve monitoring only after reviewing the included data collection notice.</li><li>Return here to verify the heartbeat. Delete the private setup and ZIP after enrollment.</li></ol></div>
           {packageInfo.serverUrl && <p className="monitoring-onboarding__server">Secure server: <code>{packageInfo.serverUrl}</code></p>}
           {error && <p className="monitoring-onboarding__error" role="alert">{error}</p>}
           <div className="monitoring-onboarding__actions"><button className="button button--quiet" onClick={() => { setPackageInfo(null); setError('') }}>Prepare another device</button><button className="button button--primary" onClick={close}>Done</button></div>

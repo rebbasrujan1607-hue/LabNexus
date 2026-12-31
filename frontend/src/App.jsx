@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { isCloudMode, checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './services/api.js'
+import { selectWorkspace, isCloudMode, checkExamReadiness, createMonitoringSession, createVoiceFault, createVoiceRepair, deleteMonitoringDevice, deleteMonitoringSession, getAnalytics, getComputerQrCode, getHealth, getMonitoringSession, getMonitoringStatus, getRegisteredMonitoringDevices, getVoiceStatus, interpretVoiceText, requestJson, revokeMonitoringDevice, searchSolutions, updateMonitoringDevice, verifyVoiceRepair } from './services/api.js'
 import { hasReadOnlyGuidance, isVoiceMutationIntent, shouldShowComputerClarification, shouldShowVoiceInformationalResponse } from './services/voicePresentation.js'
 import frontendPackage from '../package.json'
 import { VoiceGuidance } from './components/VoiceGuidance.jsx'
@@ -42,6 +42,8 @@ const navGroups = [
   ] },
 ]
 
+const demoPages = new Set(['/', '/labs', '/computers', '/faults', '/repairs', '/exams'])
+const demoNav = navGroups.map(group => ({ ...group, items: group.items.filter(item => demoPages.has(item.path)) }))
 const pageNames = Object.fromEntries(navGroups.flatMap((group) => group.items.map((item) => [item.path, item.label])))
 
 function StatusPill({ value }) {
@@ -120,7 +122,7 @@ function SolutionMatchCard({ match, compact = false }) {
   </article>
 }
 
-export function AppShell({ health, actor, users, setActor, staff, onLogout, theme, onThemeToggle, isolatedFullDemo, children }) {
+export function AppShell({ demo, onSwitch, health, actor, users, setActor, staff, onLogout, theme, onThemeToggle, isolatedFullDemo, children }) {
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const location = useLocation()
@@ -134,7 +136,7 @@ export function AppShell({ health, actor, users, setActor, staff, onLogout, them
     <aside className={`sidebar glass ${mobileOpen ? 'sidebar--mobile-open' : ''}`} aria-label="Main navigation">
       <div className="sidebar-brand-row"><button className="brand" onClick={() => navigate(!isHostedPreview && !staff ? '/complaints' : '/')} aria-label="LabNexus home"><span className="brand-mark"><Icon name="nexus" size={19} /></span><span className="brand-name">LabNexus</span></button><button className="collapse-button" onClick={() => setCollapsed((value) => !value)} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}><Icon name="chevrons" size={17} /></button></div>
       <div className="sidebar-label">CAMPUS OPERATIONS</div>
-      <nav className="sidebar-nav">{(isHostedPreview ? navGroups.map(group => ({ ...group, items: group.items.filter(item => item.path !== '/common-faults') })) : staff
+      <nav className="sidebar-nav">{(demo ? demoNav : isHostedPreview ? navGroups.map(group => ({ ...group, items: group.items.filter(item => item.path !== '/common-faults') })) : staff
         ? [...navGroups, { label: 'Student services', items: [{ label: 'Student Complaints', path: '/complaints', icon: 'alert' }, ...(staff.role === 'admin' ? [{ label: 'Manage users', path: '/staff/users', icon: 'user' }] : []), ...(['admin', 'lab_assistant'].includes(staff.role) ? [{ label: 'Manage labs', path: '/staff/labs', icon: 'building' }] : [])] }]
         : [{ label: 'Student services', items: [{ label: 'Student Complaints', path: '/complaints', icon: 'alert' }] }]).map((group) => <div className="nav-group" key={group.label}><p className="nav-group-label">{group.label}</p>{group.items.map((item) => <NavLink key={item.path} to={item.path} end={item.path === '/'} title={collapsed ? item.label : undefined} aria-label={item.label} onClick={() => setMobileOpen(false)} className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}><Icon name={item.icon} size={18} /><span>{item.label}</span>{item.path === '/assistant' && <span className="nav-link__spark" aria-hidden="true">✦</span>}</NavLink>)}</div>)}</nav>
       <div className="sidebar-bottom"><div className="education-note"><span className="education-note__icon"><Icon name="heart" size={16} /></span><div><strong>Learning without barriers</strong><span>Inclusive Education</span></div></div><div className="sidebar-version">LABNEXUS · v{frontendPackage.version}</div></div>
@@ -143,7 +145,7 @@ export function AppShell({ health, actor, users, setActor, staff, onLogout, them
       <header className="topbar glass">
         <div className="breadcrumbs">{monitoringDetail ? <Link to="/monitoring">Monitoring pilot</Link> : <span>LabNexus</span>}<Icon name="chevron-right" size={14} /><strong>{pageTitle}</strong></div>
         <div className="topbar-actions">
-          {(staff || isHostedPreview) && <><span className="data-scope-badge" title={staff?.runtime_mode === 'cloud' ? 'Authorized institutional records' : isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{staff?.runtime_mode === 'cloud' ? 'Institutional data' : isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span>
+          {(staff || isHostedPreview) && <><span className="data-scope-badge" title={demo ? 'Read-only fictional records' : staff?.runtime_mode === 'cloud' ? 'Authorized institutional records' : isMonitoringPilot ? 'Separate access-controlled real agent monitoring pilot' : 'This local evaluation uses fictional demonstration records'}><Icon name={isMonitoringPilot ? 'shield' : 'info'} size={13} />{demo ? 'Demo data' : staff?.runtime_mode === 'cloud' ? 'Institutional data' : isMonitoringPilot ? 'Monitoring pilot' : 'Demo data'}</span>
           <div className="connection-indicator" role="status"><span className={`connection-dot connection-dot--${health.state}`} /><span>{health.label}</span></div></>}
           {!isHostedPreview && (staff
             ? <><span className="staff-role-label">{staff.role === 'faculty' ? 'Lab Faculty' : staff.role === 'lab_assistant' ? 'Lab Assistant' : 'Admin'}</span><button className="button button--quiet" onClick={onLogout}>Sign out</button></>
@@ -157,7 +159,18 @@ export function AppShell({ health, actor, users, setActor, staff, onLogout, them
       {isPublicDemo && <div className="preview-notice" role="note"><Icon name="info" size={16} /><span>{PUBLIC_DEMO_NOTICE}</span></div>}
       {isolatedFullDemo && <div className="preview-notice" role="note"><Icon name="info" size={16} /><span><strong>Isolated local demonstration.</strong> All records are fictional. Groq is optional and requires your consent.</span></div>}
       {!isPublicDemo && isHostedPreview && <div className="preview-notice" role="note"><Icon name="shield" size={16} /><span><strong>Protected demonstration preview.</strong> This instance uses fictional sample records. Database-changing actions, AI provider requests, and real-device monitoring are disabled.</span></div>}
-      <main className="main-content">{children}</main>
+      {staff?.runtime_mode === 'cloud' && staff.role === 'admin' && (
+        <div className="preview-notice" role="group" aria-label="Workspace">
+          {['live', 'demo'].map(value => {
+            const selected = demo === (value === 'demo')
+            return <button key={value} type="button" aria-pressed={selected}
+              className={selected ? 'button button--primary' : 'button button--quiet'}
+              onClick={() => !selected && onSwitch(value)}>{value === 'demo' ? 'Demo' : 'Live'}</button>
+          })}
+          <span role="status">{demo ? 'Fictional records · Read-only' : 'Institutional records'}</span>
+        </div>
+      )}
+      <main className="main-content" key={demo ? 'demo' : 'default'}>{children}</main>
       <footer className="app-footer"><span>LabNexus · CodeFlow</span><span>Wispr Flow × Scaler · Inclusive Education</span></footer>
     </div>
   </div>
@@ -180,7 +193,7 @@ function MetricCard({ label, value, icon, note, tone = 'purple' }) {
   return <GlassPanel className={`metric-card metric-card--${tone}`}><div className="metric-card__top"><span>{label}</span><span className="metric-icon"><Icon name={icon} size={18} /></span></div><div className="metric-value">{value ?? '—'}</div><div className="metric-note">{note}</div></GlassPanel>
 }
 
-function DashboardPage() {
+function DashboardPage({ demo }) {
   const { data, loading, error, refresh } = useResource('/api/dashboard')
   useEffect(() => {
     const handleDataChanged = () => refresh()
@@ -206,7 +219,7 @@ function DashboardPage() {
   }).join(', ')
   const chartDescription = `Computer distribution: ${distribution.map(([label, value]) => `${label} ${value}`).join(', ')}. Counts are derived from registered records.`
   return <>
-    <PageHeading eyebrow="CAMPUS OVERVIEW" title="Good day, team" description="A live view of available laboratory records, reported issues, and recent maintenance." action={<Link className="button button--primary" to="/assistant"><Icon name="spark" size={16} /> Open voice workspace</Link>} />
+    <PageHeading eyebrow="CAMPUS OVERVIEW" title="Good day, team" description={demo ? "Explore fictional laboratories and maintenance history." : "A live view of available laboratory records, reported issues, and recent maintenance."} action={!demo && <Link className="button button--primary" to="/assistant"><Icon name="spark" size={16} /> Open voice workspace</Link>} />
     {loading && <LoadingState />}{!loading && <ErrorState error={error} retry={refresh} />}
     {data && <>
       <div className="demo-banner"><span className="demo-banner__mark"><Icon name="info" size={16} /></span><span><strong>{data.is_demo ? "Demonstration data" : "Institutional records"}</strong> · {data.is_demo ? "These fictional sample records are illustrative, not live monitoring results." : "Authorized stored records; cloud agent reporting remains disabled."}</span><span className="demo-banner__scope">{data.data_scope}</span></div>
@@ -228,7 +241,8 @@ function DashboardPage() {
           {(data.recent_repair_activity || []).length === 0 && <p className="no-repair-activity">No repair attempts recorded in this data scope.</p>}
         </GlassPanel>
       </section>
-      <section className="assistant-promo glass"><div className="assistant-promo__orb"><span className="orb-core"><Icon name="soundwave" size={25} /></span></div><div className="assistant-promo__copy"><p className="panel-kicker">VOICE-FIRST WORKSPACE</p><h2>Speak naturally. Keep the context.</h2><p>Use Wispr Flow to dictate into an editable field, then review your words before taking action.</p></div><Link to="/assistant" className="button button--light">Explore voice assistant <Icon name="arrow-right" size={15} /></Link><span className="assistant-promo__glow" /></section><nav className="dashboard-tools" aria-label="Planning tools"><Link to="/exams"><Icon name="clipboard" size={15} /> Check examination readiness <Icon name="arrow-right" size={13} /></Link><Link to="/analytics"><Icon name="chart" size={15} /> Review fault analytics <Icon name="arrow-right" size={13} /></Link></nav>
+      {!demo && <section className="assistant-promo glass"><div className="assistant-promo__orb"><span className="orb-core"><Icon name="soundwave" size={25} /></span></div><div className="assistant-promo__copy"><p className="panel-kicker">VOICE-FIRST WORKSPACE</p><h2>Speak naturally. Keep the context.</h2><p>Use Wispr Flow to dictate into an editable field, then review your words before taking action.</p></div><Link to="/assistant" className="button button--light">Explore voice assistant <Icon name="arrow-right" size={15} /></Link><span className="assistant-promo__glow" /></section>}
+      <nav className="dashboard-tools" aria-label="Planning tools"><Link to="/exams"><Icon name="clipboard" size={15} /> Check examination readiness <Icon name="arrow-right" size={13} /></Link>{!demo && <Link to="/analytics"><Icon name="chart" size={15} /> Review fault analytics <Icon name="arrow-right" size={13} /></Link>}</nav>
     </>}
   </>
 }
@@ -459,7 +473,7 @@ function ComputersPage() {
   </>
 }
 
-function FaultsPage({ actor }) {
+function FaultsPage({ actor, readOnly = isPublicDemo }) {
   const location = useLocation()
   const [computerId, setComputerId] = useState(new URLSearchParams(location.search).get('computer') || '')
   const [search, setSearch] = useState('')
@@ -482,14 +496,14 @@ function FaultsPage({ actor }) {
     catch (error) { setFormError(error.message) } finally { setSaving(false) }
   }
   const canReport = actor && ['admin', 'faculty', 'lab_assistant'].includes(actor.role)
-  return <><PageHeading eyebrow="FAULT MANAGEMENT" title="Fault reports" description="Reported symptoms are kept separate from confirmed diagnostic findings." action={!isPublicDemo && <button className="button button--primary" onClick={() => { setShowForm((open) => !open); setFormError('') }}><Icon name="plus" size={16} /> Report a fault</button>} />
+  return <><PageHeading eyebrow="FAULT MANAGEMENT" title="Fault reports" description="Reported symptoms are kept separate from confirmed diagnostic findings." action={!readOnly && <button className="button button--primary" onClick={() => { setShowForm((open) => !open); setFormError('') }}><Icon name="plus" size={16} /> Report a fault</button>} />
     <GlassPanel className="filter-bar"><label className="search-box"><Icon name="search" size={17} /><span className="sr-only">Search faults</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search reports…" /></label><label className="filter-select"><span className="sr-only">Filter by status</span><select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All statuses</option>{['open', 'in_progress', 'escalated', 'resolved'].map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}</select></label>{computerId && <button className="text-button" onClick={() => setComputerId('')}>Clear computer filter</button>}</GlassPanel>
-    {!isPublicDemo && showForm && <GlassPanel className="form-panel"><div className="panel-heading"><div><p className="panel-kicker">NEW REPORT</p><h2>Describe the reported issue</h2></div><button className="icon-button" onClick={() => setShowForm(false)} aria-label="Close report form"><Icon name="close" /></button></div>{!actor && <div className="inline-error" role="status">Choose a demo role in the top bar to create a demonstration report.</div>}{formError && <ErrorState error={formError} />}<form className="data-form" onSubmit={submitFault}><label>Computer<select required value={form.computer_id} onChange={(event) => setForm({ ...form, computer_id: event.target.value })}><option value="">Select a computer</option>{(computers.data?.items || []).map((computer) => <option key={computer.id} value={computer.id}>{computer.pc_code} · {labs.data?.items?.find((lab) => lab.id === computer.lab_id)?.name}</option>)}</select></label><label>Application <span className="optional">optional</span><input value={form.application} onChange={(event) => setForm({ ...form, application: event.target.value })} maxLength="120" /></label><label className="form-wide">Title<input required value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} maxLength="240" /></label><label className="form-wide">Description<textarea required rows="2" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><label className="form-wide">Reported symptoms<textarea required rows="2" value={form.reported_symptoms} onChange={(event) => setForm({ ...form, reported_symptoms: event.target.value })} /><small>Describe what was observed; this is not a verified diagnosis.</small></label><label>Severity<select value={form.severity} onChange={(event) => setForm({ ...form, severity: event.target.value })}>{['unknown', 'low', 'medium', 'high', 'critical'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Input method<select value={form.input_method} onChange={(event) => setForm({ ...form, input_method: event.target.value })}><option value="manual">Manual</option><option value="wispr_flow_dictation">Wispr Flow dictation (declared)</option><option value="other_voice">Other voice input (declared)</option></select></label><div className="form-actions form-wide"><button className="button button--primary" type="submit" disabled={!canReport || saving}>{saving ? 'Saving…' : 'Create fault report'}</button></div></form></GlassPanel>}
-    {faults.loading && <LoadingState />}{!faults.loading && <ErrorState error={faults.error} retry={faults.refresh} />}{faults.data && <GlassPanel className="table-panel"><div className="table-scroll"><table><thead><tr><th>Issue</th><th>Computer / lab</th><th>Severity</th><th>Status</th><th>Reported</th><th>Next action</th></tr></thead><tbody>{faults.data.items.map((fault) => <tr key={fault.id}><td><strong>{fault.title}</strong><small>{fault.application || 'Application not specified'} · reported symptoms</small></td><td>{fault.computer.pc_code}<small>{fault.laboratory.name}</small></td><td><StatusPill value={fault.severity} /></td><td><StatusPill value={fault.status} /></td><td>{new Date(fault.reported_at).toLocaleDateString()}</td><td>{fault.status === 'open' && actor && ['admin', 'lab_assistant'].includes(actor.role) ? <button className="text-button" onClick={() => changeStatus(fault, 'in_progress')}>Start work</button> : fault.status === 'in_progress' && actor && ['admin', 'lab_assistant'].includes(actor.role) ? <button className="text-button" onClick={() => changeStatus(fault, 'escalated')}>Escalate</button> : <Link className="text-button" to="/repairs">Repair history</Link>}</td></tr>)}</tbody></table></div>{faults.data.items.length === 0 && <EmptyState title="No fault reports found" detail={isPublicDemo ? 'No sample fault reports match these filters.' : 'Adjust the filters or create a report if a demo actor is selected.'} />}</GlassPanel>}
+    {!readOnly && showForm && <GlassPanel className="form-panel"><div className="panel-heading"><div><p className="panel-kicker">NEW REPORT</p><h2>Describe the reported issue</h2></div><button className="icon-button" onClick={() => setShowForm(false)} aria-label="Close report form"><Icon name="close" /></button></div>{!actor && <div className="inline-error" role="status">Choose a demo role in the top bar to create a demonstration report.</div>}{formError && <ErrorState error={formError} />}<form className="data-form" onSubmit={submitFault}><label>Computer<select required value={form.computer_id} onChange={(event) => setForm({ ...form, computer_id: event.target.value })}><option value="">Select a computer</option>{(computers.data?.items || []).map((computer) => <option key={computer.id} value={computer.id}>{computer.pc_code} · {labs.data?.items?.find((lab) => lab.id === computer.lab_id)?.name}</option>)}</select></label><label>Application <span className="optional">optional</span><input value={form.application} onChange={(event) => setForm({ ...form, application: event.target.value })} maxLength="120" /></label><label className="form-wide">Title<input required value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} maxLength="240" /></label><label className="form-wide">Description<textarea required rows="2" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><label className="form-wide">Reported symptoms<textarea required rows="2" value={form.reported_symptoms} onChange={(event) => setForm({ ...form, reported_symptoms: event.target.value })} /><small>Describe what was observed; this is not a verified diagnosis.</small></label><label>Severity<select value={form.severity} onChange={(event) => setForm({ ...form, severity: event.target.value })}>{['unknown', 'low', 'medium', 'high', 'critical'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Input method<select value={form.input_method} onChange={(event) => setForm({ ...form, input_method: event.target.value })}><option value="manual">Manual</option><option value="wispr_flow_dictation">Wispr Flow dictation (declared)</option><option value="other_voice">Other voice input (declared)</option></select></label><div className="form-actions form-wide"><button className="button button--primary" type="submit" disabled={!canReport || saving}>{saving ? 'Saving…' : 'Create fault report'}</button></div></form></GlassPanel>}
+    {faults.loading && <LoadingState />}{!faults.loading && <ErrorState error={faults.error} retry={faults.refresh} />}{faults.data && <GlassPanel className="table-panel"><div className="table-scroll"><table><thead><tr><th>Issue</th><th>Computer / lab</th><th>Severity</th><th>Status</th><th>Reported</th><th>Next action</th></tr></thead><tbody>{faults.data.items.map((fault) => <tr key={fault.id}><td><strong>{fault.title}</strong><small>{fault.application || 'Application not specified'} · reported symptoms</small></td><td>{fault.computer.pc_code}<small>{fault.laboratory.name}</small></td><td><StatusPill value={fault.severity} /></td><td><StatusPill value={fault.status} /></td><td>{new Date(fault.reported_at).toLocaleDateString()}</td><td>{fault.status === 'open' && actor && ['admin', 'lab_assistant'].includes(actor.role) ? <button className="text-button" onClick={() => changeStatus(fault, 'in_progress')}>Start work</button> : fault.status === 'in_progress' && actor && ['admin', 'lab_assistant'].includes(actor.role) ? <button className="text-button" onClick={() => changeStatus(fault, 'escalated')}>Escalate</button> : <Link className="text-button" to="/repairs">Repair history</Link>}</td></tr>)}</tbody></table></div>{faults.data.items.length === 0 && <EmptyState title="No fault reports found" detail={readOnly ? 'No sample fault reports match these filters.' : 'Adjust the filters or create a report if a demo actor is selected.'} />}</GlassPanel>}
   </>
 }
 
-function RepairsPage({ actor }) {
+function RepairsPage({ actor, readOnly = isPublicDemo }) {
   const [faultId, setFaultId] = useState('')
   const [description, setDescription] = useState('')
   const [selectedRepair, setSelectedRepair] = useState(null)
@@ -501,7 +515,7 @@ function RepairsPage({ actor }) {
   const repairs = useResource('/api/repairs?limit=100')
   const mutate = async (path, method, body) => { setMessage(''); setError(''); try { await requestJson(path, { method, actorId: actor?.id, body }); setMessage('Update saved.'); setDescription(''); setVerification(''); setSelectedRepair(null); setConfirmed(false); repairs.refresh(); faults.refresh() } catch (err) { setError(err.message) } }
   const canManage = actor && ['admin', 'lab_assistant'].includes(actor.role)
-  if (isPublicDemo) return <><PageHeading eyebrow="MAINTENANCE" title="Repair history" description="Browse fictional repair attempts and verified records. Record creation and verification are disabled in this hosted demo." /><GlassPanel><p className="panel-kicker">READ-ONLY PUBLIC DEMONSTRATION</p><p>Repair documentation and verification are available in the local installation only.</p></GlassPanel>{repairs.loading && <LoadingState />}{repairs.error && <ErrorState error={repairs.error} retry={repairs.refresh} />}{repairs.data && <GlassPanel className="table-panel"><div className="panel-heading table-heading"><div><p className="panel-kicker">SAMPLE REPAIR RECORDS</p><h2>{repairs.data.total} attempts</h2></div></div><div className="table-scroll"><table><thead><tr><th>Repair</th><th>Fault</th><th>Verification</th><th>Verified at</th><th>Knowledge</th></tr></thead><tbody>{repairs.data.items.map((repair) => <tr key={repair.id}><td><strong>{repair.repair_description}</strong><small>Attempt #{repair.id} · illustrative sample</small></td><td>Fault #{repair.fault_id}</td><td><StatusPill value={repair.verification_status} /></td><td>{repair.verified_at ? new Date(repair.verified_at).toLocaleString() : '—'}</td><td>{repair.knowledge_entry_id ? `Entry #${repair.knowledge_entry_id}` : '—'}</td></tr>)}</tbody></table></div></GlassPanel>}</>
+  if (readOnly) return <><PageHeading eyebrow="MAINTENANCE" title="Repair history" description="Browse fictional repair attempts and verified records. Record creation and verification are disabled in this hosted demo." /><GlassPanel><p className="panel-kicker">READ-ONLY PUBLIC DEMONSTRATION</p><p>Repair documentation and verification are available in the local installation only.</p></GlassPanel>{repairs.loading && <LoadingState />}{repairs.error && <ErrorState error={repairs.error} retry={repairs.refresh} />}{repairs.data && <GlassPanel className="table-panel"><div className="panel-heading table-heading"><div><p className="panel-kicker">SAMPLE REPAIR RECORDS</p><h2>{repairs.data.total} attempts</h2></div></div><div className="table-scroll"><table><thead><tr><th>Repair</th><th>Fault</th><th>Verification</th><th>Verified at</th><th>Knowledge</th></tr></thead><tbody>{repairs.data.items.map((repair) => <tr key={repair.id}><td><strong>{repair.repair_description}</strong><small>Attempt #{repair.id} · illustrative sample</small></td><td>Fault #{repair.fault_id}</td><td><StatusPill value={repair.verification_status} /></td><td>{repair.verified_at ? new Date(repair.verified_at).toLocaleString() : '—'}</td><td>{repair.knowledge_entry_id ? `Entry #${repair.knowledge_entry_id}` : '—'}</td></tr>)}</tbody></table></div></GlassPanel>}</>
   return <><PageHeading eyebrow="MAINTENANCE" title="Repair history" description="Track attempts and record human verification. Unverified and failed attempts remain in the history." />{error && <ErrorState error={error} />}{message && <div className="success-note" role="status"><Icon name="check" size={16} />{message}</div>}
     <div className="assistant-columns"><GlassPanel className="form-panel"><div className="panel-heading"><div><p className="panel-kicker">NEW ATTEMPT</p><h2>Document a repair</h2></div></div>{!actor && <p className="helper-note">Choose a demo role in the top bar to create a demonstration repair.</p>}<form className="data-form data-form--single" onSubmit={(event) => { event.preventDefault(); mutate('/api/repairs', 'POST', { fault_id: Number(faultId), repair_description: description, input_method: 'manual' }) }}><label>Open fault<select required value={faultId} onChange={(event) => setFaultId(event.target.value)}><option value="">Select a fault</option>{(faults.data?.items || []).map((fault) => <option value={fault.id} key={fault.id}>{fault.computer.pc_code} · {fault.title}</option>)}</select></label><label>Repair performed<textarea required rows="4" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe the action taken…" /></label><button className="button button--primary" disabled={!canManage}>Save unverified attempt</button><small>New repair attempts always begin unverified. This does not resolve the fault.</small></form></GlassPanel><GlassPanel><div className="panel-heading"><div><p className="panel-kicker">VERIFICATION</p><h2>Confirm a repair result</h2></div></div><label className="field-label">Unverified attempt<select className="standalone-select" value={selectedRepair || ''} onChange={(event) => setSelectedRepair(event.target.value)}><option value="">Select repair</option>{(repairs.data?.items || []).filter((repair) => repair.verification_status === 'unverified').map((repair) => <option key={repair.id} value={repair.id}>#{repair.id} · {repair.repair_description.slice(0, 55)}</option>)}</select></label><label className="field-label">Verification evidence<textarea className="standalone-textarea" rows="3" value={verification} onChange={(event) => setVerification(event.target.value)} placeholder="What was tested and observed?" /></label><label className="confirm-check"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />I performed or reviewed this verification.</label><div className="verification-actions"><button className="button button--primary" disabled={!canManage || !selectedRepair || !verification.trim() || !confirmed} onClick={() => mutate(`/api/repairs/${selectedRepair}/verify`, 'POST', { outcome: 'verified', verification_details: verification, confirmed: true })}>Verify successful repair</button><button className="button button--quiet" disabled={!canManage || !selectedRepair || !verification.trim() || !confirmed} onClick={() => mutate(`/api/repairs/${selectedRepair}/verify`, 'POST', { outcome: 'failed', verification_details: verification, confirmed: true })}>Record failure</button></div></GlassPanel></div>
     {repairs.loading && <LoadingState />}{!repairs.loading && <ErrorState error={repairs.error} retry={repairs.refresh} />}{repairs.data && <GlassPanel className="table-panel"><div className="panel-heading table-heading"><div><p className="panel-kicker">REPAIR RECORDS</p><h2>{repairs.data.total} attempts</h2></div></div><div className="table-scroll"><table><thead><tr><th>Repair</th><th>Fault</th><th>Verification</th><th>Verified at</th><th>Knowledge</th></tr></thead><tbody>{repairs.data.items.map((repair) => <tr key={repair.id}><td><strong>{repair.repair_description}</strong><small>Attempt #{repair.id}</small></td><td>Fault #{repair.fault_id}</td><td><StatusPill value={repair.verification_status} /></td><td>{repair.verified_at ? new Date(repair.verified_at).toLocaleString() : '—'}</td><td>{repair.knowledge_entry_id ? `Entry #${repair.knowledge_entry_id}` : '—'}</td></tr>)}</tbody></table></div></GlassPanel>}
@@ -552,13 +566,13 @@ function FaultRecordPage() {
   return <><Link className="back-link" to="/faults"><Icon name="arrow-left" size={15} /> Fault reports</Link>{fault.loading && <LoadingState />}{fault.error && <ErrorState error={fault.error} retry={fault.refresh} />}{fault.data && <><PageHeading eyebrow={`${fault.data.computer.pc_code} · ${fault.data.laboratory.name}`} title={fault.data.title} description={`Fault #${fault.data.id} · reported ${new Date(fault.data.reported_at).toLocaleString()}`} action={<StatusPill value={fault.data.status} />} /><div className="knowledge-detail-grid"><GlassPanel><p className="panel-kicker">USER-REPORTED INFORMATION</p><p><strong>Application:</strong> {fault.data.application || 'Not specified'}</p><p>{fault.data.description}</p><div className="solution-block"><span>REPORTED SYMPTOMS · NOT A VERIFIED DIAGNOSIS</span><p>{fault.data.reported_symptoms}</p></div><p>Reported by {fault.data.reported_by.name} · severity {fault.data.severity}</p><p>{fault.data.is_demo && 'Illustrative demonstration record'}</p></GlassPanel><GlassPanel><p className="panel-kicker">SOURCE COMPUTER</p><h2>{fault.data.computer.pc_code}</h2><p>{fault.data.laboratory.name}</p><p>Input recorded as {fault.data.input_method.replaceAll('_',' ')}</p><Link className="button button--quiet" to={`/computers/${fault.data.computer_id}`}>View computer and repair history <Icon name="arrow-right" size={14} /></Link></GlassPanel></div></>}</>
 }
 
-function ExamsPage() {
+function ExamsPage({ demo }) {
   const [profiles, setProfiles] = useState([]); const [labs, setLabs] = useState([]); const [profileId, setProfileId] = useState(''); const [labId, setLabId] = useState(''); const [assessment, setAssessment] = useState(null); const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState('')
   const refresh = () => { setLoading(true); Promise.all([requestJson('/api/exam-profiles?active_only=true&limit=100'), requestJson('/api/labs?limit=100')]).then(([p, l]) => { setProfiles(p.items); setLabs(l.items); setProfileId((value) => value || String(p.items[0]?.id || '')); setLabId((value) => value || String(l.items[0]?.id || '')); setError('') }).catch((e) => setError(e.message)).finally(() => setLoading(false)) }
   useEffect(() => { refresh() }, [])
   const runAssessment = async (event) => { event.preventDefault(); setBusy(true); setError(''); try { setAssessment(await checkExamReadiness({ profile_id: Number(profileId), lab_id: Number(labId) })) } catch (e) { setError(e.message); setAssessment(null) } finally { setBusy(false) } }
   const totals = assessment?.summary
-  return <><PageHeading eyebrow="EXAM PREPARATION" title="Examination readiness" description={isCloudMode() ? "Deterministic checks over authorized stored diagnostic records." : "Deterministic rule checks over stored diagnostic records. Results are sample data and do not represent live physical computer checks."} action={<span className="sample-label">{isCloudMode() ? "INSTITUTIONAL DATA" : "DEMONSTRATION DATA"}</span>} />
+  return <><PageHeading eyebrow="EXAM PREPARATION" title="Examination readiness" description={!demo && isCloudMode() ? "Deterministic checks over authorized stored diagnostic records." : "Deterministic rule checks over stored diagnostic records. Results are sample data and do not represent live physical computer checks."} action={<span className="sample-label">{!demo && isCloudMode() ? "INSTITUTIONAL DATA" : "DEMONSTRATION DATA"}</span>} />
     <GlassPanel className="readiness-selector"><form onSubmit={runAssessment}><label>Examination profile<select className="standalone-select" value={profileId} onChange={(e) => setProfileId(e.target.value)}>{profiles.map((p) => <option value={p.id} key={p.id}>{p.name}</option>)}</select></label><label>Laboratory<select className="standalone-select" value={labId} onChange={(e) => setLabId(e.target.value)}>{labs.map((l) => <option value={l.id} key={l.id}>{l.name}</option>)}</select></label><button className="button button--primary" disabled={busy || !profileId || !labId}>{busy ? 'Checking stored results…' : 'Assess readiness'}</button></form><p>Only the latest required diagnostic for each computer is used. Missing, unknown, unsupported or stale results cannot count as passed.</p></GlassPanel>
     {loading && <LoadingState />}{error && <ErrorState error={error} retry={refresh} />}
     {profiles.length > 0 && <div className="exam-grid">{profiles.map((profile) => <GlassPanel className={`exam-card ${String(profile.id) === profileId ? 'exam-card--selected' : ''}`} key={profile.id}><div className="exam-card__top"><span className="feature-icon feature-icon--blue"><Icon name="clipboard" size={19} /></span><span className="exam-subject">{profile.subject}</span></div><h2>{profile.name}</h2><p>{profile.description || 'Subject specific checks.'}</p><div className="required-checks"><span>REQUIRED DIAGNOSTIC CHECKS</span>{profile.required_checks.map((check) => <div className="check-row" key={check.check_name}><span>{check.check_name.replaceAll('_', ' ')}</span><span className="expected-result">Expected: {check.expected_result}</span></div>)}</div><button type="button" className="text-button" onClick={() => { setProfileId(String(profile.id)); setAssessment(null) }}>Select profile</button></GlassPanel>)}</div>}
@@ -943,6 +957,16 @@ export default function App() {
   const [theme, setTheme] = useState(getInitialTheme)
   const [users] = useState([])
   const [staff, setStaff] = useState(null)
+  const [workspace, setWorkspace] = useState('live')
+  const demo = workspace === 'demo'
+  function switchWorkspace(next) {
+    setWorkspace(selectWorkspace(next, staff))
+    navigate('/', { replace: true })
+  }
+  function clearStaff() {
+    setWorkspace(selectWorkspace('live'))
+    setStaff(null)
+  }
   const { aiConsent, consentSessionId, onAiConsentChange, resetConsent } = useGroqConsent(staff)
   const [isolatedFullDemo, setIsolatedFullDemo] = useState(null)
   useEffect(() => {
@@ -983,14 +1007,14 @@ export default function App() {
   const actor = staff ? { id: staff.id, role: staff.role, name: staff.username } : null
   const setActor = () => {} // Local privileges come exclusively from the server session.
   async function logout() {
-    try { await signOutStaff(); resetConsent(); setStaff(null); setAuthError(''); navigate('/complaints') }
+    try { await signOutStaff(); resetConsent(); clearStaff(); setAuthError(''); navigate('/complaints') }
     catch (error) {
-      if (error.status === 401) { resetConsent(); setStaff(null); setAuthError(''); navigate('/complaints') }
+      if (error.status === 401) { resetConsent(); clearStaff(); setAuthError(''); navigate('/complaints') }
       else setAuthError(error.message)
     }
   }
   useEffect(() => {
-    const expired = () => { setStaff(null); navigate('/complaints') }
+    const expired = () => { clearStaff(); navigate('/complaints') }
     window.addEventListener('labnexus:staff-expired', expired)
     return () => window.removeEventListener('labnexus:staff-expired', expired)
   }, [navigate])
@@ -1013,33 +1037,35 @@ export default function App() {
   }, [])
   if (!authReady) return <LoadingState label="Checking access…" />
   if (authUnavailable) return <ErrorState error="Cloud access is temporarily unavailable. The backend may be starting. Retry without signing in again." retry={() => setAuthAttempt(value => value + 1)} />
-  return <AppShell health={health} actor={actor} users={users} setActor={setActor} staff={staff} onLogout={logout} theme={theme} isolatedFullDemo={isolatedFullDemo} onThemeToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>
+  return <AppShell demo={demo} onSwitch={switchWorkspace} health={health} actor={actor} users={users} setActor={setActor} staff={staff} onLogout={logout} theme={theme} isolatedFullDemo={isolatedFullDemo} onThemeToggle={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>
     {authError && <ErrorState error={authError} />}
     {!isHostedPreview && !staff ? <Routes>
       <Route path="/complaints" element={<StudentComplaints cloudMode={health.runtimeMode === 'cloud' || isCloudMode()} />} />
       <Route path="/staff/sign-in" element={<StaffLogin onLogin={(data) => { setStaff(data); navigate('/') }} />} />
       <Route path="*" element={<Navigate to="/complaints" replace />} />
     </Routes> : <Routes>
+    {!demo && <>
     {!isHostedPreview && <Route path="/complaints" element={<StudentComplaints staff role={staff.role} cloudMode={staff.runtime_mode === 'cloud'} />} />}
     {!isHostedPreview && staff?.role === 'admin' && <Route path="/staff/users" element={<StaffManagement />} />}
     {!isHostedPreview && ['admin', 'lab_assistant'].includes(staff?.role) && <Route path="/staff/labs" element={<LabManagement role={staff.role} />} />}
     {!isHostedPreview && <Route path="/staff/sign-in" element={<StaffLogin onLogin={(data) => { setStaff(data); navigate('/') }} />} />}
-    <Route path="/" element={<DashboardPage />} />
     <Route path="/assistant" element={<AssistantPage actor={actor} aiConsent={aiConsent} consentSessionId={consentSessionId} onAiConsentChange={onAiConsentChange} />} />
+    <Route path="/monitoring" element={isolatedFullDemo === null ? <LoadingState /> : <MonitoringDirectoryPage isolatedFullDemo={isolatedFullDemo} role={staff?.role} cloudAgentEnabled={health.cloudAgentEnabled} />} />
+    <Route path="/monitoring/:computerId" element={isolatedFullDemo === null ? <LoadingState /> : isolatedFullDemo ? <SampleMonitoringRedirect /> : <MonitoringComputerPage role={staff?.role} cloudAgentEnabled={health.cloudAgentEnabled} />} />
+    {!isHostedPreview && <Route path="/common-faults" element={<CommonFaults role={staff?.role} />} />}
+    <Route path="/knowledge" element={<KnowledgePage />} />
+    <Route path="/knowledge/:solutionId" element={<KnowledgeEntryPage />} />
+    <Route path="/analytics" element={<AnalyticsPage />} />
+    <Route path="/settings" element={<SettingsPage health={health} actor={actor} users={users} setActor={setActor} />} />
+    </>}
+    <Route path="/" element={<DashboardPage demo={demo} />} />
     <Route path="/labs" element={<LaboratoriesPage />} />
     <Route path="/computers" element={<ComputersPage />} />
     <Route path="/computers/:computerId" element={<ComputerDetailsPage />} />
-    <Route path="/monitoring" element={isolatedFullDemo === null ? <LoadingState /> : <MonitoringDirectoryPage isolatedFullDemo={isolatedFullDemo} role={staff?.role} cloudAgentEnabled={health.cloudAgentEnabled} />} />
-    <Route path="/monitoring/:computerId" element={isolatedFullDemo === null ? <LoadingState /> : isolatedFullDemo ? <SampleMonitoringRedirect /> : <MonitoringComputerPage role={staff?.role} cloudAgentEnabled={health.cloudAgentEnabled} />} />
-    <Route path="/faults" element={<FaultsPage actor={actor} />} />
-    {!isHostedPreview && <Route path="/common-faults" element={<CommonFaults role={staff?.role} />} />}
+    <Route path="/faults" element={<FaultsPage actor={demo ? null : actor} readOnly={demo || isPublicDemo} />} />
     <Route path="/faults/:faultId" element={<FaultRecordPage />} />
-    <Route path="/repairs" element={<RepairsPage actor={actor} />} />
-    <Route path="/knowledge" element={<KnowledgePage />} />
-    <Route path="/knowledge/:solutionId" element={<KnowledgeEntryPage />} />
-    <Route path="/exams" element={<ExamsPage />} />
-    <Route path="/analytics" element={<AnalyticsPage />} />
-    <Route path="/settings" element={<SettingsPage health={health} actor={actor} users={users} setActor={setActor} />} />
-    <Route path="*" element={<NotFoundPage />} />
+    <Route path="/repairs" element={<RepairsPage actor={demo ? null : actor} readOnly={demo || isPublicDemo} />} />
+    <Route path="/exams" element={<ExamsPage demo={demo} />} />
+    <Route path="*" element={demo ? <Navigate to="/" replace /> : <NotFoundPage />} />
   </Routes>}</AppShell>
 }

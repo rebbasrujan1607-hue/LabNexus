@@ -326,3 +326,42 @@ test('cloud API does not follow redirects or cache responses; cold-start HTML is
   await assert.rejects(cloud.provisionMonitoringDevice({ lab_id: 1 }), /Check the device directory before retrying/)
   assert.equal(calls, 3) // mutations are never replayed by the browser service
 })
+
+test('Cloud workspace is admin-only, read-only, and leaves session operations unscoped', async (t) => {
+  const api = await import('./api.js?workspace-auth')
+  const staff = { runtime_mode: 'cloud', role: 'admin' }
+  const calls = []
+  mockFetch(t, async (url, options) => {
+    calls.push(options.headers)
+    return Response.json(url === '/api/staff/session' ? { ...staff, csrf_token: 'fixture' } : {})
+  })
+  await api.requestJson('/api/staff/session')
+  await api.requestJson('/api/dashboard')
+  const header = 'X-LabNexus-Workspace'
+  assert.equal(calls.at(-1)[header], undefined)
+  for (const denied of [null, { ...staff, role: 'faculty' }, { ...staff, runtime_mode: 'local' }]) {
+    assert.throws(() => api.selectWorkspace('demo', denied))
+  }
+  api.selectWorkspace('demo', staff)
+  await api.requestJson('/api/dashboard')
+  assert.equal(calls.at(-1)[header], 'demo')
+  await assert.rejects(api.requestJson('/api/faults', { method: 'POST' }), /read-only/)
+  await api.checkExamReadiness({ lab_id: 2, profile_id: 1 })
+  assert.equal(calls.at(-1)['X-CSRF-Token'], 'fixture')
+  assert.equal(calls.at(-1)[header], 'demo')
+  await api.requestJson('/api/staff/session', { method: 'DELETE' })
+  assert.equal(calls.at(-1)[header], undefined)
+  api.selectWorkspace('live')
+  await api.requestJson('/api/dashboard')
+  assert.equal(calls.at(-1)[header], undefined)
+})
+
+test('late responses cannot repopulate a workspace after a round trip', async (t) => {
+  const api = await import('./api.js?workspace-race')
+  mockFetch(t, async () => Response.json({ runtime_mode: 'cloud' }))
+  await api.requestJson('/api/staff/session')
+  const pending = api.requestJson('/api/computers')
+  api.selectWorkspace('demo', { role: 'admin', runtime_mode: 'cloud' })
+  api.selectWorkspace('live')
+  await assert.rejects(pending, { name: 'AbortError' })
+})

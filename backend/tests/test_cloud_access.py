@@ -388,3 +388,73 @@ def test_direct_agent_lifecycle(records, direct_origin, monkeypatch):
     assert device["connection_status"] == "connected" and len(device["diagnostics"]) == 2
     assert staff.post(f"/api/monitoring/devices/{pc}/revoke", json={"confirm": True}).status_code == 200
     assert agent.heartbeat(token).status_code == 401
+
+
+def test_workspace_switch_is_request_scoped(records):
+    c, _ = signed("admin")
+    demo = {"X-LabNexus-Workspace": "demo"}
+    for path, ids in (("labs", records["labs"]), ("computers", records["pcs"]),
+                      ("diagnostics", records["diags"]), ("exam-profiles", records["profiles"])):
+        url = "/api/" + path
+        assert c.get(url + f"/{ids[0]}", headers=demo).status_code == 404
+        assert c.get(url + f"/{ids[-1]}").status_code == 404
+        assert [r["id"] for r in c.get(url, headers=demo).json()["items"]] == ids[-1:]
+        live = c.get(url).json()["items"]
+        assert set(ids[:-1]) <= {r["id"] for r in live}
+        assert all(not r["is_demo"] for r in live)
+    for headers, total in [(demo, 1), ({}, c.get("/api/computers").json()["total"])]:
+        dashboard = c.get("/api/dashboard", headers=headers).json()
+        assert dashboard["total_computers"] == total
+        assert dashboard["is_demo"] is bool(headers)
+    for path in ("faults", "repairs", f"computers/{records['pcs'][-1]}/history"):
+        assert c.get("/api/" + path, headers=demo).status_code == 200
+    assert c.get(f"/api/computers/{records['pcs'][0]}/history", headers=demo).status_code == 404
+    payload = {"lab_id": records["labs"][-1], "profile_id": records["profiles"][-1]}
+    assert c.post("/api/exam-readiness/check", headers=demo, json=payload).json()["is_demo"]
+    assert c.post("/api/exam-readiness/check", json=payload).status_code == 404
+    del c.headers["X-CSRF-Token"]
+    assert c.post("/api/exam-readiness/check", headers=demo, json=payload).status_code == 403
+    c.cookies.clear()
+    assert c.get("/api/dashboard", headers=demo).status_code == 401
+
+
+def test_workspace_denied_operations(records):
+    key = "X-LabNexus-Workspace"
+    for role in ("faculty", "assistant"):
+        c, _ = signed(role)
+        assert c.get("/api/dashboard", headers={key: "demo"}).status_code == 403
+    c, _ = signed("admin")
+    for invalid in ([(key, "live"), (key, "demo")], {key: "other"}, {key: ""}):
+        assert c.get("/api/dashboard", headers=invalid).status_code == 403
+    for method, path in [("POST", "faults"), ("PATCH", "faults/1/status"), ("POST", "repairs"),
+                         ("POST", "repairs/1/verify"), ("GET", "monitoring/devices"),
+                         ("POST", "monitoring/devices"), ("POST", "voice/interpret"),
+                         ("GET", "staff/users"), ("POST", "agent/heartbeat"), ("GET", "complaints")]:
+        assert c.request(method, "/api/" + path, headers={key: "demo"}).status_code == 403
+
+
+def test_workspace_history_and_write_isolation(records):
+    from app.models import Fault, Repair, User
+
+    with SessionLocal.begin() as db:
+        user = User(name="Demo", email="demo@example.invalid", role="lab_assistant", is_demo=True)
+        db.add(user)
+        db.flush()
+        fault = Fault(computer_id=records["pcs"][-1], reported_by_id=user.id, title="Demo fault",
+                      description="Demo", reported_symptoms="Demo", is_demo=True)
+        db.add(fault)
+        db.flush()
+        repair = Repair(fault_id=fault.id, performed_by_id=user.id, repair_description="Demo fix", is_demo=True)
+        db.add(repair)
+        db.flush()
+        fault_id, repair_id = fault.id, repair.id
+    c, _ = signed("admin")
+    demo = {"X-LabNexus-Workspace": "demo"}
+    for path, key in [("faults", fault_id), ("repairs", repair_id)]:
+        url = f"/api/{path}"
+        assert c.get(f"{url}/{key}").status_code == 404
+        assert c.get(f"{url}/{key}", headers=demo).json()["is_demo"]
+        assert [row["id"] for row in c.get(url, headers=demo).json()["items"]] == [key]
+    history = c.get(f"/api/computers/{records['pcs'][-1]}/history", headers=demo).json()
+    assert history["items"][0]["repairs"][0]["id"] == repair_id
+    assert c.post("/api/repairs", json={"fault_id": fault_id, "repair_description": "Live edit"}).status_code == 404

@@ -1,6 +1,28 @@
 """Apply assigned-lab boundaries to existing ORM reads in staff requests."""
+import re
+
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session, with_loader_criteria
+
+
+WORKSPACE_HEADER = "X-LabNexus-Workspace"
+_DEMO_READ = re.compile(
+    r"/api/(?:dashboard|(?:labs|faults|repairs|diagnostics|exam-profiles)(?:/[0-9]+)?"
+    r"|computers(?:/[0-9]+(?:/history|/diagnostics|/qr-code)?)?)"
+)
+
+
+def workspace_allowed(request) -> bool:
+    """Deny unfamiliar selectors and routes, including agent and student APIs."""
+    values = request.headers.getlist(WORKSPACE_HEADER)
+    if not values or values == ["live"]:
+        return True
+    if values != ["demo"]:
+        return False
+    path = request.scope["path"]
+    # Assessment computes a result without storing it. Normal CSRF checks apply.
+    return ((request.method == "GET" and _DEMO_READ.fullmatch(path) is not None)
+            or (request.method == "POST" and path == "/api/exam-readiness/check"))
 
 
 @event.listens_for(Session, "do_orm_execute")
@@ -11,7 +33,7 @@ def restrict_staff_reads(state):
     from app.models import Computer, Diagnostic, Fault, KnowledgeBaseEntry, Laboratory, Repair, User, ExaminationProfile, Complaint
     if state.session.info.get("cloud_staff"):
         state.statement = state.statement.options(*[
-            with_loader_criteria(model, model.is_demo.is_(False), include_aliases=True)
+            with_loader_criteria(model, model.is_demo.is_(demo_scope(state.session)), include_aliases=True)
             for model in (Computer, Diagnostic, Fault, KnowledgeBaseEntry, Laboratory, Repair, User, ExaminationProfile)
         ])
         # Complaints have no demo marker; scope through the real computer/lab.
@@ -36,8 +58,8 @@ def restrict_staff_reads(state):
 
 
 def demo_scope(session: Session) -> bool:
-    """Default to demo. Only authenticated cloud sessions select institutional data."""
-    return not session.info.get("cloud_staff", False)
+    """Cloud defaults to Live. Other runtimes retain their existing scope."""
+    return not session.info.get("cloud_staff", False) or session.info.get("demo_workspace", False)
 
 
 def restrict_query(session: Session, query, model):

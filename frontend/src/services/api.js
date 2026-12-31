@@ -4,12 +4,36 @@ let cloudMode = import.meta.env?.VITE_CLOUD_MODE === 'true'
 export const isCloudMode = () => cloudMode
 
 
+// Deliberately memory-only: reloads, new tabs and fresh sessions start in Live.
+let workspace = 'live'
+let generation = new AbortController()
+
+export function selectWorkspace(next, staff) {
+  if (next !== 'live' && !(next === 'demo' && staff?.runtime_mode === 'cloud' && staff.role === 'admin')) {
+    throw new Error('Workspace unavailable.')
+  }
+  if (next !== workspace) {
+    generation.abort()
+    generation = new AbortController()
+    workspace = next
+  }
+  return workspace
+}
+
 export async function requestJson(path, { method = 'GET', body, actorId, accessToken, studentAccess, signal } = {}) {
   if (cloudMode && API_BASE_URL && typeof window !== 'undefined' &&
       new URL(API_BASE_URL, window.location.href).origin !== window.location.origin) {
     throw new Error('Cloud Mode requires a same-origin API.')
   }
   const headers = { Accept: 'application/json' }
+  const scoped = path !== '/api/health' && path !== '/api/staff/session'
+  const current = scoped ? generation.signal : null
+  if (scoped && workspace === 'demo') {
+    if (method !== 'GET' && !(method === 'POST' && path === '/api/exam-readiness/check')) {
+      throw new Error('Demo is read-only.')
+    }
+    headers['X-LabNexus-Workspace'] = 'demo'
+  }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (actorId && !cloudMode) headers['X-Demo-Actor-Id'] = String(actorId)
   if (studentAccess) headers['X-LabNexus-Student-Access'] = studentAccess
@@ -20,7 +44,9 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
   // A free backend can take roughly a minute to wake. Bound the wait and
   // never replay a mutating request automatically (its result may be unknown).
   const timeout = cloudMode ? AbortSignal.timeout(90000) : undefined
-  const requestSignal = timeout && signal ? AbortSignal.any([signal, timeout]) : timeout || signal
+  const requestSignal = cloudMode && scoped
+    ? AbortSignal.any([current, signal, timeout].filter(Boolean))
+    : timeout && signal ? AbortSignal.any([signal, timeout]) : timeout || signal
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       method,
@@ -47,6 +73,7 @@ export async function requestJson(path, { method = 'GET', body, actorId, accessT
     throw new Error('The backend did not return valid JSON.')
   }
 
+  current?.throwIfAborted()
   if (!response.ok) {
     if (response.status === 401 && !studentAccess) cloudCsrf = null
     if (response.status === 401 && !studentAccess && !path.startsWith('/api/staff/session') && (!path.startsWith('/api/monitoring/') || payload?.error?.message === 'Staff sign-in required.') && typeof window !== 'undefined') {

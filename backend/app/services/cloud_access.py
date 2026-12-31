@@ -168,6 +168,11 @@ def cloud_staff(request, db: Session, settings) -> StaffAccount:
         rate_limit(db, settings, (f"staff-write:{account.id}", 120))
     elif request.url.path.startswith("/api/monitoring/"):
         rate_limit(db, settings, (f"staff-monitoring:{account.id}", 180))
+    from app.services.lab_scope import WORKSPACE_HEADER
+    if request.headers.get(WORKSPACE_HEADER) == "demo":
+        if account.role != "admin":
+            raise HTTPException(403, "Demo workspace requires an administrator.")
+        db.info["demo_workspace"] = True
     db.info["cloud_staff"] = True
     if account.role != "admin":
         db.info["staff_lab_ids"] = tuple(db.scalars(select(StaffLab.lab_id).where(StaffLab.staff_id == account.id)))

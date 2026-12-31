@@ -112,7 +112,7 @@ app.add_middleware(
     allow_origins=settings.allowed_origins,
     allow_credentials=settings.is_cloud_runtime,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"] if settings.is_cloud_runtime else ["GET", "POST", "PATCH", "OPTIONS"],
-    allow_headers=["Content-Type", "X-CSRF-Token", "X-LabNexus-Student-Access"] if settings.is_cloud_runtime else ["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-LabNexus-Student-Access", lab_scope.WORKSPACE_HEADER] if settings.is_cloud_runtime else ["Content-Type", "Authorization"],
 )
 
 
@@ -229,6 +229,8 @@ async def protect_cloud_boundary(request: Request, call_next):
         response = rejected(503, "Hosted Cloud Mode is inactive.")
     elif not trusted:
         response = rejected(403, "Cloud transport is not trusted.")
+    elif not lab_scope.workspace_allowed(request):
+        response = rejected(403, "Workspace unavailable for this operation.")
     elif agent and (not current.cloud_agent_enabled or path not in agent_paths or request.method != "POST"):
         response = rejected(403, "Cloud agent operations are disabled.")
     elif agent and (origins or request.headers.get("cookie") or request.url.query

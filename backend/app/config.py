@@ -241,7 +241,7 @@ class Settings(BaseSettings):
         if self.cloud_render_direct_pilot:
             if self.cloud_hosted_enabled:
                 if not self.pilot_window_open():
-                    raise ValueError("Set an absolute pilot deadline within the next hour.")
+                    raise ValueError("Set an absolute pilot deadline within the next seven days.")
             elif self.cloud_pilot_until:
                 raise ValueError("Clear the pilot deadline when disabling hosted access.")
         # Emit only the fixed-schema report, before any subsequent validator can
@@ -409,7 +409,7 @@ class Settings(BaseSettings):
         )
 
     def pilot_window_open(self) -> bool:
-        return self.cloud_hosted_enabled and 0 < self.cloud_pilot_until - time.time() <= 3600
+        return self.cloud_hosted_enabled and 0 < self.cloud_pilot_until - time.time() <= 604800
 
     def _render_free_environment_report(self) -> tuple[dict[str, bool], dict[str, str]]:
         """Evaluate provider metadata and inactive profile consistency at startup.

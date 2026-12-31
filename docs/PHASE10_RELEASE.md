@@ -191,3 +191,21 @@ Then, with a separately approved exact commit SHA, manually deploy that SHA to t
 Private local evidence is retained outside the repository under `~/LabNexus-review-5q__vum0/`, including the 25-file inventory/source review, Anaconda diagnostics, LAN preflight, both architecture scans, runtime reports, inactive health results, and the final package-level assessment. The evidence contains no credential values and is not included in the proposed Git checkpoint.
 
 The parent checkpoint is already present and the branch is one commit ahead of `origin/cloud-mode-development`. The four files listed in the command block are the exact uncommitted release-gate changes. The commands above are preparation only and do not authorize a commit, push, deployment, or activation.
+
+## Extended seven-day development pilot — 2026-12-31
+
+The owner explicitly accepts the existing residual security
+risks for a restricted synthetic development pilot lasting
+up to 604800 seconds (seven days).
+
+Existing authentication, HTTPS, rate limits, privacy safeguards
+and automatic expiry remain mandatory. External AI and student
+access remain disabled. No real institutional data, commercial
+deployment or paid hosting upgrades are authorized.
+
+The duration guard and corresponding boundary test were updated.
+Targeted verification: 44 passed, 1 skipped, 1 deprecation warning.
+
+This supersedes the previous one-hour duration authorization
+only within the stated restricted development scope.
+All historical security findings remain recorded.

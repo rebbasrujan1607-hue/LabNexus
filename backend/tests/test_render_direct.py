@@ -66,11 +66,11 @@ def test_exclusive_profile(provider, changes):
         pilot(**changes)
 
 
-def test_pilot_window_is_limited_to_one_hour(provider, monkeypatch):
+def test_pilot_window_is_limited_to_seven_days(provider, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 1000.0)
-    assert pilot(cloud_pilot_until=4600).pilot_window_open()
-    with pytest.raises(ValueError, match="within the next hour"):
-        pilot(cloud_pilot_until=4601)
+    assert pilot(cloud_pilot_until=605800).pilot_window_open()
+    with pytest.raises(ValueError, match="within the next seven days"):
+        pilot(cloud_pilot_until=605801)
 
 
 @pytest.mark.parametrize("key", ["labnexus_runtime", "/labnexus?", "ep-falling-hill-brrpx5ui",

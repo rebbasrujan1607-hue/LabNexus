@@ -39,8 +39,8 @@ protect a credential already sent over HTTP.
    SHA, certificate and HTTP 503 cloud_boundary. Keep HTTP health checks that
    require 200 off while inactive.
 4. Only after all gates pass, set an absolute UTC Unix timestamp in seconds
-   in CLOUD_PILOT_UNTIL (e.g. current epoch plus 3600). At startup it must
-   be in the future and at most 3600 seconds away. Enable hosted access and
+   in CLOUD_PILOT_UNTIL (e.g. current epoch plus 604800). At startup it must
+   be in the future and at most 604800 seconds away. Enable hosted access and
    only the student and agent flags needed. The boundary refuses new requests
    after expiry. Expired active settings fail startup. Restore inactive settings
    explicitly even if the time limit has elapsed.

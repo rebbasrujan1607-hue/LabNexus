@@ -192,7 +192,7 @@ def issue_session(db: Session, staff: StaffAccount, settings, response) -> dict:
     db.flush()
     response.set_cookie(CLOUD_COOKIE, token, max_age=settings.cloud_session_seconds,
                         httponly=True, secure=True, samesite="strict", path="/")
-    return {"csrf_token": csrf_token(token), "session_expires_at": expiry.isoformat(), "runtime_mode": "cloud"}
+    return {"csrf_token": csrf_token(token), "consent_session_id": __import__("hashlib").sha256(b"labnexus-groq-consent\0" + token.encode()).hexdigest(), "session_expires_at": expiry.isoformat(), "runtime_mode": "cloud"}
 
 
 def session_metadata(request, db):
@@ -200,7 +200,7 @@ def session_metadata(request, db):
     row = db.get(StaffSession, hash_token(token))
     if not row or row.expires_at <= utc_now():
         raise HTTPException(401, "Staff sign-in required.")
-    return {"csrf_token": csrf_token(token), "session_expires_at": row.expires_at.isoformat(), "runtime_mode": "cloud"}
+    return {"csrf_token": csrf_token(token), "consent_session_id": __import__("hashlib").sha256(b"labnexus-groq-consent\0" + token.encode()).hexdigest(), "session_expires_at": row.expires_at.isoformat(), "runtime_mode": "cloud"}
 
 
 def revoke_cookie(response):

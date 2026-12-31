@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     gemini_requests_per_minute: int = Field(default=6, ge=1, le=60)
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
+    groq_cloud_enabled: bool = False
     groq_troubleshooting_enabled: bool = False
     groq_free_tier_confirmed: bool = False
     groq_staff_eligibility_confirmed: bool = False
@@ -295,8 +296,17 @@ class Settings(BaseSettings):
             raise ValueError("APP_MODE=cloud cannot reuse local LAN, proxy, TLS or monitoring operator configuration.")
         if (self.ai_provider.lower() != "disabled" or self.ai_troubleshooting_enabled
                 or self.groq_troubleshooting_enabled or self.groq_developer_demo_enabled
-                or self.groq_local_development_enabled or self.ai_api_key or self.gemini_api_key or self.groq_api_key):
+                or self.groq_local_development_enabled or self.ai_api_key or self.gemini_api_key
+                or (self.groq_api_key and not self.groq_cloud_enabled)):
             raise ValueError("External AI and provider keys must be disabled in APP_MODE=cloud.")
+        if self.groq_cloud_enabled:
+            if (self.cloud_isolated_test
+                    or not self.groq_api_key
+                    or not self.groq_api_key.get_secret_value().strip()
+                    or not self.groq_free_tier_confirmed
+                    or self.groq_model != "openai/gpt-oss-120b"):
+                raise ValueError("Hosted Groq requires a configured key, supported model and confirmed free tier.")
+
         database = urlsplit(self.database_url)
         if database.scheme not in {"postgresql", "postgresql+psycopg"} or not database.hostname or not database.path.strip("/"):
             raise ValueError("APP_MODE=cloud requires a PostgreSQL DATABASE_URL for cloud integration.")

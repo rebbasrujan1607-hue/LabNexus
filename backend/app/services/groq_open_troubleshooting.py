@@ -67,13 +67,26 @@ def request_payload(question: str, settings) -> dict:
                          {"role": "user", "content": private_question(question)}]}
 
 
+def cloud_groq_configured(settings) -> bool:
+    return bool(
+        settings.is_cloud_runtime
+        and settings.cloud_hosted_enabled
+        and not settings.cloud_isolated_test
+        and settings.groq_cloud_enabled
+        and settings.groq_free_tier_confirmed
+        and settings.groq_model == MODEL
+        and settings.groq_api_key
+        and settings.groq_api_key.get_secret_value().strip()
+    )
+
+
 class OpenGroqTroubleshooter:
     def __init__(self, settings, transport=None):
         self.settings = settings
         self.transport = transport
 
     async def generate(self, question: str) -> str:
-        if not configured(self.settings):
+        if not (configured(self.settings) or cloud_groq_configured(self.settings)):
             raise GroqUnavailable("Groq is not enabled and confirmed.")
         return await self._generate_text(question)
 

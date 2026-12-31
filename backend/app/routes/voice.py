@@ -97,8 +97,9 @@ async def interpret_voice(
                 from fastapi import HTTPException
                 raise HTTPException(404, "Fault not found for the selected computer.")
         if payload.external_ai_consent:
+            from app.services.cloud_access import CLOUD_COOKIE
             validate_groq_consent_session(
-                db, request.cookies.get(COOKIE, ""), payload.consent_session_id
+                db, request.cookies.get(CLOUD_COOKIE, ""), payload.consent_session_id
             )
         return await interpret_utterance(
             db, payload, settings, allow_real=True,
